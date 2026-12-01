@@ -3,7 +3,7 @@
 //! the game. Display keys (Monitor, Fullscreen, ScreenRatio, Resolution, VSync, FrameLimit) are
 //! the game window's own and are not handled here.
 
-use crate::render::{parse_aa_strength, CarDetail, CarShading, FogStyle, GrassLevel, LightShadows, PostAaKind, RemasterView, RenderAa, RenderAaKind, RenderMode, ShadowQuality, Tonemap, View};
+use crate::render::{parse_aa_strength, CarDetail, CarShading, CloudQuality, FogStyle, GlassLevel, GrassLevel, LightShadows, PostAaKind, RemasterView, RenderAa, RenderAaKind, RenderMode, ShadowQuality, SkySource, Tonemap, View};
 use crate::revmeter::RevMeterTune;
 use std::path::PathBuf;
 use std::str::SplitWhitespace;
@@ -32,6 +32,11 @@ pub fn parse_level(v: &str) -> Option<u32> {
 
 pub fn pick(v: &str, names: &[&str]) -> Option<usize> {
     names.iter().position(|n| n.eq_ignore_ascii_case(v))
+}
+
+/// A key written as a word, `On` / `Off` (`RayTracing`; 1 / 0 are taken too); anything else keeps `cur`.
+pub fn on_off(v: &str, cur: bool) -> bool {
+    pick(v, &["Off", "On"]).map(|i| i == 1).or_else(|| v.parse::<i64>().ok().map(|x| x != 0)).unwrap_or(cur)
 }
 
 /// Apply one `Key value` line if it is a graphics key of the `View`; false = not one of ours
@@ -81,14 +86,38 @@ pub fn apply<'a>(view: &mut View, k: &str, v: &'a str, rest: &mut SplitWhitespac
             r.anisotropy = x.and_then(|x| RemasterView::ANISOTROPY_LEVELS.into_iter().find(|&l| l as u32 == x)).unwrap_or(r.anisotropy);
         }
         "remasterpixellight" => r.pixel_light = on.unwrap_or(r.pixel_light),
-        "remasterskyhdri" => r.sky_hdri = on.unwrap_or(r.sky_hdri),
+        "remastersky" => r.sky = SkySource::parse(v).unwrap_or(r.sky),
+        "remastercloudquality" => r.cloud_quality = CloudQuality::parse(v).unwrap_or(r.cloud_quality),
+        // older files (before #439): the HDRI on or off
+        "remasterskyhdri" => r.sky = on.map_or(r.sky, |on| if on { SkySource::Hdri } else { SkySource::Classic }),
         "remasterfogstyle" => r.fog_style = FogStyle::parse(v).unwrap_or(r.fog_style),
         "remasterpixelfog" => r.pixel_fog = on.unwrap_or(r.pixel_fog),
         "remastersigns" => r.retro_signs = on.unwrap_or(r.retro_signs),
+        "remastercameradrops" => r.camera_drops = on.unwrap_or(r.camera_drops),
         "remasterworldfill" => r.world_fill = on.unwrap_or(r.world_fill),
-        "remastertreemodels" => r.tree_models = on.unwrap_or(r.tree_models),
         "remasterwater" => r.water = on.unwrap_or(r.water),
         "remasterwaterreflections" => r.water_ssr = on.unwrap_or(r.water_ssr),
+        "remasterrt" => r.rt = on.unwrap_or(r.rt),
+        "remasterrtreflections" => r.rt_reflections = on.unwrap_or(r.rt_reflections),
+        // (#760 phase 2: the sun's alone; files without the two keys after it copy it into them, `migrate_rt`)
+        "remasterrtshadows" => r.rt_sun_shadows = on.unwrap_or(r.rt_sun_shadows),
+        "remasterrtlampshadows" => r.rt_lamp_shadows = on.unwrap_or(r.rt_lamp_shadows),
+        "remasterrtfogbeams" => r.rt_fog_beams = on.unwrap_or(r.rt_fog_beams),
+        "remasterrtao" => r.rt_ao = on.unwrap_or(r.rt_ao),
+        "remasterrtsoftness" => {
+            let (lo, hi) = RemasterView::RT_SOFTNESS;
+            r.rt_softness = n.map_or(r.rt_softness, |x| x.clamp(lo as i64, hi as i64) as u32);
+        }
+        "remasterrtrefldistance" => {
+            let (lo, hi) = RemasterView::RT_REFL_DISTANCE;
+            r.rt_refl_distance = n.map_or(r.rt_refl_distance, |x| x.clamp(lo as i64, hi as i64) as u32);
+        }
+        "remasterrtaoreach" => {
+            let (lo, hi) = RemasterView::RT_AO_REACH;
+            r.rt_ao_reach = n.map_or(r.rt_ao_reach, |x| x.clamp(lo as i64, hi as i64) as u32);
+        }
+        // (#626 phase 3: off / reflective / ssr; the 0 / 1 of phases 1 and 2 are Off / Ssr)
+        "remasterglass" => r.glass = GlassLevel::parse(v).or(on.map(|o| if o { GlassLevel::Ssr } else { GlassLevel::Off })).unwrap_or(r.glass),
         "remasterlocallight" => r.local_light = on.unwrap_or(r.local_light),
         "remastertexturepack" => r.texture_pack = on.unwrap_or(r.texture_pack),
         "remastergrass" => r.grass = GrassLevel::parse(v).unwrap_or(r.grass),
@@ -141,6 +170,35 @@ pub fn apply<'a>(view: &mut View, k: &str, v: &'a str, rest: &mut SplitWhitespac
     true
 }
 
+/// REMASTER ray tracing (#760): the game's fresh settings turn the master and all five effects on (`RemasterView::default`
+/// keeps them off, so headless shots, motorview without settings and tests stay untraced).
+pub fn rt_fresh(r: &mut RemasterView) {
+    (r.rt, r.rt_reflections, r.rt_sun_shadows, r.rt_lamp_shadows, r.rt_fog_beams, r.rt_ao) = (true, true, true, true, true, true);
+}
+
+/// REMASTER ray tracing (#760): older settings files. Called after the file's lines are applied.
+/// - Phase 2: a file without `RemasterRtLampShadows` / `RemasterRtFogBeams` had one shadow switch, `RemasterRtShadows`, for
+///   the sun, the lamps and the fog beams: each missing key takes its value.
+/// - Phase 1: a file written before the master switch (no `RemasterRt` line) holds the effects only, nearly always at 0.
+///   Any effect on: the master is on and they stay as saved. All off: the master is off and the effects come up on, so one
+///   flip of the master gives everything and the picture does not change on update.
+pub fn migrate_rt(r: &mut RemasterView, text: &str) {
+    let has = |key: &str| text.lines().any(|l| l.split_whitespace().next().is_some_and(|k| k.eq_ignore_ascii_case(key)));
+    if !has("remasterrtlampshadows") {
+        r.rt_lamp_shadows = r.rt_sun_shadows;
+    }
+    if !has("remasterrtfogbeams") {
+        r.rt_fog_beams = r.rt_sun_shadows;
+    }
+    if has("remasterrt") {
+        return;
+    }
+    r.rt = r.rt_reflections || r.rt_sun_shadows || r.rt_ao;
+    if !r.rt {
+        (r.rt_reflections, r.rt_sun_shadows, r.rt_lamp_shadows, r.rt_fog_beams, r.rt_ao) = (true, true, true, true, true);
+    }
+}
+
 /// The game's sound settings the viewer's own sound follows (#495): the three volumes in percent (the game's defaults
 /// until `settings.cfg` says otherwise), the Remaster engine sound and the song-to-track table.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -149,13 +207,15 @@ pub struct SoundPrefs {
     pub vol_music: u32,
     pub vol_ambient: u32,
     pub engine_sound: crate::race_audio::EngineSound,
+    /// `RemasterAcoustics`: the reverb of the space round the camera (#752; Remaster only)
+    pub acoustics: bool,
     /// `TrackCDTrack N M`: the CD track the player gave race track N
     pub track_cd: std::collections::HashMap<u32, u32>,
 }
 
 impl Default for SoundPrefs {
     fn default() -> Self {
-        SoundPrefs { vol_sfx: 80, vol_music: 70, vol_ambient: 80, engine_sound: Default::default(), track_cd: Default::default() }
+        SoundPrefs { vol_sfx: 80, vol_music: 70, vol_ambient: 80, engine_sound: Default::default(), acoustics: true, track_cd: Default::default() }
     }
 }
 
@@ -168,6 +228,7 @@ impl SoundPrefs {
             "musicvolume" => self.vol_music = pct(v).unwrap_or(self.vol_music),
             "ambientvolume" => self.vol_ambient = pct(v).unwrap_or(self.vol_ambient),
             "enginesound" => self.engine_sound = crate::race_audio::EngineSound::parse(v).unwrap_or(self.engine_sound),
+            "remasteracoustics" => self.acoustics = v.parse::<i64>().map_or(self.acoustics, |x| x != 0),
             "trackcdtrack" => {
                 if let (Ok(t), Some(c)) = (v.parse::<i64>(), rest.next().and_then(|x| x.parse::<i64>().ok())) {
                     self.track_cd.insert(t.clamp(1, 99) as u32, c.clamp(2, 99) as u32);
@@ -188,6 +249,8 @@ pub struct Loaded {
     pub sound_device: Option<String>,
     /// the volumes, engine sound and song table the viewer's Sound / Music switches follow (#495)
     pub sound: SoundPrefs,
+    /// `RayTracing On|Off` (#625): may the GPU device be asked for REMASTER ray tracing (`crate::device`)
+    pub ray_tracing: bool,
 }
 
 /// The game's `settings.cfg` over `view`; `None` when there is none (the view is untouched).
@@ -201,6 +264,7 @@ fn parse(view: &mut View, path: PathBuf, text: &str) -> Loaded {
     let mut skid_marks = true;
     let mut sound_device = None;
     let mut sound = SoundPrefs::default();
+    let mut ray_tracing = true;
     for line in text.lines() {
         let mut it = line.split_whitespace();
         let (Some(k), Some(v)) = (it.next(), it.next()) else { continue };
@@ -208,11 +272,14 @@ fn parse(view: &mut View, path: PathBuf, text: &str) -> Loaded {
             skid_marks = v != "0";
         } else if k.eq_ignore_ascii_case("sounddevice") {
             sound_device = Some(v.to_string()).filter(|d| d != "default");
+        } else if k.eq_ignore_ascii_case("raytracing") {
+            ray_tracing = on_off(v, ray_tracing);
         } else if !sound.apply(k, v, &mut it) {
             apply(view, k, v, &mut it);
         }
     }
-    Loaded { path, skid_marks, sound_device, sound }
+    migrate_rt(&mut view.remaster, text);
+    Loaded { path, skid_marks, sound_device, sound, ray_tracing }
 }
 
 /// The viewer's own switches (#495), `motorview.cfg` beside `settings.cfg`: the speaker button's Sound and Music, and
@@ -291,14 +358,94 @@ mod tests {
     }
 
     #[test]
+    fn sky_source_and_the_old_hdri_key() {
+        let sky = |text: &str| {
+            let mut v = view();
+            for line in text.lines() {
+                let mut it = line.split_whitespace();
+                let (k, val) = (it.next().unwrap(), it.next().unwrap());
+                assert!(apply(&mut v, k, val, &mut it), "{line}");
+            }
+            v.remaster.sky
+        };
+        assert_eq!(view().remaster.sky, SkySource::Dynamic);
+        assert_eq!(sky("RemasterSky Dynamic"), SkySource::Dynamic);
+        assert_eq!(sky("RemasterSky classic"), SkySource::Classic);
+        // older files (before #439)
+        assert_eq!(sky("RemasterSkyHDRI 0"), SkySource::Classic);
+        assert_eq!(sky("RemasterSkyHDRI 1"), SkySource::Hdri);
+        assert_eq!(sky("RemasterSky Bogus"), SkySource::Dynamic);
+    }
+
+    #[test]
+    fn glass_levels_and_the_old_switch() {
+        let glass = |line: &str| {
+            let mut v = view();
+            let mut it = line.split_whitespace();
+            let (k, val) = (it.next().unwrap(), it.next().unwrap());
+            assert!(apply(&mut v, k, val, &mut it), "{line}");
+            v.remaster.glass
+        };
+        assert_eq!(view().remaster.glass, GlassLevel::Ssr);
+        assert_eq!(glass("RemasterGlass off"), GlassLevel::Off);
+        assert_eq!(glass("RemasterGlass reflective"), GlassLevel::Reflective);
+        assert_eq!(glass("RemasterGlass SSR"), GlassLevel::Ssr);
+        // phases 1 and 2 (#626) wrote a switch
+        assert_eq!(glass("RemasterGlass 0"), GlassLevel::Off);
+        assert_eq!(glass("RemasterGlass 1"), GlassLevel::Ssr);
+        assert_eq!(glass("RemasterGlass bogus"), GlassLevel::Ssr);
+        for l in GlassLevel::ALL {
+            assert_eq!(GlassLevel::parse(l.key()), Some(l));
+        }
+    }
+
+    #[test]
     fn sound_keys_follow_the_game() {
         let mut v = view();
         let l = parse(&mut v, PathBuf::new(), "SfxVolume 55\nMusicVolume 120\nAmbientVolume 10\nEngineSound Enhanced\nTrackCDTrack 2 7\nViewDistance 250\nSoundDevice default\n");
         assert_eq!((l.sound.vol_sfx, l.sound.vol_music, l.sound.vol_ambient), (55, 100, 10));
         assert_eq!(l.sound.engine_sound, crate::race_audio::EngineSound::Enhanced);
         assert_eq!(l.sound.track_cd.get(&2), Some(&7));
+        assert!(l.sound.acoustics, "on without the key");
+        assert!(!parse(&mut view(), PathBuf::new(), "RemasterAcoustics 0\n").sound.acoustics);
         assert_eq!(v.distance, 2.5);
         assert_eq!(parse(&mut view(), PathBuf::new(), "").sound, SoundPrefs::default());
+    }
+
+    #[test]
+    fn rt_master_and_the_old_files() {
+        // (master, reflections, sun, lamps, fog beams, ao)
+        let rt = |text: &str| {
+            let mut v = view();
+            parse(&mut v, PathBuf::new(), text);
+            let r = v.remaster;
+            (r.rt, r.rt_reflections, r.rt_sun_shadows, r.rt_lamp_shadows, r.rt_fog_beams, r.rt_ao)
+        };
+        // before the master: all three at 0 (nearly every file) = master off, all five effects on
+        assert_eq!(rt("RemasterRtReflections 0\nRemasterRtShadows 0\nRemasterRtAo 0\n"), (false, true, true, true, true, true));
+        // no RT lines at all
+        assert_eq!(rt("ViewDistance 100\n"), (false, true, true, true, true, true));
+        // one on: the master on, the effects as saved; the one shadow switch drove the lamps and the fog beams too
+        assert_eq!(rt("RemasterRtReflections 0\nRemasterRtShadows 1\nRemasterRtAo 0\n"), (true, false, true, true, true, false));
+        assert_eq!(rt("RemasterRtReflections 1\nRemasterRtShadows 0\nRemasterRtAo 0\n"), (true, true, false, false, false, false));
+        // a phase 1 file (the master, no split): the lamps and the fog beams follow its shadow switch
+        assert_eq!(rt("RemasterRt 0\nRemasterRtReflections 1\nRemasterRtShadows 0\nRemasterRtAo 1\n"), (false, true, false, false, false, true));
+        assert_eq!(rt("RemasterRt 1\nRemasterRtReflections 0\nRemasterRtShadows 1\nRemasterRtAo 0\n"), (true, false, true, true, true, false));
+        // a phase 2 file keeps each switch as saved
+        assert_eq!(rt("RemasterRt 1\nRemasterRtReflections 0\nRemasterRtShadows 1\nRemasterRtLampShadows 0\nRemasterRtFogBeams 1\nRemasterRtAo 0\n"), (true, false, true, false, true, false));
+        // the values, clamped to their ranges
+        let mut v = view();
+        parse(&mut v, PathBuf::new(), "RemasterRtSoftness 250\nRemasterRtReflDistance 650\nRemasterRtAoReach 20\n");
+        assert_eq!((v.remaster.rt_softness, v.remaster.rt_refl_distance, v.remaster.rt_ao_reach), (200, 650, 50));
+        // the accessors: master and effect
+        let mut r = RemasterView::default();
+        assert_eq!((r.rt_softness, r.rt_refl_distance, r.rt_ao_reach), (100, 400, 150), "the values the shaders had before the sliders");
+        assert!(!r.traced_sun_shadows() && !r.traced_lamp_shadows() && !r.traced_fog_beams() && !r.traced_reflections() && !r.traced_ao());
+        rt_fresh(&mut r);
+        assert!(r.traced_sun_shadows() && r.traced_lamp_shadows() && r.traced_fog_beams() && r.traced_reflections() && r.traced_ao());
+        r.rt = false;
+        assert!(!r.traced_sun_shadows() && !r.traced_lamp_shadows() && !r.traced_fog_beams() && !r.traced_reflections() && !r.traced_ao());
+        assert!(r.rt_sun_shadows && r.rt_lamp_shadows && r.rt_fog_beams && r.rt_reflections && r.rt_ao, "the master leaves the effects as they are");
     }
 
     #[test]

@@ -39,8 +39,6 @@ const GRID: usize = 6;
 const GLYPH: char = '»';
 /// Nearest the eye a point may be and still be projected (m).
 const EYE_NEAR: f32 = 0.3;
-/// The game's horizontal field of view (render.rs FOV_X).
-const FOV_X: f32 = 90.0;
 
 /// A car's footprint (PhyCorner FL, FR, BR, BL) on the ground plane, world x/z, at its drawn pose `v`.
 fn footprint(car: &Car, v: &ViewPose) -> [Vec2; 4] {
@@ -81,7 +79,7 @@ fn candidates(r: &RaceState, aspect: f32) -> Vec<(usize, f32)> {
         .racers
         .iter()
         .enumerate()
-        .filter(|(i, rc)| *i != r.sess.focus && rc.progress.eliminated_ms.is_none())
+        .filter(|(i, rc)| *i != r.sess.focus && !rc.absent())
         .filter_map(|(i, rc)| {
             let tv = race.view_pose(i);
             let theirs = footprint(&rc.car, &tv);
@@ -104,7 +102,7 @@ fn on_screen(r: &RaceState, p: Vec3, aspect: f32) -> bool {
     let cam = &r.cam;
     let d = Vec3::new(p.x, p.y, -p.z) - cam.pos;
     let z = d.dot(cam.forward());
-    let across = (FOV_X * 0.5).to_radians().tan() * aspect / motorview::render::field_aspect(true, aspect);
+    let across = (motorview::render::FOV_X.get() * 0.5).to_radians().tan() * aspect / motorview::render::field_aspect(true, aspect);
     z > EYE_NEAR && d.dot(cam.right()).abs() < z * across
 }
 
@@ -157,7 +155,7 @@ pub fn draw(r: &RaceState, b: &mut Batch, scale: f32) {
     let (w, h) = (b.canvas.w, b.canvas.h);
     for (i, rc) in race.racers.iter().enumerate() {
         let alpha = r.prox.get(i).copied().unwrap_or(0.0);
-        if i == r.sess.focus || alpha <= 0.0 || rc.progress.eliminated_ms.is_some() {
+        if i == r.sess.focus || alpha <= 0.0 || rc.absent() {
             continue;
         }
         let theirs = footprint(&rc.car, &race.view_pose(i));

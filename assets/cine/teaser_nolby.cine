@@ -19,15 +19,22 @@ Key track 1815 Eye 161.3 -2.2 -405.1
 Key track 1895 Eye 242.1 -6.3 -400.4
 Key track 1470 Fov 55
 
+# Cockpit flurry (Remaster): ck_sface race 6.6..7.5167, Serpent's face past the red and white kerbs in the sun; ck_twheel
+# race 11.4..12.3167, low on Titan's left flank with a car alongside it; ck_twkerb race 9.95..10.4167, the same wheel cam over
+# the kerb and grass (moved from 9.5: the kerb slab passed through the lens); ck_stunnel race 18.9..19.35, Serpent's face in a dark tunnel (headlights only).
+Camera sface mounted Target car 1 Offset 0 0.7 4.2 Angles 6 180 0 Zoom 1
+Camera twheel mounted Target car 0 Offset -1.85 0.25 -0.7 Angles 1 10 0 Zoom 1
+
+Shot 6 sface Mode remaster
+Shot 9 twheel Mode remaster
+Shot 18.5 sface Mode remaster
 Shot 27 track
 
-# Orbit, race 34..36.4 in slow motion (`--from 34 --to 40`): Titan through the left-hander after the crest, the drone on its
-# left (trees and meadow behind; the right side is a concrete wall), turning from its front-left quarter to its rear-left,
-# a soft background (Aperture 0.4, focus on Titan). Tape pitch: the engines drop with the picture.
+# Orbit, race 34..40 (`--from 34 --to 40`), real speed: Titan through the left-hander after the crest and down the next
+# straight with Serpent alongside, the drone on its left (trees and meadow behind; the right side is a concrete wall),
+# turning from its front-left quarter to its rear-left, a soft background (Aperture 0.4, focus on Titan).
 Camera orbit orbit Target car 0 Radius 8 Height 1.4 Speed 20 Start -160 Lag 0.05 Zoom 1.2 Clear on Aperture 0.4
 
-# Wheel cam, `--from 41 --to 44`: low on Serpent's left flank behind the front wheel, looking along it through the kerbed bends.
-Camera wheel mounted Target car 1 Offset -1.85 0.25 -0.7 Angles 1 10 0 Zoom 1
+# (The wheel cam is in teaser_nolby_wheel.cine: it films race 36.8..42.8, inside the orbit's range.)
 
-Shot 34 orbit Speed 0.4 Pitch tape
-Shot 41 wheel
+Shot 34 orbit

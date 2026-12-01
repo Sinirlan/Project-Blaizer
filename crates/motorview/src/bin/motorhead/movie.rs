@@ -152,7 +152,7 @@ impl Movie {
                 }
                 Ok(false) => self.ended = true,
                 Err(e) => {
-                    eprintln!("movie {}: {e}", self.index);
+                    log::warn!(target: "ui", "movie {}: {e}", self.index);
                     self.ended = true;
                 }
             }

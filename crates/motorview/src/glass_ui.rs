@@ -72,7 +72,7 @@ pub fn frost(ctx: &Context) -> Option<SceneFrost> {
         return None;
     }
     let ppp = ctx.pixels_per_point();
-    let mut fr = SceneFrost { rects: Default::default(), n: rects.len().min(SCENE_FROST_RECTS), radius: theme::RADIUS as f32 * ppp, blur: BLUR * ppp };
+    let mut fr = SceneFrost { rects: Default::default(), n: rects.len().min(SCENE_FROST_RECTS), radius: theme::RADIUS as f32 * ppp, blur: BLUR * ppp, fade: [1.0; SCENE_FROST_RECTS] };
     for (slot, r) in fr.rects.iter_mut().zip(&rects) {
         *slot = ([r.center().x * ppp, r.center().y * ppp], [r.width() * 0.5 * ppp, r.height() * 0.5 * ppp]);
     }
@@ -128,7 +128,7 @@ pub fn tab(ui: &mut Ui, icon: &str, label: Option<&str>, on: bool, dot: bool, h:
     let col = |hot: bool| if on { theme::ORANGE } else if hot { theme::TEXT } else { theme::DIM };
     let ig = galley(ui, icon, FontId::proportional(17.0), Color32::PLACEHOLDER);
     let lg = label.map(|l| galley(ui, l, theme::glass_font(16.0), Color32::PLACEHOLDER));
-    let w = 11.0 * 2.0 + ig.size().x + lg.as_ref().map_or(0.0, |g| 7.0 + g.size().x) + if dot { 8.0 } else { 0.0 };
+    let w = tab_extent(&ig, lg.as_ref(), dot);
     let (rect, r) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
     let c = ink(ui, col(r.hovered()));
     let mut x = rect.left() + 11.0;
@@ -149,6 +149,17 @@ pub fn tab(ui: &mut Ui, icon: &str, label: Option<&str>, on: bool, dot: bool, h:
         ui.painter().rect_filled(line, 1.0, theme::ORANGE);
     }
     r
+}
+
+/// The width `tab` takes with this `label` (None = icon only): lets a bar choose how many labels fit (#728).
+pub fn tab_width(ui: &Ui, icon: &str, label: Option<&str>, dot: bool) -> f32 {
+    let ig = galley(ui, icon, FontId::proportional(17.0), Color32::PLACEHOLDER);
+    let lg = label.map(|l| galley(ui, l, theme::glass_font(16.0), Color32::PLACEHOLDER));
+    tab_extent(&ig, lg.as_ref(), dot)
+}
+
+fn tab_extent(ig: &Arc<Galley>, lg: Option<&Arc<Galley>>, dot: bool) -> f32 {
+    11.0 * 2.0 + ig.size().x + lg.map_or(0.0, |g| 7.0 + g.size().x) + if dot { 8.0 } else { 0.0 }
 }
 
 /// A tool (`.tool`): the icon over a short caption. `on` = lit (sector-1 wash and rim, blue icon), `armed` = orange.
@@ -289,9 +300,14 @@ pub fn seg(ui: &mut Ui, opts: &[SegOpt], sel: usize, square: Option<f32>) -> Opt
 /// A key cap (`.kc`): `quiet` = the plain outline cap of a settings row, else the lit cap of the status bar.
 pub fn kcap(ui: &mut Ui, key: &str, quiet: bool) -> Response {
     let g = galley(ui, key, theme::glass_font(11.0), if quiet { theme::DIM } else { Color32::from_rgb(4, 36, 58) });
-    let (rect, r) = ui.allocate_exact_size(Vec2::new((g.size().x + 10.0).max(18.0), 18.0), Sense::hover());
+    let (rect, r) = ui.allocate_exact_size(Vec2::new(kcap_width(g.size().x), 18.0), Sense::hover());
     kcap_at(ui, rect, g, quiet);
     r
+}
+
+/// A key cap's width for a label `text_w` wide.
+fn kcap_width(text_w: f32) -> f32 {
+    (text_w + 10.0).max(18.0)
 }
 
 /// A key cap drawn in `rect` (shared with `kcap`).
@@ -430,6 +446,7 @@ pub fn dropdown(ui: &mut Ui, icon: &str, names: &[&str], sel: usize, digits: usi
     let number = format!("{:0digits$}", sel + 1);
     let n = galley(ui, &number, theme::glass_font(15.0), theme::DIM);
     let t = galley(ui, names.get(sel).copied().unwrap_or("").to_uppercase(), theme::glass_font(15.0), theme::WHITE);
+    let t_w = t.size().x;
     let rim = if lit { Stroke::new(1.0, theme::ORANGE) } else { Stroke::new(1.0, theme::line(0.16)) };
     let p = ui.painter();
     p.rect(rect, theme::RADIUS_TOOL, Color32::from_rgba_unmultiplied(2, 8, 18, 89), rim, StrokeKind::Inside);
@@ -444,7 +461,11 @@ pub fn dropdown(ui: &mut Ui, icon: &str, names: &[&str], sel: usize, digits: usi
     let chev = if lit { theme::ORANGE } else { theme::DIM };
     ui.painter().text(Pos2::new(rect.right() - 10.0 - 7.0, cy), Align2::CENTER_CENTER, crate::icons::CHEVRON_DOWN, FontId::proportional(14.0), chev);
 
-    pick_list(ui, &resp, names, sel, ListOpts { digits: Some(digits), hold: open, width: Some(rect.width()), ..ListOpts::default() })
+    // a name the box clips (a narrow window, #728) is the hover text; the list stays wide enough to read
+    if n.size().x + 6.0 + t_w > label_w {
+        resp.clone().on_hover_text(format!("{number}  {}", names.get(sel).copied().unwrap_or("")));
+    }
+    pick_list(ui, &resp, names, sel, ListOpts { digits: Some(digits), hold: open, width: Some(rect.width().max(180.0)), ..ListOpts::default() })
 }
 
 /// Choices with this many options or more are a dropdown, not a ◀ value ▶ stepper or a row of buttons (the motorview
@@ -1218,17 +1239,26 @@ fn num_at(ui: &mut Ui, w: f32, v: &mut f32, speed: f32, range: Option<std::ops::
     num_sfx(ui, w, v, speed, range, modified, axis, "")
 }
 
+/// `ui.scope` for one widget of about `size`, that still wraps in a `horizontal_wrapped` strip (#688): a scope skips the
+/// line wrap there and overshoots the strip's width, so under a wrapping layout the widget is allocated at its size
+/// first. Elsewhere it is exactly `ui.scope` (the dock rows stay as they were).
+fn scope_wrap(ui: &mut Ui, size: Vec2, add: impl FnOnce(&mut Ui) -> Response) -> Response {
+    if ui.layout().main_wrap {
+        let layout = *ui.layout();
+        ui.allocate_ui_with_layout(size, layout, add).inner
+    } else {
+        ui.scope(add).inner
+    }
+}
 /// `num_at` with a suffix after the value (`4.0 m`).
 #[allow(clippy::too_many_arguments)]
 fn num_sfx(ui: &mut Ui, w: f32, v: &mut f32, speed: f32, range: Option<std::ops::RangeInclusive<f32>>, modified: bool, axis: Option<(&str, Color32)>, suffix: &str) -> Response {
     let bar = range.clone();
-    let r = ui
-        .scope(|ui| {
+    let r = scope_wrap(ui, Vec2::new(w, NUM_H), |ui| {
             ui.style_mut().drag_value_text_style = egui::TextStyle::Monospace;
             ui.spacing_mut().interact_size = Vec2::new(w, NUM_H);
             crate::gui::wheel_drag(ui, v, range, |d| d.speed(speed).max_decimals(3).suffix(suffix))
-        })
-        .inner;
+        });
     let rect = r.rect;
     let p = ui.painter();
     if let Some(rg) = bar {
@@ -1272,15 +1302,35 @@ pub fn swatch_field(ui: &mut Ui, rgb: &mut [u8; 3]) -> bool {
     ch
 }
 
+/// `swatch_field` without the hex text (the hex is the swatch's hover text): for a strip short of room (#688). True when changed.
+pub fn swatch_only(ui: &mut Ui, rgb: &mut [u8; 3]) -> bool {
+    let hex = format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]);
+    let r = scope_wrap(ui, Vec2::new(44.0, 20.0), |ui| {
+        ui.spacing_mut().interact_size = Vec2::new(44.0, 20.0);
+        egui::color_picker::color_edit_button_srgb(ui, rgb)
+    });
+    r.on_hover_text(hex).changed()
+}
+
 /// A slider row: the label and its slider with the value field (`.prow` + the sector-1 rail). A label's "(…)" part
 /// is the hover text. True when changed.
 pub fn slider_row<N: egui::emath::Numeric>(ui: &mut Ui, label: &str, v: &mut N, range: std::ops::RangeInclusive<N>) -> bool {
+    slider_row_at(ui, label, v, range, false)
+}
+
+/// `slider_row` with the orange "changed" dot while the value differs from `default`.
+pub fn slider_row_d<N: egui::emath::Numeric>(ui: &mut Ui, label: &str, v: &mut N, range: std::ops::RangeInclusive<N>, default: N) -> bool {
+    let modified = *v != default;
+    slider_row_at(ui, label, v, range, modified)
+}
+
+fn slider_row_at<N: egui::emath::Numeric>(ui: &mut Ui, label: &str, v: &mut N, range: std::ops::RangeInclusive<N>, modified: bool) -> bool {
     let (name, tip) = match label.split_once(" (") {
         Some((n, t)) => (n, Some(t.trim_end_matches(')'))),
         None => (label, None),
     };
     let mut ch = false;
-    prow(ui, &cap_first(name), false, None, |ui| {
+    prow(ui, &cap_first(name), modified, None, |ui| {
         ui.spacing_mut().slider_width = 96.0;
         let r = crate::gui::wheel_slider(ui, v, range, |s| s);
         ch = r.changed();
@@ -1319,6 +1369,38 @@ pub fn chip_btn(ui: &mut Ui, text: &str, on: bool) -> Response {
     p.rect(rect, 7.0, if r.hovered() { theme::GLASS } else { theme::TILE }, Stroke::new(1.0, rim), StrokeKind::Inside);
     p.galley(Pos2::new(rect.left() + 9.0, rect.center().y - g.size().y / 2.0), g, Color32::PLACEHOLDER);
     r
+}
+
+/// A box that opens a glass popup under it (#687: the lamp strip's LIGHT): its text in caps, a ▾, the orange changed dot
+/// when `modified`, the orange rim while open. `body` draws the popup (property rows, `prow`) at `width`; it closes on a
+/// press outside or Esc. `hold` keeps it open (a headless shot). Returns the box's response.
+pub fn popup_btn(ui: &mut Ui, text: &str, modified: bool, hold: bool, width: f32, body: impl FnOnce(&mut Ui)) -> Response {
+    let g = galley(ui, text.to_uppercase(), FontId::proportional(11.0), theme::TEXT);
+    let dot = if modified { 12.0 } else { 0.0 };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(10.0 + dot + g.size().x + 8.0 + 14.0 + 8.0, 28.0), Sense::click());
+    let id = egui::Popup::default_response_id(&resp);
+    if hold {
+        egui::Popup::open_id(ui.ctx(), id);
+    }
+    let open = egui::Popup::is_id_open(ui.ctx(), id);
+    let p = ui.painter();
+    let rim = if open { theme::ORANGE } else if resp.hovered() { theme::line(0.32) } else { theme::line(0.16) };
+    p.rect(rect, theme::RADIUS_TOOL, Color32::from_rgba_unmultiplied(2, 8, 18, 89), Stroke::new(1.0, rim), StrokeKind::Inside);
+    let cy = rect.center().y;
+    if modified {
+        p.circle_filled(Pos2::new(rect.left() + 13.0, cy), 3.0, theme::ORANGE_TEXT);
+        p.circle_filled(Pos2::new(rect.left() + 13.0, cy), 5.0, theme::ORANGE.gamma_multiply(0.22));
+    }
+    p.galley(Pos2::new(rect.left() + 10.0 + dot, cy - g.size().y / 2.0), g, Color32::PLACEHOLDER);
+    let chev = if open || resp.hovered() { theme::ORANGE } else { theme::DIM };
+    p.text(Pos2::new(rect.right() - 8.0 - 7.0, cy), Align2::CENTER_CENTER, crate::icons::CHEVRON_DOWN, FontId::proportional(14.0), chev);
+    let close = if hold { egui::PopupCloseBehavior::IgnoreClicks } else { egui::PopupCloseBehavior::CloseOnClickOutside };
+    // the menu's own style flattens the number fields: the glass style stays
+    egui::Popup::menu(&resp).style(egui::style::StyleModifier::default()).width(width).close_behavior(close).show(|ui| {
+        ui.set_min_width(width);
+        body(ui);
+    });
+    resp
 }
 
 /// A small text button for a dock card (motortex #517 phase 4: Apply, Save as, Copy look): icon and text on a tile, 26
@@ -1442,6 +1524,52 @@ pub fn hint_text(parts: &[HintPart]) -> String {
     }).collect::<Vec<_>>().join(" ")
 }
 
+/// `hint_row` in at most `max_w` points: a wider hint shows its leading whole groups and a "…" whose hover text is the
+/// whole hint (#727). A group is a run of key caps with the text after it, or the mode name alone.
+pub fn hint_row_fit(ui: &mut Ui, parts: &[HintPart], max_w: f32) {
+    let gap = ui.spacing().item_spacing.x;
+    let mut prev_text = false;
+    // what each part takes of the row, the spacing after it included
+    let advances: Vec<f32> = parts
+        .iter()
+        .map(|part| {
+            let width = |t: &str, font: FontId| galley(ui, t, font, theme::TEXT).size().x;
+            let w = match part {
+                HintPart::Key(k) => kcap_width(width(k, theme::glass_font(11.0))) + if prev_text { 10.0 } else { 0.0 },
+                HintPart::Text(t) => width(t, FontId::proportional(13.0)),
+                HintPart::Head(t) => width(&t.to_uppercase(), theme::glass_font(13.0)),
+            };
+            prev_text = matches!(part, HintPart::Text(_));
+            w + gap
+        })
+        .collect();
+    if advances.iter().sum::<f32>() <= max_w {
+        hint_row(ui, parts);
+        return;
+    }
+    let more = galley(ui, "…", FontId::proportional(13.0), theme::DIM).size().x + gap;
+    if more > max_w {
+        return;
+    }
+    hint_row(ui, &parts[..hint_cut(parts, &advances, max_w - more)]);
+    ui.label(RichText::new("…").font(FontId::proportional(13.0)).color(theme::DIM)).on_hover_text(hint_text(parts));
+}
+
+/// How many leading parts fit in `max_w` by their `advances`, cut only between groups (never after a key cap).
+fn hint_cut(parts: &[HintPart], advances: &[f32], max_w: f32) -> usize {
+    let (mut used, mut cut) = (0.0, 0);
+    for (i, (part, w)) in parts.iter().zip(advances).enumerate() {
+        used += w;
+        if used > max_w {
+            break;
+        }
+        if !matches!(part, HintPart::Key(_)) {
+            cut = i + 1;
+        }
+    }
+    cut
+}
+
 /// Draw a hint left to right: key caps, text, the bold mode name.
 pub fn hint_row(ui: &mut Ui, parts: &[HintPart]) {
     let mut prev_text = false;
@@ -1497,10 +1625,10 @@ pub fn tool_sm(ui: &mut Ui, icon: &str, on: bool, armed: bool) -> Response {
     r
 }
 
-/// The hairline between the palette's groups (30 x 1 with 5 pt above and below).
-pub fn palette_sep(ui: &mut Ui) {
+/// The hairline between the palette's groups (`width` x 1 with 5 pt above and below).
+pub fn palette_sep(ui: &mut Ui, width: f32) {
     ui.add_space(5.0);
-    let (r, _) = ui.allocate_exact_size(Vec2::new(30.0, 1.0), Sense::hover());
+    let (r, _) = ui.allocate_exact_size(Vec2::new(width, 1.0), Sense::hover());
     ui.painter().rect_filled(r, 0.0, theme::line(0.14));
     ui.add_space(5.0);
 }
@@ -1643,5 +1771,17 @@ mod tests {
         assert_eq!(hint_text(&h), "PLANT [LMB] place [Shift] snap [Esc] cancel");
         assert_eq!(hint("WASD move"), vec![HintPart::Text("WASD move".into())]);
         assert!(hint("").is_empty());
+    }
+
+    #[test]
+    fn hints_cut_between_groups() {
+        let h = hint("*SELECT* [LMB] pick [Q][E] up");
+        let advances = [50.0, 30.0, 40.0, 20.0, 20.0, 30.0];
+        assert_eq!(hint_cut(&h, &advances, 190.0), 6);
+        // "up" does not fit, so its two key caps go with it
+        assert_eq!(hint_cut(&h, &advances, 189.0), 3);
+        // a lone key cap is never kept
+        assert_eq!(hint_cut(&h, &advances, 100.0), 1);
+        assert_eq!(hint_cut(&h, &advances, 10.0), 0);
     }
 }

@@ -9,7 +9,7 @@ license.workspace = true
 motor-data = { path = "../motor-data" }
 miniz_oxide = "0.8.9"
 flacenc = { version = "0.5.1", default-features = false, features = ["par"] }
-eframe = { version = "0.37.0", default-features = false, features = ["wgpu", "default_fonts", "wayland", "x11"] }
+eframe = { version = "0.37.0", default-features = false, features = ["wgpu", "default_fonts", "wayland", "x11", "clipboard"] }  # #707: the system clipboard also when built on its own
 rfd = "0.15"
 png = "0.17"
 

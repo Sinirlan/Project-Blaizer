@@ -85,7 +85,7 @@ Smooth from=75,92,107 lo=0,0.85,-1.2 hi=0.8,1.3,1.2 max_deg=30 step=0.025 loose=
 
 # Every edge cut and every face remeshed at 4 cm, like the Titan, the ASC and the Resonic (#213,
 # #172, #173): the bevel strips' rows and the long fans over the big panels are slivers otherwise.
-Refine step=0.04
+Refine step=0.04 max=0.2 thin=2
 
 # Second pass, the user's follow-up (#537, 2026-11-16: the front lip's bottom edge, seen from above,
 # round instead of angled). [O] The lip's bottom edge is the zone's outline (the underside, black

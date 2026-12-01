@@ -64,6 +64,8 @@ pub(super) enum ResTab {
     Chart,
     Records,
     League,
+    /// #578: the run of a weekly challenge (`results_weekly.rs`), the only tab of one
+    Daily,
 }
 
 impl ResTab {
@@ -74,6 +76,7 @@ impl ResTab {
             ResTab::Chart => ("RACE CHART", ui_font::icon::ACTIVITY),
             ResTab::Records => ("RECORDS", ui_font::icon::BAR_CHART),
             ResTab::League => ("LEAGUE", ui_font::icon::TROPHY),
+            ResTab::Daily => ("YOUR RUN", ui_font::icon::LIST_ORDERED),
         }
     }
 }
@@ -153,6 +156,7 @@ impl Game {
             GameType::TimeAttack => "TIME ATTACK",
             GameType::Knockout => "KNOCKOUT",
             GameType::GhostMode => "GHOST RACE",
+            GameType::Multi => "MULTIPLAYER",
         }
     }
 
@@ -173,8 +177,8 @@ impl Game {
                     pts: (!time_attack).then_some(pts),
                     time,
                     best,
-                    nick: rc.driver.nick.to_uppercase(),
-                    name: rc.driver.name.to_uppercase(),
+                    nick: race.shown_nick(slot).to_uppercase(),
+                    name: race.shown_name(slot).to_uppercase(),
                     car: self.cars.iter().find(|x| x.id == rc.car_id).map_or(String::new(), |x| x.name.to_uppercase()),
                     colour: (u32::from(c[0]) << 16) | (u32::from(c[1]) << 8) | u32::from(c[2]),
                     human: rc.human,
@@ -240,13 +244,17 @@ impl Game {
         let tab = self.results_tab();
         let header = self.results_header(tab);
         Self::glass_furniture(b, d, self.t, &header, "FINISH", GlassRules::None);
-        let code = format!("{} \u{b7} {} {} \u{b7} {}", tr.name.to_uppercase(), laps, if laps == 1 { "LAP" } else { "LAPS" }, difficulty_name(self.settings.difficulty).to_uppercase());
+        // a network race has no difficulty (#7)
+        let kind = if self.multi() { "MULTIPLAYER".to_string() } else { difficulty_name(self.settings.difficulty).to_uppercase() };
+        let code = if tab == ResTab::Daily { self.run_code() } else { format!("{} \u{b7} {} {} \u{b7} {kind}", tr.name.to_uppercase(), laps, if laps == 1 { "LAP" } else { "LAPS" }) };
         Self::glass_title(b, d, "results", &code);
         Self::glass_plate(b, d, (d.r(1021.0), d.t(GLASS_PLATE_TOP), d.d(234.0), d.d(119.0)), "187-R-12", "RESULTSCREEN");
         Self::glass_version(b, d);
         let tabs = self.results_tabs();
         let labels: Vec<(&str, char)> = tabs.iter().map(|t| t.label()).collect();
-        self.glass_tabbar(b, d, &labels, tabs.iter().position(|&t| t == tab).unwrap_or(0));
+        if tab != ResTab::Daily {
+            self.glass_tabbar(b, d, &labels, tabs.iter().position(|&t| t == tab).unwrap_or(0));
+        }
         let rows = self.results_rows(r);
         match tab {
             ResTab::Classification if !rows.is_empty() => {
@@ -260,6 +268,7 @@ impl Game {
             ResTab::Laps | ResTab::Chart => {}
             ResTab::Records => self.records_tab(b, d, &tr.name.to_uppercase(), laps, pulse),
             ResTab::League => self.league_tab(b, d, LeagueView { pulse }),
+            ResTab::Daily => self.run_results_tab(b, d, pulse),
         }
         if !self.asking() {
             let mut hints: Vec<(&[usize], &str)> = Vec::new();
@@ -269,10 +278,20 @@ impl Game {
             match tab {
                 ResTab::Classification => hints.push((&[9, 10], "DRIVER")),
                 ResTab::Laps | ResTab::Chart if rows.len() > 1 => hints.push((&[0, 1], "DRIVER")),
+                ResTab::Daily if self.run_rows().len() > 1 => hints.push((&[9, 10], "LAP")),
                 _ => {}
             }
-            hints.push((&[2], if self.results_has_league() && tab != ResTab::League { "STANDINGS" } else { "CONTINUE" }));
-            hints.push((&[13], "WATCH"));
+            // a lobby's network race (#7): Enter goes back to the room, Esc leaves the session (not offered once the
+            // player was removed from it, #713)
+            let room = self.game_type == GameType::Multi && self.net_seated();
+            let run = tab == ResTab::Daily;
+            hints.push((&[2], if room && run { "BACK TO THE ROOM" } else if room { "ROOM" } else if self.results_has_league() && tab != ResTab::League { "STANDINGS" } else { "CONTINUE" }));
+            if !run {
+                hints.push((&[13], "WATCH"));
+            }
+            if room {
+                hints.push((&[3], "LEAVE"));
+            }
             Self::glass_hints(b, d, self.controls.last, &hints, 626.0);
         }
     }
@@ -280,6 +299,10 @@ impl Game {
     /// The tabs the race has: Classification and Race chart need a field (a Time attack has none), Laps the race sheet,
     /// Records the tables the race entered (Knockout enters none), League a league race's standings.
     fn results_tabs(&self) -> Vec<ResTab> {
+        // #578: a weekly run has its own page and nothing else
+        if self.run_results() {
+            return vec![ResTab::Daily];
+        }
         let ta = self.game_type == GameType::TimeAttack;
         let mut tabs = Vec::new();
         if !ta {
@@ -309,6 +332,12 @@ impl Game {
     }
 
     /// The tab on show; the League results screen (`Screen::LeagueResults`) is always the League tab.
+    /// The tab bar's lit tab (left to right), for a click on another (#557).
+    pub(super) fn results_tab_index(&self) -> usize {
+        let t = self.results_tab();
+        self.results_tabs().iter().position(|&x| x == t).unwrap_or(0)
+    }
+
     pub(super) fn results_tab(&self) -> ResTab {
         let tabs = self.results_tabs();
         if self.screen == Screen::LeagueResults && tabs.contains(&ResTab::League) {
@@ -339,6 +368,7 @@ impl Game {
         let n = self.results.len().min(8);
         match self.results_tab() {
             ResTab::Classification => self.sel = if down { (self.sel + 1).min(n.saturating_sub(1)) } else { self.sel.saturating_sub(1) },
+            ResTab::Daily => self.run_step(down),
             ResTab::Laps => {
                 let laps = self.results.get(self.sel).and_then(|r| self.results_sheet.as_ref()?.cars.get(r.0)).map_or(0, |c| c.lap_ms.len());
                 let max = laps - laps_geometry(laps).1;
@@ -378,6 +408,7 @@ impl Game {
             ResTab::Chart => format!("{} // RESULTS // RACE CHART", self.results_mode()),
             ResTab::Records => format!("{} // RESULTS // RECORDS", self.results_mode()),
             ResTab::League => self.league_header(),
+            ResTab::Daily => "MULTIPLAYER // WEEKLY CHALLENGE // RESULTS".to_owned(),
         }
     }
 
@@ -409,6 +440,8 @@ impl Game {
             let on = i == sel;
             let prev_special = i > 0 && (i - 1 == sel || rows[i - 1].human);
             let top = Self::row_chrome(b, d, (ix, iy), i, (row.human, on, prev_special), pulse);
+            // REMASTER (#557): a click selects the driver (the card shows them)
+            menu_hits::hit(menu_hits::MenuAct::Row { i, act: menu_hits::RowAct::Select }, [d.x(ix + 10.0), top, d.d(738.0), d.d(39.0)]);
             self.results_row(b, d, rows, row, (d.x(ix + ROW_X), top + d.d(1.0)), on);
         }
     }

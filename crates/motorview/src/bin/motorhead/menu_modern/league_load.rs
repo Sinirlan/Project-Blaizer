@@ -144,6 +144,8 @@ pub(super) struct Standings<'a> {
     pub row_w: f32,
     pub cols: Cols,
     pub zone: fn(usize, usize) -> Option<bool>,
+    /// the AI style the AI places are named in (`Place::shown_nick`, #577 phase 4)
+    pub style: motor_sim::AiStyle,
 }
 
 /// The first card of the window: the selection on its fourth card, no blank end (the mockup's `first`).
@@ -214,6 +216,8 @@ impl Game {
         let codes = self.track_codes();
         let f = window_first(sel, n);
         for (k, l) in self.leagues.iter().enumerate().skip(f).take(VIEW) {
+            // REMASTER (#557): a click selects the save, a click on the selected one loads it
+            menu_hits::hit(menu_hits::MenuAct::Row { i: k, act: menu_hits::RowAct::Open }, menu_hits::design(d, (SLOT.0, SLOT.1 + STEP * (k - f) as f32, SLOT.2, SLOT.3)));
             self.league_slot(b, d, (k - f, l, &Save::of(l, &codes)), (k == sel, k == self.league), pulse);
         }
         // `.scrollbar`: 3 px at x 370 past eight cards, the thumb the share shown
@@ -496,7 +500,7 @@ impl Game {
     /// pixel apart, ten px in from the panel's edges; your row has the blue fill, the zone bars show once the season has
     /// started.
     fn league_standings(&self, b: &mut Batch, d: Glass, l: &League, sv: &Save, (ix, iy): (f32, f32), row_h: f32) {
-        let s = Standings { table: l.division(sv.div), div: sv.div, started: sv.started, dim: false, origin: (ix, iy), top: ROWS_TOP, row_h, row_w: INNER_W - 20.0, cols: LOAD_COLS, zone: league::zone };
+        let s = Standings { table: l.division(sv.div), div: sv.div, started: sv.started, dim: false, origin: (ix, iy), top: ROWS_TOP, row_h, row_w: INNER_W - 20.0, cols: LOAD_COLS, zone: league::zone, style: self.settings.ai_style };
         Self::standings(b, d, &s);
     }
 
@@ -554,7 +558,7 @@ impl Game {
             m.halo(&bar, d.d(6.0), rgb_hex(col, 1.0));
             m.fill(&bar, rgb_hex(col, 1.0), d.px);
             b.mesh(&m);
-            let nick = p.p.nick.to_uppercase();
+            let nick = p.shown_nick(s.style).to_uppercase();
             let pic_h = (c.pic_w * 56.0 / 90.0).round();
             Self::results_portrait(b, d, &motorview::ui::duo_key(&p.p.picture), &nick, (cx(56.0), cy - d.d(pic_h * 0.5), d.d(c.pic_w), d.d(pic_h)));
             // the nick, YOU after yours
@@ -594,7 +598,7 @@ impl Game {
         let codes = self.track_codes();
         let Some(t) = l.next_track(&codes) else { return };
         let tr = &self.tracks[t];
-        let rival = l.division(sv.div).iter().find(|p| !p.human).map_or(String::new(), |p| p.p.nick.to_uppercase());
+        let rival = l.division(sv.div).iter().find(|p| !p.human).map_or(String::new(), |p| p.shown_nick(self.settings.ai_style).to_uppercase());
         let laps = tr.laps;
         let parts = [
             ("Beat ".to_string(), false),

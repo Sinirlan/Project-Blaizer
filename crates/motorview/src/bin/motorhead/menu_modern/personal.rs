@@ -24,8 +24,13 @@ const CAREER: usize = 3;
 const RECORDS: usize = 4;
 
 /// The Driver tab's rows as the Classic screen numbers them (`PERSONAL_ROWS`): Name, Team, Colour,
-/// Confirmations, Intro movies, System (Metric / Imperial, #501). The row ids are what `Game::editing` holds.
-const DRIVER_ROWS: [usize; 6] = [0, 1, 2, 17, 18, 19];
+/// Confirmations, Intro movies, System (Metric / Imperial, #501), Random weather (#201), and Log detail (#637: 23, after
+/// the Classic screen's last row, since only this screen has it). The row ids are what `Game::editing` holds.
+const DRIVER_ROWS: [usize; 8] = [0, 1, 2, 17, 18, 19, WEATHER_ROW, LOG_ROW];
+/// The Random weather row (`DRIVER_ROWS`; the Classic screen's row 20).
+const WEATHER_ROW: usize = 20;
+/// The Log detail row (`DRIVER_ROWS`).
+const LOG_ROW: usize = 23;
 
 /// The cards of the tabs (design px): the Driver tab's rows card and its on-track card, and the full-width body.
 const DRIVER_CARD: (f32, f32, f32, f32) = (62.0, 228.0, 560.0, 372.0);
@@ -67,6 +72,9 @@ const HELP_COLOUR: &str = "Your driver colour: your dot on the map, your name pl
 const HELP_CONFIRM: &str = "Whether the game asks before it quits. On asks; Off and No exit do not.";
 const HELP_INTRO: &str = "Play the intro movies when the game starts.";
 const HELP_UNITS: &str = "Metric shows km/h and km, Imperial mph and miles: the speedometer, the replays, the lap analysis, the statistics and the track lengths.";
+// [O] front.rs `roll_weather`: offline races in Remaster only, one in four by default (`weather::TABLE`), never RedRock
+const HELP_WEATHER: &str = "About one race in four turns wet: an overcast sky, the sound of rain and less grip on asphalt, concrete and kerbs. Rolled in Remaster only, never on RedRock; online rooms and weekly runs have the server's weather.";
+const HELP_LOG: &str = "What the game writes to motorhead.log beside settings.cfg, for a bug report. Normal: start-up, races, problems. Detailed and Trace add more; Trace is a big file. No names or addresses.";
 const HELP_CUSTOM: &str = "Race in your own paint. Off: every car keeps its stock colours.";
 // [O] 08-missing-features 8.5: the third zone is on three of the shipped cars
 const HELP_PAINT: [&str; 3] = [
@@ -77,6 +85,8 @@ const HELP_PAINT: [&str; 3] = [
 /// The palette's line on the finish tabs (#135), under the paint's help.
 const HELP_FINISH: &str = "Gloss, metallic or pearl: the tabs over the grid. Every paint keeps its own finish.";
 /// The confirmations as the modern screen names them (`CONFIRMATIONS` is the file's spelling).
+/// The log detail levels as the menu names them (`motor_log::Level` order).
+const LOG_NAMES: [&str; 3] = ["Normal", "Detailed", "Trace"];
 const CONFIRM_NAMES: [&str; 3] = ["Off", "On", "No exit"];
 
 /// `.note`: the small captions' paler blue.
@@ -326,18 +336,24 @@ fn metallic(m: &mut Mesh, d: Glass, (x, y, w, h): (f32, f32, f32, f32), r: f32, 
     }
 }
 
-/// REMASTER a pearl swatch over its colour (#351) [design choice, no mockup]: the paint turning towards its edge colour
-/// (`pearl_edge`) from the top-left to the bottom-right, a soft white sheen in the top-left corner (fainter than
-/// Metallic's) and a few very fine flake dots placed by a hash of `seed`. Arguments as `metallic`.
+/// REMASTER a pearl swatch over its colour (#351, #556) [design choice, no mockup]: the paint turning towards its edge
+/// colour (`pearl_turned` by `PEARL_TURN`) from the top-left to the bottom-right, a soft sheen in its lit colour
+/// (`PEARL_LIT_TURN`, the other way) in the top-left corner and a few very fine flake dots placed by a hash of `seed`.
+/// Arguments as `metallic`.
 fn pearl(m: &mut Mesh, d: Glass, rgb: [u8; 3], (x, y, w, h): (f32, f32, f32, f32), r: f32, seed: u32, a: f32) {
     let body = vec::rounded_rect(x, y, w, h, r);
     let diag = |q: [f32; 2]| (((q[0] - x) / w + (q[1] - y) / h) * 0.5).clamp(0.0, 1.0);
-    let edge = pearl_edge(rgb);
+    let edge = pearl_turned(rgb, PEARL_TURN);
+    let lit = pearl_turned(rgb, PEARL_LIT_TURN);
     m.fill_with(&body, &|q| {
-        let t = ((diag(q) - 0.2) / 0.8).clamp(0.0, 1.0);
-        [edge[0], edge[1], edge[2], 0.9 * a * t * t * (3.0 - 2.0 * t)]
+        let t = ((diag(q) - 0.35) / 0.65).clamp(0.0, 1.0);
+        [edge[0], edge[1], edge[2], 0.95 * a * t * t * (3.0 - 2.0 * t)]
     }, d.px);
-    m.fill_with(&body, &|q| [1.0, 1.0, 1.0, 0.32 * a * (1.0 - diag(q) / 0.4).max(0.0)], d.px);
+    m.fill_with(&body, &|q| {
+        let t = (1.0 - diag(q) / 0.5).max(0.0);
+        [lit[0], lit[1], lit[2], 0.85 * a * t * t * (3.0 - 2.0 * t)]
+    }, d.px);
+    m.fill_with(&body, &|q| [1.0, 1.0, 1.0, 0.18 * a * (1.0 - diag(q) / 0.25).max(0.0)], d.px);
     // flake: about one faint dot per 60 square px, finer and fewer than Metallic's
     let n = ((w * h) / (60.0 * d.d(1.0).powi(2))).round().max(3.0) as u32;
     let dot = d.d(0.5).max(0.7);
@@ -355,11 +371,14 @@ fn pearl(m: &mut Mesh, d: Glass, rgb: [u8; 3], (x, y, w, h): (f32, f32, f32, f32
     }
 }
 
-/// A pearl paint's edge colour on the swatches: the colour turned about the grey axis by `PEARL_TURN`, greys first given
-/// a little warm chroma (`PEARL_SEED`, times the paint's brightness), as paint.wgsl `fin_shade` does with `fin_pearl()`
+/// paint.wgsl `FIN_PEARL_TURN` / `FIN_PEARL_LIT_TURN` (#556) [APPROX: hand copies of the preset; keep in step].
+const PEARL_TURN: f32 = -1.3;
+const PEARL_LIT_TURN: f32 = 0.9;
+
+/// A pearl paint's colour turned by `turn` radians about the grey axis, greys first given a little warm chroma
+/// (`PEARL_SEED`, times the paint's brightness), as paint.wgsl `fin_shade` does with `fin_pearl()`
 /// [APPROX: mirrors the preset by hand; keep in step].
-fn pearl_edge(rgb: [u8; 3]) -> [f32; 3] {
-    const PEARL_TURN: f32 = 0.6;
+fn pearl_turned(rgb: [u8; 3], turn: f32) -> [f32; 3] {
     const PEARL_SEED: f32 = 1.2;
     const SEED_DIR: [f32; 3] = [0.40, -0.25, -0.15];
     let c = rgb.map(|v| f32::from(v) / 255.0);
@@ -368,7 +387,7 @@ fn pearl_edge(rgb: [u8; 3]) -> [f32; 3] {
     let seed = PEARL_SEED * peak.min(1.0) * (1.0 - (chroma * 4.0).clamp(0.0, 1.0));
     let c = [c[0] + SEED_DIR[0] * seed, c[1] + SEED_DIR[1] * seed, c[2] + SEED_DIR[2] * seed];
     let k = 0.577_350_3_f32;
-    let (cs, sn) = (PEARL_TURN.cos(), PEARL_TURN.sin());
+    let (cs, sn) = (turn.cos(), turn.sin());
     let dot = k * (c[0] + c[1] + c[2]);
     let cross = [k * (c[2] - c[1]), k * (c[0] - c[2]), k * (c[1] - c[0])];
     std::array::from_fn(|i| (c[i] * cs + cross[i] * sn + k * dot * (1.0 - cs)).clamp(0.0, 1.0))
@@ -570,6 +589,29 @@ impl Game {
                     s.units = if right { Units::Imperial } else { Units::Metric };
                 }
                 19 if enter => s.units = s.units.flip(),
+                WEATHER_ROW if left || right => {
+                    if s.random_weather == right {
+                        e = Some(ev::CURSOR_END);
+                    }
+                    s.random_weather = right;
+                }
+                WEATHER_ROW if enter => s.random_weather ^= true,
+                LOG_ROW if left || right => {
+                    let all = motor_log::Level::ALL;
+                    let at = all.iter().position(|l| *l == s.log_level).unwrap_or(0);
+                    match if right { Some(at + 1).filter(|&n| n < all.len()) } else { at.checked_sub(1) } {
+                        Some(to) => {
+                            s.log_level = all[to];
+                            self.apply_log_level();
+                        }
+                        None => e = Some(ev::CURSOR_END),
+                    }
+                }
+                LOG_ROW if enter => {
+                    let all = motor_log::Level::ALL;
+                    s.log_level = all[(all.iter().position(|l| *l == s.log_level).unwrap_or(0) + 1) % all.len()];
+                    self.apply_log_level();
+                }
                 _ => {}
             }
         }
@@ -610,6 +652,38 @@ impl Game {
         if e.is_some() {
             self.ev_override = e;
         }
+    }
+
+    /// REMASTER (#557): a click on palette cell `k`. Closed, it first opens the palette on the selected paint card (Enter:
+    /// refused with the error sound while custom paint is off); then it paints with the cell, as the arrows do, and a click
+    /// on the cell the cursor is on keeps the colour (Enter).
+    pub(super) fn palette_click(&mut self, k: usize) {
+        let was_open = self.paint_pick.is_some();
+        if !was_open {
+            self.key(KeyCode::Enter);
+        }
+        let Some(mut p) = self.paint_pick else { return };
+        let sw = paint_grid();
+        if k >= sw.len() {
+            return;
+        }
+        if was_open && p.cursor == k {
+            return self.key(KeyCode::Enter);
+        }
+        let from = p.cursor;
+        p.cursor = k;
+        self.settings.car_colours[p.zone] = sw[k].rgb;
+        self.paint_pick = Some(p);
+        self.save_settings();
+        if was_open {
+            self.sfx.push(Sfx::Menu(if k > from { ev::ARROW_RIGHT } else { ev::ARROW_LEFT }));
+        }
+    }
+
+    /// REMASTER (#557): the finish of the open palette's paint (the position in Gloss, Metallic, Pearl), for the finish tabs.
+    pub(super) fn palette_finish(&self) -> Option<usize> {
+        let p = self.paint_pick?;
+        PaintFinish::ALL.iter().position(|f| *f == self.settings.car_finish[p.zone])
     }
 
     /// The palette's finish tabs (#135, #351): Q / E (LB / RB) while the cursor is open step the paint to the previous /
@@ -708,16 +782,20 @@ impl Game {
         let typing = |row: usize| self.osk.is_none() && matches!(&self.editing, Some((r, _)) if *r == row);
         let sw = strip_swatches(&self.strip);
         let at = swatch_at(&self.strip, &sw, s.player_colour);
-        let row = |label: &str, help: &str, val: PauseVal| PauseItem::Row(PauseRow { label: label.into(), help: help.into(), val, dim: 1.0 });
+        let row = |label: &str, help: &str, val: PauseVal| PauseItem::Row(PauseRow { label: label.into(), help: help.into(), val, dim: 1.0, sub: false });
         vec![
             PauseItem::Head("Driver".into()),
-            row("Name", HELP_NAME, PauseVal::Text { value: s.player_name.clone(), max: NAME_MAX, editing: typing(0) }),
-            row("Team", HELP_TEAM, PauseVal::Text { value: s.team.clone(), max: TEAM_MAX, editing: typing(1) }),
+            row("Name", HELP_NAME, PauseVal::Text { hint: None, value: s.player_name.clone(), max: NAME_MAX, edit: self.edit_at(typing(0), 0, &s.player_name) }),
+            row("Team", HELP_TEAM, PauseVal::Text { hint: None, value: s.team.clone(), max: TEAM_MAX, edit: self.edit_at(typing(1), 1, &s.team) }),
             row("Driver colour", HELP_COLOUR, PauseVal::Swatch { rgb: s.player_colour, name: swatch_name(&self.strip, &sw, s.player_colour).to_string(), first: at == 0, last: at + 1 >= sw.len() }),
             PauseItem::Head("Menus".into()),
             row("Confirmations", HELP_CONFIRM, PauseVal::Choice(CONFIRM_NAMES.iter().map(|n| n.to_string()).collect(), s.menu_confirmation)),
             row("Intro movies", HELP_INTRO, PauseVal::Switch(s.intro)),
             row("Units", HELP_UNITS, PauseVal::Choice(vec!["Metric".into(), "Imperial".into()], s.units.imperial() as usize)),
+            PauseItem::Head("Racing".into()),
+            row("Random weather", HELP_WEATHER, PauseVal::Switch(s.random_weather)),
+            PauseItem::Head("System".into()),
+            row("Log detail", HELP_LOG, PauseVal::Choice(motor_log::Level::ALL.iter().map(|l| LOG_NAMES[*l as usize].to_string()).collect(), motor_log::Level::ALL.iter().position(|l| *l == s.log_level).unwrap_or(0))),
         ]
     }
 
@@ -793,7 +871,7 @@ impl Game {
     /// `pitch` above, in `paint`. The viewport is the sphere's square, so the car never crosses it. None until the
     /// garage scene is up.
     pub(super) fn car_preview(&self, size: (u32, u32), d: Glass, centre: (f32, f32), across: f32, (angle, pitch): (f32, f32), paint: LivePaint) -> Option<Layer> {
-        if self.loaded != Loaded::Garage {
+        if self.loaded != Loaded::Menu {
             return None;
         }
         let p = self.preview_pose(size, d, centre, across, (angle, pitch), PREVIEW_ZOOM)?;
@@ -812,7 +890,7 @@ impl Game {
         let ground = self.garage_wheels.get(k).map_or(0.0, |(h, r)| h[0].y - r);
         let model = Mat4::from_translation(spot - Vec3::Y * ground) * Mat4::from_mat3(Mat3::from_rotation_y((-dir.x).atan2(-dir.z)));
         let mut cars = Vec::new();
-        if self.loaded == Loaded::Garage {
+        if self.loaded == Loaded::Menu {
             cars.push((k * CAR_MESHES, model));
             if let Some((hubs, _)) = self.garage_wheels.get(k) {
                 cars.extend(hubs.iter().enumerate().map(|(w, h)| (k * CAR_MESHES + 1 + w, model * Mat4::from_translation(*h))));
@@ -989,6 +1067,12 @@ impl Game {
         let rect = (d.x(x), d.y(y), d.d(SLOT.2), d.d(SLOT.3));
         let a = if i > 0 && !s.custom_car_colours { 0.4 } else { 1.0 };
         let (on, parked) = (sel && self.paint_pick.is_none(), sel && self.paint_pick.is_some());
+        // REMASTER (#557): the switch card toggles on a click; a paint card is selected, then opens its palette. While the
+        // palette is open a click elsewhere keeps the colour (`menu_click`).
+        if self.paint_pick.is_none() {
+            let act = if i == 0 { menu_hits::RowAct::Enter } else { menu_hits::RowAct::Open };
+            menu_hits::hit(menu_hits::MenuAct::Row { i, act }, [rect.0, rect.1, rect.2, rect.3]);
+        }
         let mut m = Mesh::default();
         glass_card(&mut m, d, rect, d.d(12.0), (0.13 * a, 0.04 * a), if parked { 0.55 } else { 0.36 * a }, (10.0, 26.0, 0.45 * a), 0.35 * a, None);
         if on {
@@ -1022,6 +1106,31 @@ impl Game {
         b.font_text(HudFont::GlassMed, &text, d.x(x + 56.0 + lead + 7.0), d.cap_top(HudFont::GlassMed, 13.0, mid - d.d(lh * 0.5), Some(lh)), &st);
     }
 
+    /// The palette's 80 cells in `finish` (fill, gloss or sheen, inset line); `clickable`: each records its click region.
+    fn livery_cells(m: &mut Mesh, d: Glass, grid: &[PaintSwatch], finish: PaintFinish, clickable: bool) {
+        let (px, py, _, _) = PALETTE_CARD;
+        let size = d.d(PAL_CELL);
+        for (k, s) in grid.iter().enumerate() {
+            let x = d.x(px + 22.0 + (PAL_CELL + PAL_GAP) * (k % PAL_COLS) as f32);
+            let y = d.y(py + 80.0 + (PAL_CELL + PAL_GAP) * (k / PAL_COLS) as f32);
+            // REMASTER (#557): a click paints with the cell; closed, it first opens the palette on the selected paint card
+            // (not on the switch card, where Enter would toggle custom paint)
+            if clickable {
+                let pad = d.d(PAL_GAP * 0.5);
+                menu_hits::hit(menu_hits::MenuAct::Cell(k), [x - pad, y - pad, size + 2.0 * pad, size + 2.0 * pad]);
+            }
+            let r = vec::rounded_rect(x, y, size, size, d.d(3.0));
+            m.fill(&r, rgb_hex(s.rgb, 1.0), d.px);
+            if finish == PaintFinish::Gloss {
+                // APPROX: the 6 px inset glow along the top as a fade over the chip
+                m.fill_with(&r, &|q| [1.0, 1.0, 1.0, 0.10 * (1.0 - ((q[1] - y) / size).clamp(0.0, 1.0))], d.px);
+            } else {
+                finish_sheen(m, d, finish, s.rgb, (x, y, size, size), d.d(3.0), k as u32, 1.0);
+            }
+            m.stroke(&vec::rounded_rect(x + d.d(0.5), y + d.d(0.5), size - d.d(1.0), size - d.d(1.0), d.d(2.5)), true, d.w(1.0), Ends::Round, [1.0, 1.0, 1.0, 0.22], d.px);
+        }
+    }
+
     /// The palette card (#135): its caption and the cursor's place, the Gloss / Metallic tabs with the shoulder keys,
     /// the 4 x 20 grid in the paint's finish (the paint's nearest swatch ringed white, the cursor orange), the paint
     /// big with its name, finish and hex, and the selected card's help. It shows Paint 1 while Custom paint is selected.
@@ -1036,23 +1145,19 @@ impl Game {
         if pick.is_some() {
             sel_rim(&mut m, d, rect, pulse, 1.0);
         }
+        b.mesh(&m);
         // `.swgrid` in the #135 state: 3 px corners, the rings 3 px out with 5 px corners
         let grid = paint_grid();
         let at = grid_at(c);
         let size = d.d(PAL_CELL);
-        for (k, s) in grid.iter().enumerate() {
-            let x = d.x(px + 22.0 + (PAL_CELL + PAL_GAP) * (k % PAL_COLS) as f32);
-            let y = d.y(py + 80.0 + (PAL_CELL + PAL_GAP) * (k / PAL_COLS) as f32);
-            let r = vec::rounded_rect(x, y, size, size, d.d(3.0));
-            m.fill(&r, rgb_hex(s.rgb, 1.0), d.px);
-            if finish == PaintFinish::Gloss {
-                // APPROX: the 6 px inset glow along the top as a fade over the chip
-                m.fill_with(&r, &|q| [1.0, 1.0, 1.0, 0.10 * (1.0 - ((q[1] - y) / size).clamp(0.0, 1.0))], d.px);
-            } else {
-                finish_sheen(&mut m, d, finish, s.rgb, (x, y, size, size), d.d(3.0), k as u32, 1.0);
-            }
-            m.stroke(&vec::rounded_rect(x + d.d(0.5), y + d.d(0.5), size - d.d(1.0), size - d.d(1.0), d.d(2.5)), true, d.w(1.0), Ends::Round, [1.0, 1.0, 1.0, 0.22], d.px);
-        }
+        // #571 phase 4: the 80 cells and their click regions read no clock (the rings over them do)
+        let clickable = pick.is_some() || sel > 0;
+        ui_runs::cached(b, RunKey::new("livery_grid").glass(d).u(finish as usize).b(clickable), |b| {
+            let mut m = Mesh::default();
+            Self::livery_cells(&mut m, d, grid, finish, clickable);
+            b.mesh(&m);
+        });
+        let mut m = Mesh::default();
         // the rings over every chip: the current paint's white, then the cursor's orange
         for (k, cursor) in [(at, false), (pick.map_or(usize::MAX, |p| p.cursor), true)] {
             if k >= grid.len() || (!cursor && pick.is_some_and(|p| p.cursor == at)) {
@@ -1125,6 +1230,10 @@ impl Game {
                 m.halo(&line, d.d(8.0), hex(G_ORANGE, if open { 0.5 } else { 0.25 }));
                 m.fill(&line, hex(G_ORANGE, if open { 1.0 } else { 0.6 }), d.px);
             }
+            // REMASTER (#557): while the palette is open the names pick the finish
+            if open {
+                menu_hits::hit(menu_hits::MenuAct::Chip(runs.len()), [tx - d.d(8.0), mid - d.d(14.0), w + d.d(16.0), d.d(28.0)]);
+            }
             runs.push((f.name(), tx, st));
             tx += w + d.d(22.0);
         }
@@ -1184,6 +1293,8 @@ impl Game {
             let typing = self.osk.is_none() && matches!(&self.editing, Some((r, _)) if *r == 3 + i);
             let on = i == sel && self.editing.is_none();
             let rect = (d.x(x), d.y(y), d.d(KEY_CARD.0), d.d(KEY_CARD.1));
+            // REMASTER (#557): a key card is a text field: a click selects it and starts typing, as Name and Team do
+            menu_hits::hit(menu_hits::MenuAct::Row { i, act: menu_hits::RowAct::Enter }, [rect.0, rect.1, rect.2, rect.3]);
             let mut m = Mesh::default();
             glass_card(&mut m, d, rect, d.d(12.0), (0.13, 0.04), 0.36, (10.0, 26.0, 0.45), 0.35, None);
             if on {
@@ -1201,12 +1312,12 @@ impl Game {
             let dw = b.font_width(HudFont::Glass, &digit, &st) - st.tracking;
             b.font_text(HudFont::Glass, &digit, cap.0 + (cap.2 - dw) * 0.5, d.cap_top(HudFont::Glass, 17.0, cap.1, Some(32.0)), &st);
             // the 490 px field: no counter (127 characters), its end shown while typed into
-            let val = PauseVal::Text { value: s.short_keys[i].clone(), max: SHORT_KEY_MAX, editing: typing };
+            let val = PauseVal::Text { hint: None, value: s.short_keys[i].clone(), max: SHORT_KEY_MAX, edit: self.edit_at(typing, 3 + i, &s.short_keys[i]) };
             self.pause_control(b, d, &val, (d.x(x + 62.0), d.x(x + 62.0 + 490.0)), d.y(y + 16.0 + 13.0), false, 1.0);
         }
         // the lobby line, centred under the cards: the tag, 12 px, then "IN THE LOBBY: NAME: message" (the name in
         // the driver colour, the message as typed)
-        let tag = "STORED FOR THE MULTIPLAYER LOBBY · NOT USED YET";
+        let tag = "SENT WITH 0-9 IN A MULTIPLAYER ROOM AND RACE";
         let me = if s.player_name.is_empty() { "PLAYER".to_string() } else { s.player_name.to_uppercase() };
         let msg = if s.short_keys[sel].is_empty() { "--" } else { s.short_keys[sel].as_str() };
         let parts = [("IN THE LOBBY: ".to_string(), NOTE), (format!("{me}: "), rgb_hex(s.player_colour, 1.0)), (msg.to_string(), WHITE)];
@@ -1224,7 +1335,7 @@ impl Game {
     /// Two AI drivers for the sample standings: (nick, colour, car) of the first two profiles of the install
     /// [design choice]; dashes when there are none.
     fn sample_rivals(&self) -> [(String, [u8; 3], String); 2] {
-        let pick = |i: usize| self.profiles.get(i).map_or_else(|| ("--".to_string(), [0x8f, 0xb5, 0xc9], String::new()), |p| (p.nick.to_uppercase(), p.colour, p.cars[0].to_uppercase()));
+        let pick = |i: usize| self.profiles.get(i).map_or_else(|| ("--".to_string(), [0x8f, 0xb5, 0xc9], String::new()), |p| (p.shown_nick(self.settings.ai_style).to_uppercase(), p.colour, p.cars[0].to_uppercase()));
         [pick(0), pick(1)]
     }
 
@@ -1390,7 +1501,7 @@ impl Game {
         let cars = self.records_cars;
         let (cols, rows) = records_table(&self.stats, &self.tracks.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), &self.cars.iter().map(|c| (c.id, c.name.as_str())).collect::<Vec<_>>(), cars, self.settings.units);
         let (x, y, _, _) = RECORDS_PANEL;
-        let table = GlassTable { rect: RECORDS_PANEL, head_y: 42.0, rows_y: 62.0, row_h: RECORD_ROW_H[cars as usize], cols: &cols, rows: &rows, sel: self.sel };
+        let table = GlassTable { rect: RECORDS_PANEL, head_y: 42.0, rows_y: 62.0, row_h: RECORD_ROW_H[cars as usize], cols: &cols, rows: &rows, sel: self.sel, show_sel: true };
         Self::glass_table(b, d, &table, pulse);
         Self::glass_subtabs(b, d, (x + 1.0 + 18.0, y + 1.0 + 10.0), &SUBTABS, cars as usize);
     }
@@ -1400,19 +1511,22 @@ impl Game {
 mod tests {
     use super::*;
 
-    /// #351: a pearl's swatch edge colour turns a coloured paint (red towards orange: green rises, red falls), gives white and
-    /// silver a warm tint to turn, and leaves black and the channel mean of a colour alone.
+    /// #351, #556: a pearl's swatch colours turn a coloured paint both ways (red: the edge towards magenta, blue rises and
+    /// red falls; lit towards gold, green rises), give white and silver a warm tint to turn, and leave black and the
+    /// channel mean of a colour alone.
     #[test]
-    fn pearl_edge_turns_colours_and_tints_greys() {
-        let red = pearl_edge([237, 29, 29]);
-        assert!(red[1] > 29.0 / 255.0 + 0.1 && red[0] < 237.0 / 255.0);
-        let white = pearl_edge([238, 238, 238]);
+    fn pearl_turned_turns_colours_and_tints_greys() {
+        let edge = pearl_turned([237, 29, 29], PEARL_TURN);
+        assert!(edge[2] > 29.0 / 255.0 + 0.1 && edge[0] < 237.0 / 255.0, "{edge:?}");
+        let lit = pearl_turned([237, 29, 29], PEARL_LIT_TURN);
+        assert!(lit[1] > 29.0 / 255.0 + 0.1 && lit[2] < 0.05, "{lit:?}");
+        let white = pearl_turned([238, 238, 238], PEARL_TURN);
         assert!(white.iter().any(|c| (c - white[0]).abs() > 0.05), "{white:?}");
-        assert_eq!(pearl_edge([0, 0, 0]), [0.0; 3]);
+        assert_eq!(pearl_turned([0, 0, 0], PEARL_TURN), [0.0; 3]);
         // the turn keeps the mean of the channels (before clamping): a mid colour that stays inside the gamut
-        let mid = pearl_edge([120, 100, 140]);
+        let mid = pearl_turned([120, 110, 130], PEARL_LIT_TURN);
         let mean = |c: [f32; 3]| (c[0] + c[1] + c[2]) / 3.0;
-        assert!((mean(mid) - (120.0 + 100.0 + 140.0) / 765.0).abs() < 0.02);
+        assert!((mean(mid) - (120.0 + 110.0 + 130.0) / 765.0).abs() < 0.02, "{mid:?}");
     }
 
     /// The shipped palette's last cells: 22 black, then #0a0000 and nine colours (Data/Default.ACT).

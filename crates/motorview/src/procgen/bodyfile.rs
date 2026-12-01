@@ -66,10 +66,10 @@ pub fn load(root: &Path, car: u32) -> Option<BodyStyle> {
     if let Ok(text) = std::fs::read_to_string(&p) {
         match from_text(&text) {
             Ok(style) => {
-                eprintln!("car{car:02}: body recipe from {}", p.display());
+                log::info!(target: "data", "car{car:02}: body recipe from {}", p.display());
                 return Some(style);
             }
-            Err(e) => eprintln!("{}: {e}", p.display()),
+            Err(e) => log::warn!(target: "data", "{}: {e}", p.display()),
         }
     }
     embedded(car).map(|t| from_text(t).unwrap_or_else(|e| panic!("embedded car{car:02}.body: {e}")))
@@ -174,6 +174,7 @@ pub fn from_text(text: &str) -> Result<BodyStyle, String> {
     let mut warps = Vec::new();
     let mut refine = 0.0;
     let mut refine_seams = false;
+    let (mut refine_max, mut refine_thin) = (0.0, 2.0);
     for (n, raw) in text.lines().enumerate() {
         let l = raw.split('#').next().unwrap_or("").trim();
         let mut it = l.split_whitespace();
@@ -225,6 +226,8 @@ pub fn from_text(text: &str) -> Result<BodyStyle, String> {
                     warps: Vec::new(),
                     refine: 0.0,
                     refine_seams: false,
+                    refine_max: 0.0,
+                    refine_thin: 2.0,
                 });
             }
             "MirrorGlass" => mirror_glass = Some(kv.rgb("rgb")?),
@@ -406,6 +409,9 @@ pub fn from_text(text: &str) -> Result<BodyStyle, String> {
             "Refine" => {
                 refine = kv.f("step")?;
                 refine_seams = kv.f_or("seams", 0.0)? != 0.0;
+                // #215: the adaptive refine, optional
+                refine_max = kv.f_or("max", 0.0)?;
+                refine_thin = kv.f_or("thin", 2.0)?;
             }
             _ => return Err(kv.err("unknown record".into())),
         }
@@ -435,6 +441,8 @@ pub fn from_text(text: &str) -> Result<BodyStyle, String> {
     st.warps = warps;
     st.refine = refine;
     st.refine_seams = refine_seams;
+    st.refine_max = refine_max;
+    st.refine_thin = refine_thin;
     Ok(st)
 }
 
@@ -591,7 +599,9 @@ fn vents_text(t: &mut String, st: &BodyStyle) {
     }
     if st.refine > 0.0 {
         // `seams` is optional and written only when set (#177)
-        *t += &format!("Refine step={}{}\n", st.refine, if st.refine_seams { " seams=1" } else { "" });
+        // `seams` and the adaptive `max` / `thin` (#215) are optional and written only when set
+        let adaptive = if st.refine_max > 0.0 { format!(" max={} thin={}", st.refine_max, st.refine_thin) } else { String::new() };
+        *t += &format!("Refine step={}{}{adaptive}\n", st.refine, if st.refine_seams { " seams=1" } else { "" });
     }
 }
 
@@ -617,6 +627,10 @@ mod tests {
         assert!(!st.refine_seams && !to_text(&st).contains("seams"));
         let st = from_text(&format!("{body}Refine step=0.04 seams=1\n")).unwrap();
         assert!(st.refine_seams && to_text(&st).contains("Refine step=0.04 seams=1"));
+        let st = from_text(&format!("{body}Refine step=0.04 seams=1 max=0.2 thin=2.5\n")).unwrap();
+        assert_eq!((st.refine_max, st.refine_thin), (0.2, 2.5));
+        assert!(to_text(&st).contains("Refine step=0.04 seams=1 max=0.2 thin=2.5"));
+        assert_eq!(from_text(&format!("{body}Refine step=0.04 max=0.2\n")).unwrap().refine_thin, 2.0);
         // the cars whose seams the mesh check showed closing without a new defect (#177, #387)
         for n in [1, 3, 4, 5, 6] {
             assert!(from_text(embedded(n).unwrap()).unwrap().refine_seams, "car {n}");

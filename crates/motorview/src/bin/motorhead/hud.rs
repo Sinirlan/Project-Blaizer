@@ -11,6 +11,7 @@
 use crate::front::{fmt_time, Game, RaceState};
 use crate::front::menu_modern::{glass_time, Glass};
 use crate::hud_glass::{self, Cluster, Msg, PlateStyle, Pos, RowGap, SplitRow, Splits, Stack};
+use motor_net::proto::GhostKind;
 use crate::hud_layout::{Extents, HudElem, HudLayout, HudRects, HudSettings, MapMode, Placement, Put, Rect, ELEM_SCALE};
 use glam::Vec3;
 use motor_sim::race::Gap;
@@ -90,6 +91,11 @@ fn label_centre(b: &mut Batch, parts: &[&str], cx: f32, y: f32) {
 fn number_right(b: &mut Batch, s: &str, right: f32, y: f32) {
     let w = b.hud_number_width(s, false);
     b.hud_number(s, right - w, y, false);
+}
+
+fn text_right(b: &mut Batch, s: &str, right: f32, y: f32, scale: f32, color: [f32; 4]) {
+    let w = b.text_width(s, scale);
+    b.text(s, right - w, y, scale, color);
 }
 
 fn number_centre(b: &mut Batch, s: &str, cx: f32, y: f32) {
@@ -239,6 +245,7 @@ pub fn elem_shown(g: &Game, r: &RaceState, e: HudElem) -> bool {
         // WRONG WAY shows with InfoDetail All (and Custom)
         HudElem::WrongWay => h.wrong_way && s.info_detail >= 2,
         HudElem::ModeTags => h.mode_tags,
+        HudElem::Chat => h.chat,
         HudElem::Proximity => h.proximity,
         HudElem::Plates => h.plates && s.name_plates > 0,
     }
@@ -277,6 +284,7 @@ fn home(e: HudElem, w: f32, map: (f32, f32), rows: usize) -> Rect {
         HudElem::Messages => hud_glass::messages_home(d),
         HudElem::WrongWay => hud_glass::wrong_way_home(d),
         HudElem::ModeTags => hud_glass::mode_tags_home(d),
+        HudElem::Chat => hud_glass::chat_home(d),
         // they follow cars in the world: only scaled, never moved
         HudElem::Proximity | HudElem::Plates => [0.0, 0.0, w, 480.0],
     }
@@ -304,19 +312,26 @@ fn box_for(h: &HudSettings, e: HudElem, w: f32, map: (f32, f32), rows: usize, pl
 /// REMASTER (#542 phase 3): every piece's box on a `w` wide canvas as the settings place it, for the HUD tab's
 /// thumbnail. A splits block with no rows still gets the three-row box, so the thumbnail can show it dashed. The
 /// Classic HUD has no layout: its pieces sit where the stock fit puts them.
-pub fn layout_boxes(g: &Game, r: &RaceState, w: f32) -> [Rect; 10] {
+pub fn layout_boxes(g: &Game, r: &RaceState, w: f32) -> [Rect; HudElem::COUNT] {
     let (map, rows) = sizes(g, r);
     let mut h = g.settings.hud;
     h.layout.custom &= g.settings.view.modern_hud();
+    // #703: laid out in the HUD's box, then moved to where the box sits on the canvas
+    let (w, x0) = h.hud_box(w);
     let pl = placement_w(g, r, w);
-    HudElem::ALL.map(|e| box_for(&h, e, w, map, if rows == 0 { 3 } else { rows }, pl))
+    HudElem::ALL.map(|e| {
+        let rc = box_for(&h, e, w, map, if rows == 0 { 3 } else { rows }, pl);
+        [rc[0] + x0, rc[1], rc[2], rc[3]]
+    })
 }
 
 /// REMASTER (#542): puts each piece on the canvas, by the stock auto-fit or by the player's layout, and records the
 /// box each one took for the layout editor.
 struct Lay<'a> {
     h: &'a HudSettings,
+    /// the box the pieces are laid out in (#703: the whole canvas, or its centre 16:9) and its left edge on the canvas
     w: f32,
+    x0: f32,
     map: (f32, f32),
     rows: usize,
     rects: HudRects,
@@ -354,19 +369,27 @@ impl Lay<'_> {
             stock
         };
         place(b, start, anchor, k, off);
+        // #703: into the box's place on the canvas (from `from`: the stock cluster's arrows stay round the car)
+        place(b, from, (0.0, 0.0), 1.0, (self.x0, 0.0));
         self.take(b, e, from);
     }
 
     /// The layout editor (#542): a piece that drew nothing gets the box it would be placed in (`box_for`).
     fn ghost(&mut self, e: HudElem, pl: Placement) {
         if self.rects.rects[e as usize].is_none() {
-            self.rects.rects[e as usize] = Some(box_for(self.h, e, self.w, self.map, self.rows, pl));
+            self.rects.rects[e as usize] = Some(self.box_at(e, pl));
         }
     }
 
     /// The layout editor (#542): the box of a piece that follows the cars (`box_for`).
     fn nominal(&mut self, e: HudElem, pl: Placement) {
-        self.rects.rects[e as usize] = Some(box_for(self.h, e, self.w, self.map, self.rows, pl));
+        self.rects.rects[e as usize] = Some(self.box_at(e, pl));
+    }
+
+    /// `box_for` on the canvas (#703: moved with the box).
+    fn box_at(&self, e: HudElem, pl: Placement) -> Rect {
+        let rc = box_for(self.h, e, self.w, self.map, self.rows, pl);
+        [rc[0] + self.x0, rc[1], rc[2], rc[3]]
     }
 
     /// Record the box of the vertices drawn since `start` (none when nothing was drawn). The soft washes and glows fade
@@ -391,7 +414,7 @@ fn live_enabled(g: &Game, r: &RaceState) -> bool {
 
 /// REMASTER: the scale the corner elements get (the asked one, or less where it won't fit).
 pub fn effective_scale(g: &Game, r: &RaceState, b: &Batch) -> f32 {
-    placement_w(g, r, b.canvas.w).scale
+    placement_w(g, r, g.settings.hud.hud_box(b.canvas.w).0).scale
 }
 
 pub fn draw(g: &Game, r: &RaceState, b: &mut Batch, paused: bool, px: f32) {
@@ -403,7 +426,13 @@ pub fn draw_rects(g: &Game, r: &RaceState, b: &mut Batch, mode: HudMode, px: f32
     let paused = mode == HudMode::Paused;
     let race = &r.sess.race;
     let me = &race.racers[r.sess.focus];
-    let w = b.canvas.w;
+    // #703: the corner pieces are laid out in a box `w` wide (HUD width 16:9 on a wider window, else the canvas) and
+    // moved `x0` right onto the canvas; the pieces that follow the cars and the full-window overlays use `full`
+    let full = b.canvas.w;
+    let (w, x0) = g.settings.hud.hud_box(full);
+    let hud_start = b.verts.len();
+    // CLASSIC: the ranges that stay where they are drawn (`x0` moves the rest at the end)
+    let mut keep: Vec<std::ops::Range<usize>> = Vec::new();
     let right = w - RIGHT_MARGIN;
     let t = &me.telemetry;
     let s = &g.settings;
@@ -424,7 +453,7 @@ pub fn draw_rects(g: &Game, r: &RaceState, b: &mut Batch, mode: HudMode, px: f32
         Placement { scale: 1.0, dx: 0.0, dy: 0.0 }
     };
     let (map, rows) = if modern { sizes(g, r) } else { ((0.0, 0.0), 0) };
-    let mut lay = Lay { h, w, map, rows, rects: HudRects::default() };
+    let mut lay = Lay { h, w, x0, map, rows, rects: HudRects::default() };
 
     // REMASTER: the glass name plates go first, so every HUD group and message lies over them (#323 phase 5)
     let edit = mode == HudMode::Edit;
@@ -437,17 +466,32 @@ pub fn draw_rects(g: &Game, r: &RaceState, b: &mut Batch, mode: HudMode, px: f32
             let i = standings.get(k + 1).or(standings.get(k.wrapping_sub(1))).copied().unwrap_or(r.sess.focus);
             let rc = &race.racers[i];
             let (dx, y, z) = SAMPLE_PLATE;
-            vec![hud_glass::Plate { x: w * 0.5 + dx, y, z, place: standings.iter().position(|&x| x == i).map_or(0, |x| x as u32 + 1), colour: rc.driver.colour, name: rc.driver.nick.clone() }]
+            vec![hud_glass::Plate { x: full * 0.5 + dx, y, z, place: standings.iter().position(|&x| x == i).map_or(0, |x| x as u32 + 1), colour: rc.driver.colour, name: race.shown_nick(i).to_string() }]
         } else {
-            plate_points(r, w, b.canvas.h, r.sess.wobble())
+            let mut list: Vec<hud_glass::Plate> = plate_points(r, full, b.canvas.h, r.sess.wobble())
                 .into_iter()
                 .map(|(i, x, y, z)| {
                     let rc = &race.racers[i];
-                    hud_glass::Plate { x, y, z, place: standings.iter().position(|&k| k == i).map_or(0, |k| k as u32 + 1), colour: rc.driver.colour, name: rc.driver.nick.clone() }
+                    // #578: no places in a weekly run (its cars started at other times)
+                    let place = if r.daily_run.is_some() { 0 } else { standings.iter().position(|&k| k == i).map_or(0, |k| k as u32 + 1) };
+                    hud_glass::Plate { x, y, z, place, colour: rc.driver.colour, name: race.shown_nick(i).to_string() }
                 })
-                .collect()
+                .collect();
+            // #578: a weekly run's best-lap ghosts: LEADER (the lap's driver, accent) and MY BEST, with their week place
+            if let Some(d) = &r.daily_run {
+                let scale = race.racers[r.sess.focus].car.p.scale;
+                for (k, gp) in &d.ghosts {
+                    let (Some((x, y, z)), Some(row)) = (plate_at(r, full, b.canvas.h, r.sess.wobble(), gp.pos, scale), d.rows.iter().find(|x| x.kind == *k)) else { continue };
+                    let (name, colour) = match k {
+                        GhostKind::Leader => (format!("LEADER \u{b7} {}", row.name), [255, 154, 60]),
+                        GhostKind::MyBest => ("MY BEST".to_string(), [191, 230, 255]),
+                    };
+                    list.push(hud_glass::Plate { x, y, z, place: row.place, colour, name });
+                }
+            }
+            list
         };
-        hud_glass::plates(b, Glass::hud(w, px), match (s.name_plates, s.hud.plate_frame) {
+        hud_glass::plates(b, Glass::hud(full, px), match (s.name_plates, s.hud.plate_frame) {
             (2, true) => PlateStyle::Glass,
             (2, false) => PlateStyle::Bare,
             _ => PlateStyle::Flat,
@@ -457,6 +501,9 @@ pub fn draw_rects(g: &Game, r: &RaceState, b: &mut Batch, mode: HudMode, px: f32
     if edit && lay.rects.get(HudElem::Plates).is_none() {
         lay.nominal(HudElem::Plates, pl);
     }
+
+    // REMASTER (#719): the podium emblem's callout panels this frame (they take the FINISHED message's place)
+    let emblem = (mode == HudMode::Race).then(|| crate::hud_emblem::callouts(g, r, full)).flatten();
 
     // ---- left: speed, gear, rev arc
     // the stock layout moves the arrows with the cluster (their old behaviour, kept byte for byte); the player's layout
@@ -509,21 +556,29 @@ pub fn draw_rects(g: &Game, r: &RaceState, b: &mut Batch, mode: HudMode, px: f32
     let start = b.verts.len();
     // REMASTER: PB = the race's best lap beats your best ever lap here (the statistics are only folded in at
     // the end of a race, so they hold the record from before it)
-    let pb = modern && p.best_lap_ms.is_some_and(|ms| g.stats.tracks.get(&tr.name).and_then(|t| t.best_lap).is_none_or(|(rec, _)| ms < rec));
+    // #578, a weekly run (design choice): the LAP row is the attempt (lap 1 is the out lap, attempt 0), POS the week's
+    // rank, BEST the run's best valid attempt (the server's: the out lap and void laps do not count); no PB
+    let run = r.daily_run.as_ref();
+    let attempt = (p.lap.min(p.laps).saturating_sub(1), p.laps.saturating_sub(1));
+    let best = run.map_or(p.best_lap_ms, |d| d.best_ms);
+    let pb = modern && run.is_none() && p.best_lap_ms.is_some_and(|ms| g.stats.tracks.get(&tr.name).and_then(|t| t.best_lap).is_none_or(|(rec, _)| ms < rec));
     if modern {
         // REMASTER: the Race line stack (#323 phase 2)
         let st = Stack {
-            clocks: [row_on[0].then_some(Some(total)), row_on[1].then_some(Some(lap_time)), row_on[2].then_some(p.best_lap_ms)],
+            clocks: [row_on[0].then_some(Some(total)), row_on[1].then_some(Some(lap_time)), row_on[2].then_some(best)],
             pb,
             pos: row_on[4].then(|| {
-                if p.eliminated_ms.is_some() {
+                if let Some(d) = run {
+                    Pos::Rank(d.rank, d.ranked)
+                } else if p.eliminated_ms.is_some() {
                     Pos::Out
                 } else {
                     Pos::Place(pos as u32, race.racers.iter().filter(|x| x.progress.eliminated_ms.is_none()).count() as u32)
                 }
             }),
-            lap: row_on[3].then_some((p.lap.min(p.laps), p.laps)),
+            lap: row_on[3].then_some(if run.is_some() { attempt } else { (p.lap.min(p.laps), p.laps) }),
             final_lap: p.finished_ms.is_none() && p.lap >= p.laps,
+            attempts: run.is_some(),
         };
         hud_glass::stack(b, Glass::hud(w, px), &st);
         lay.put(b, HudElem::Stack, start, stock_put(HudElem::Stack, pl, w));
@@ -531,20 +586,31 @@ pub fn draw_rects(g: &Game, r: &RaceState, b: &mut Batch, mode: HudMode, px: f32
         let rows: [(bool, &[&str], String); 5] = [
             (row_on[0], &["h:total", "h:time"], fmt_time(total)),
             (row_on[1], &["h:total", "h:lap", "h:time"], fmt_time(lap_time)),
-            (row_on[2], &["h:best", "h:lap", "h:time"], fmt_time(p.best_lap_ms.unwrap_or(0))),
-            (row_on[3], &["h:lap"], format!("{}/{}", p.lap.min(p.laps), p.laps)),
-            (row_on[4], &["h:pos"], if p.eliminated_ms.is_some() { "OUT".into() } else { format!("{}/{}", pos, race.racers.iter().filter(|x| x.progress.eliminated_ms.is_none()).count()) }),
+            (row_on[2], &["h:best", "h:lap", "h:time"], fmt_time(best.unwrap_or(0))),
+            (row_on[3], &["h:lap"], classic_lap(run.is_some(), attempt, p.lap.min(p.laps), p.laps)),
+            (row_on[4], &["h:pos"], match run {
+                Some(d) => classic_rank(d.rank, d.ranked),
+                None if p.eliminated_ms.is_some() => "OUT".into(),
+                None => format!("{}/{}", pos, race.racers.iter().filter(|x| x.progress.eliminated_ms.is_none()).count()),
+            }),
         ];
         let mut y = 8.0;
         for (_, labels, value) in rows.iter().filter(|x| x.0) {
             label_right(b, labels, right, y);
-            number_right(b, value, right, y + 18.0);
+            if value == "OUT" {
+                // Knockout (our design, #607): the retail number art has no letters, so OUT is drawn in the text font like ELIMINATED
+                text_right(b, value, right, y + 18.0 + 1.0, 1.25, crate::front::ORANGE);
+            } else {
+                number_right(b, value, right, y + 18.0);
+            }
             y += 42.0;
         }
     }
 
     if !modern && !paused && s.name_plates > 0 {
+        let start = b.verts.len();
         nameplates(r, b, s.name_plates == 2);
+        keep.push(start..b.verts.len());
     }
 
     // ---- centre: countdown, wrong way, lap flash / split, finish (hidden while paused)
@@ -625,7 +691,8 @@ pub fn draw_rects(g: &Game, r: &RaceState, b: &mut Batch, mode: HudMode, px: f32
         }
         // REMASTER (#302): the live gaps replace the checkpoint list (the chime still marks the checkpoint)
         let live_cfg = modern && live_enabled(g, r);
-        let live_on = live_cfg && race.started() && p.finished_ms.is_none() && p.eliminated_ms.is_none();
+        // #578: not in a weekly run (gaps to cars of runs that started at other times mean nothing; design choice)
+        let live_on = live_cfg && race.started() && p.finished_ms.is_none() && p.eliminated_ms.is_none() && r.daily_run.is_none();
         if modern && out {
             msgs.push(Msg::Eliminated);
         }
@@ -638,7 +705,9 @@ pub fn draw_rects(g: &Game, r: &RaceState, b: &mut Batch, mode: HudMode, px: f32
         } else if let Some(f) = p.finished_ms {
             let last = p.last_lap_ms.unwrap_or(0);
             if modern {
-                msgs.push(Msg::Finished { pos: pos as u32, of: race.racers.len() as u32, last, total: f });
+                if emblem.is_none() {
+                    msgs.push(Msg::Finished { pos: pos as u32, of: race.racers.len() as u32, last, total: f });
+                }
             } else {
                 // CLASSIC: LAST LAP TIME over RACE TIME from the finish until the results, the
                 // second pair 33 px below the first (gameplay videos) [O]
@@ -703,7 +772,7 @@ pub fn draw_rects(g: &Game, r: &RaceState, b: &mut Batch, mode: HudMode, px: f32
             if let (true, false, Some(pb)) = (r.watch.is_some(), edit, r.pb.as_ref()) {
                 let cam = crate::playback::cam_label(r.sess.cam);
                 let hints = if pb.shown() { g.playback_hints(pb.ended) } else { Vec::new() };
-                crate::hud_transport::transport(b, Glass::hud(w, px), &pb.view(motor_sim::demo::race_ms(race), s.units), cam, &hints, g.clock);
+                crate::hud_transport::transport(b, Glass::hud(full, px), &pb.view(motor_sim::demo::race_ms(race), s.units), cam, &hints, g.clock);
             }
             if let (true, Some(sp)) = (h.splits, splits) {
                 let start = b.verts.len();
@@ -713,9 +782,48 @@ pub fn draw_rects(g: &Game, r: &RaceState, b: &mut Batch, mode: HudMode, px: f32
         }
     }
 
+    // REMASTER (#719): the podium emblem's callouts, round the numeral in screen space (no piece of the HUD layout)
+    if let Some(c) = &emblem {
+        c.draw(b, px);
+    }
+
     // ---- CHEAT-free map easter eggs (#366, 0x41353a): the RuhrStadt club message, the Atlantika roof scroller
     if mode == HudMode::Race {
+        let start = b.verts.len();
         egg_overlay(g, r, b);
+        keep.push(start..b.verts.len());
+    }
+
+    // ---- multiplayer chat, left under the speed cluster (#7 phase 7a); nothing is drawn without lines or a line being typed
+    {
+        let typing = g.race_typing();
+        let lines = r.chat.visible(typing);
+        if modern {
+            // REMASTER (#558): a piece of the layout; hidden, the lines go but the entry bar stays while typing
+            let start = b.verts.len();
+            let caret = (g.clock * 2.0) as i64 % 2 == 0;
+            if edit {
+                // the layout editor: a sample block, whatever the race is doing
+                if h.chat {
+                    let line = |n: Option<(&str, [u8; 3])>, t: &str| crate::front::menu_modern::ChatLine { from: n.map(|(n, c)| (n.to_owned(), c)), text: t.to_owned() };
+                    let sample = [line(Some(("Fredrik", [0x7c, 0xf0, 0xa8])), "good luck everyone"), line(Some(("Danne", [0xc7, 0x9b, 0xff])), "nice start!"), line(None, "Axl left the race")];
+                    let shown: Vec<(f32, &crate::front::menu_modern::ChatLine)> = sample.iter().map(|l| (1.0, l)).collect();
+                    let typed = "see you at the chicane";
+                    hud_glass::chat(b, Glass::hud(w, px), &shown, Some((typed, (typed.len(), typed.len()), true)));
+                    lay.put(b, HudElem::Chat, start, stock_put(HudElem::Chat, pl, w));
+                }
+            } else {
+                let shown: &[_] = if h.chat { &lines } else { &[] };
+                if !shown.is_empty() || typing {
+                    let marks = g.edit_marks(crate::race_chat::EDIT_ID, &r.chat.text);
+                    hud_glass::chat(b, Glass::hud(w, px), shown, typing.then_some((r.chat.text.as_str(), marks, caret)));
+                    lay.put(b, HudElem::Chat, start, stock_put(HudElem::Chat, pl, w));
+                }
+            }
+        } else if !edit && (!lines.is_empty() || typing) {
+            // CLASSIC
+            chat_classic(g, r, b, &lines, typing);
+        }
     }
 
     // ---- minimap, bottom right (10 px in from the corner, 0x412c0c): a marker in each
@@ -724,7 +832,7 @@ pub fn draw_rects(g: &Game, r: &RaceState, b: &mut Batch, mode: HudMode, px: f32
     // RoadMap Selective: you and the places directly ahead and behind (0x44b1f0); Knockout: the eliminated are out
     let shown = |i: usize| -> Option<usize> {
         let place = standings.iter().position(|&s| s == i).unwrap_or(0) + 1;
-        (race.racers[i].progress.eliminated_ms.is_none() && !(s.road_map == 1 && place.abs_diff(mine) > 1)).then_some(place)
+        (!race.racers[i].absent() && !(s.road_map == 1 && place.abs_diff(mine) > 1)).then_some(place)
     };
     if modern {
         // REMASTER: the Race line map disc (#323 phase 3), the lap drawn from the centreline
@@ -734,11 +842,16 @@ pub fn draw_rects(g: &Game, r: &RaceState, b: &mut Batch, mode: HudMode, px: f32
                 .filter_map(|i| {
                     let place = shown(i)?;
                     let x = &race.racers[i];
-                    Some(hud_glass::MapDot { pos: x.car.pos, colour: x.driver.colour, place: (i != r.sess.focus && h.map_numbers).then_some(place as u32), me: i == r.sess.focus, ghost: false, ninja: x.driver.ninja_marker })
+                    // #578: no places in a weekly run (its cars started at other times)
+                    Some(hud_glass::MapDot { pos: x.car.pos, colour: x.driver.colour, place: (i != r.sess.focus && h.map_numbers && run.is_none()).then_some(place as u32), me: i == r.sess.focus, ghost: false, accent: false, ninja: x.driver.ninja_marker })
                 })
                 .collect();
             // Time Attack ghost and Ghost mode's recorded cars (design choice): pale, translucent dots without a number
-            dots.extend(r.ghost_poses().iter().map(|gp| hud_glass::MapDot { pos: gp.pos, colour: [191, 230, 255], place: None, me: false, ghost: true, ninja: false }));
+            dots.extend(r.ghost_poses().iter().map(|gp| hud_glass::MapDot { pos: gp.pos, colour: [191, 230, 255], place: None, me: false, ghost: true, accent: false, ninja: false }));
+            // #578: a weekly run's best-lap ghosts: LEADER in the accent colour, MY BEST pale (design choice)
+            if let Some(d) = run {
+                dots.extend(d.ghosts.iter().map(|(k, gp)| hud_glass::MapDot { pos: gp.pos, colour: [191, 230, 255], place: None, me: false, ghost: true, accent: *k == GhostKind::Leader, ninja: false }));
+            }
             let frame = if h.map_mode == MapMode::Close {
                 // close map: centred on you, map_zoom metres across (by speed), north up or turned so your car's
                 // nose points up (design choice: the nose, not the travel direction, so a spin turns the map)
@@ -780,7 +893,8 @@ pub fn draw_rects(g: &Game, r: &RaceState, b: &mut Batch, mode: HudMode, px: f32
             let (pw, ph) = b.size(dot);
             let (x, y) = (px - pw * 0.5, py - ph);
             b.image_tint(dot, x, y, c);
-            if h.map_numbers {
+            // #578: no places in a weekly run
+            if h.map_numbers && run.is_none() {
                 let nr = format!("h:mapnr{place}");
                 let (nw, nh) = b.size(&nr);
                 b.image(&nr, x + (pw - nw) * 0.5, y - nh - 1.0);
@@ -792,12 +906,31 @@ pub fn draw_rects(g: &Game, r: &RaceState, b: &mut Batch, mode: HudMode, px: f32
             let (pw, ph) = b.size("h:plupp");
             b.image_tint("h:plupp", mx + ax - pw * 0.5, my + ay - ph, [0.75, 0.9, 1.0, 0.55]);
         }
+        // #578, a weekly run's best-lap ghosts (design choice): MY BEST as the pale ghost, LEADER tinted orange
+        for (k, gp) in run.map_or(&[][..], |d| &d.ghosts[..]) {
+            let (ax, ay) = art(gp.pos);
+            let (pw, ph) = b.size("h:plupp");
+            let tint = if *k == GhostKind::Leader { LEADER_TINT } else { [0.75, 0.9, 1.0, 0.55] };
+            b.image_tint("h:plupp", mx + ax - pw * 0.5, my + ay - ph, tint);
+        }
     }
 
     // ---- CHEAT tribute to tron (#320, 0x48e964): the scroller's band and greeting over everything else
     if mode == HudMode::Race {
         if let Some(sc) = motor_sim::cheats::tron(race.name_cheat).then(|| motor_sim::cheats::tron_scroll(race.since_init_s())).flatten() {
+            let start = b.verts.len();
             tron_scroller(b, sc, modern, px);
+            keep.push(start..b.verts.len());
+        }
+    }
+    // #703 CLASSIC: the pieces into the box's place (Remaster's moved one by one in `Lay::put_from`)
+    if !modern && x0 != 0.0 {
+        let mut at = hud_start;
+        for k in keep.iter().chain(std::iter::once(&(b.verts.len()..b.verts.len()))) {
+            for v in &mut b.verts[at..k.start] {
+                v.pos[0] += x0;
+            }
+            at = k.end;
         }
     }
     if edit {
@@ -818,7 +951,7 @@ fn sample_splits(r: &RaceState, rows: usize) -> Splits {
         .map(|k| {
             let i = *standings.get(k)?;
             let (d, you) = (&race.racers[i].driver, i == r.sess.focus);
-            Some(SplitRow { place: Some(k as u32 + 1), colour: d.colour, name: d.nick.clone(), gap: (!you).then_some(RowGap::Ms((k as i64 - me) * 812)), time: you.then_some(41_250), you })
+            Some(SplitRow { place: Some(k as u32 + 1), colour: d.colour, name: race.shown_nick(i).to_string(), gap: (!you).then_some(RowGap::Ms((k as i64 - me) * 812)), time: you.then_some(41_250), you })
         })
         .collect();
     Splits { caption: "CHECKPOINT 1".to_string(), rows, live: false }
@@ -887,6 +1020,49 @@ fn tron_scroller(b: &mut Batch, sc: motor_sim::cheats::TronScroll, modern: bool,
     }
 }
 
+/// CLASSIC (design choice, #7 phase 7a: the original's multiplayer chat position is not known): the chat lines in the
+/// HUD font down the left side under the speed cluster, a player's name in their colour, the text in white, the server's
+/// lines grey after a ">"; the line being typed as "SAY: text_" under them. No fade: a line goes after `CHAT_SHOW`.
+fn chat_classic(g: &Game, r: &RaceState, b: &mut Batch, lines: &[(f32, &crate::front::menu_modern::ChatLine)], typing: bool) {
+    let (x, pitch) = (12.0, 13.0);
+    let max_w = (b.canvas.w * 0.4).clamp(200.0, 360.0);
+    let mut y = 124.0;
+    const GREY: [f32; 4] = [0.7, 0.7, 0.7, 1.0];
+    for (_, line) in lines {
+        let (prefix, text, col) = match &line.from {
+            Some((name, c)) => (format!("{name}:"), line.text.clone(), colour(*c)),
+            None => (String::from(">"), line.text.clone(), GREY),
+        };
+        let pw = b.text_width(&prefix, 1.0) + b.text_width(" ", 1.0);
+        let rows = crate::race_chat::wrap(&text, max_w - pw, max_w - pw, crate::race_chat::MAX_ROWS, &|t| b.text_width(t, 1.0));
+        for (i, row) in rows.iter().enumerate() {
+            if i == 0 {
+                b.text(&prefix, x, y, 1.0, col);
+            }
+            b.text(row, x + pw, y, 1.0, if line.from.is_some() { motorview::ui::WHITE } else { GREY });
+            y += pitch;
+        }
+    }
+    if typing {
+        let blink = (g.clock * 2.0) as i64 % 2 == 0;
+        let label = "SAY: ";
+        // #707: the run round the caret (the text's end while the caret is there), a selection on a dim white band,
+        // the "_" over the character the caret is before [design choice, as the Classic menus' fields]
+        let marks = g.edit_marks(crate::race_chat::EDIT_ID, &r.chat.text);
+        let v = crate::line_edit::view(&r.chat.text, marks, max_w, |s| b.text_width(&format!("{label}{s}_"), 1.0));
+        let tx = x + b.text_width(label, 1.0);
+        if let Some((s0, s1)) = v.sel {
+            let (x0, x1) = (tx + b.text_width(v.head(s0), 1.0), tx + b.text_width(v.head(s1), 1.0));
+            b.rect(x0, y + 1.0, x1 - x0, 13.0, [1.0, 1.0, 1.0, 0.25]);
+        }
+        b.text(&format!("{label}{}", v.shown), x, y + 2.0, 1.0, motorview::ui::WHITE);
+        if blink {
+            let cx = tx + b.text_width(v.head(v.caret), 1.0);
+            b.text("_", cx, y + 2.0, 1.0, motorview::ui::WHITE);
+        }
+    }
+}
+
 fn colour(c: [u8; 3]) -> [f32; 4] {
     [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, 1.0]
 }
@@ -947,7 +1123,7 @@ fn split_list(r: &RaceState, idx: usize, b: &mut Batch, selective: bool) {
         let c = colour(race.racers[*i].driver.colour);
         let y = y0 + k as f32 * 13.0;
         b.text(&fmt_gap(*gap), 10.0, y, 1.0, c);
-        b.text(&race.racers[*i].driver.nick, 104.0, y, 1.0, c);
+        b.text(race.shown_nick(*i), 104.0, y, 1.0, c);
     }
 }
 
@@ -956,7 +1132,7 @@ fn split_block(r: &RaceState, idx: usize, selective: bool, lap_ms: u32) -> Vec<O
     let race = &r.sess.race;
     split_rows(r, idx, selective)
         .into_iter()
-        .map(|(place, gap, i)| Some(SplitRow { place: Some(place), colour: race.racers[i].driver.colour, name: race.racers[i].driver.nick.clone(), gap: (i != r.sess.focus).then_some(RowGap::Ms(gap)), time: (i == r.sess.focus).then_some(lap_ms), you: i == r.sess.focus }))
+        .map(|(place, gap, i)| Some(SplitRow { place: Some(place), colour: race.racers[i].driver.colour, name: race.shown_nick(i).to_string(), gap: (i != r.sess.focus).then_some(RowGap::Ms(gap)), time: (i == r.sess.focus).then_some(lap_ms), you: i == r.sess.focus }))
         .collect()
 }
 
@@ -977,7 +1153,7 @@ fn live_block(r: &RaceState, place: usize, all: bool) -> Splits {
     let standings = race.standings();
     let row = |i: usize, place: usize, gap: Option<RowGap>| {
         let d = &race.racers[i].driver;
-        Some(SplitRow { place: Some(place as u32), colour: d.colour, name: d.nick.clone(), gap, time: None, you: i == focus })
+        Some(SplitRow { place: Some(place as u32), colour: d.colour, name: race.shown_nick(i).to_string(), gap, time: None, you: i == focus })
     };
     let signed = |g: Option<Gap>, k: i64| match g {
         Some(Gap::Time(ms)) => RowGap::Ms(k * i64::from(ms)),
@@ -990,7 +1166,7 @@ fn live_block(r: &RaceState, place: usize, all: bool) -> Splits {
         let me = place - 1;
         standings.iter().enumerate().map(|(k, &i)| if k < me { ahead_of_you(i, k + 1) } else if k == me { row(i, k + 1, None) } else { behind_you(i, k + 1) }).collect()
     } else {
-        let (ahead, behind) = neighbours(&standings, focus, |i| race.racers[i].progress.eliminated_ms.is_some());
+        let (ahead, behind) = neighbours(&standings, focus, |i| race.racers[i].absent());
         vec![ahead.and_then(|i| ahead_of_you(i, place - 1)), row(focus, place, None), behind.and_then(|i| behind_you(i, place + 1))]
     };
     Splits { caption: "LIVE GAP".to_string(), live: true, rows }
@@ -1017,7 +1193,7 @@ fn plate_points(r: &RaceState, w: f32, h: f32, wobble: Option<f32>) -> Vec<(usiz
     let focal = if w > h * 4.0 / 3.0 { h * 2.0 / 3.0 } else { w * 0.5 };
     let mut out = Vec::new();
     for (i, rc) in r.sess.race.racers.iter().enumerate() {
-        if i == r.sess.focus || rc.progress.eliminated_ms.is_some() {
+        if i == r.sess.focus || rc.absent() {
             continue;
         }
         // #374: over the car where it is drawn
@@ -1035,6 +1211,46 @@ fn plate_points(r: &RaceState, w: f32, h: f32, wobble: Option<f32>) -> Vec<(usiz
     out
 }
 
+/// #578: a plate point (x, y, distance) over a car at game position `at` that is no racer (a weekly run's best-lap
+/// ghost), as `plate_points` places a racer's.
+fn plate_at(r: &RaceState, w: f32, h: f32, wobble: Option<f32>, at: Vec3, scale: f32) -> Option<(f32, f32, f32)> {
+    let cam = &r.cam;
+    let (f, rt) = (cam.forward(), cam.right());
+    let up = rt.cross(f);
+    let focal = if w > h * 4.0 / 3.0 { h * 2.0 / 3.0 } else { w * 0.5 };
+    let d = glam::Vec3::new(at.x, at.y + 1.8 * scale, -at.z) - cam.pos;
+    let z = d.dot(f);
+    if !(4.0..140.0).contains(&z) {
+        return None;
+    }
+    let (x, y) = (w * 0.5 + d.dot(rt) / z * focal, h * 0.5 - d.dot(up) / z * focal);
+    let (x, y) = wobble.map_or((x, y), |phi| wobble_point(x, y, w, h, phi));
+    Some((x, y, z))
+}
+
+/// #578, CLASSIC design choice (Daily): a weekly run's LEADER ghost on the minimap, the `plupp` tinted orange.
+const LEADER_TINT: [f32; 4] = [1.0, 0.6, 0.24, 0.85];
+
+/// CLASSIC LAP row: `lap/laps`, or in a weekly run (#578, design choice) the attempt of the run's attempts, `-` on the
+/// out lap (attempt 0; the HUD number font has no letters, so no OUT).
+fn classic_lap(run: bool, (attempt, attempts): (u32, u32), lap: u32, laps: u32) -> String {
+    match (run, attempt) {
+        (false, _) => format!("{lap}/{laps}"),
+        (true, 0) => format!("-/{attempts}"),
+        (true, n) => format!("{n}/{attempts}"),
+    }
+}
+
+/// CLASSIC POS row in a weekly run (#578, design choice): the week's rank of how many, `-` before a time (and `-`
+/// alone while nobody has one).
+fn classic_rank(rank: Option<u32>, ranked: u32) -> String {
+    match (rank, ranked) {
+        (_, 0) => "-".into(),
+        (Some(r), n) => format!("{r}/{n}"),
+        (None, n) => format!("-/{n}"),
+    }
+}
+
 /// CHEAT ramlosa / h2o (#355): where the picture warp (`underwater.wgsl`, `Gpu::draw_underwater`) puts the canvas point
 /// (x, y): zoom around the centre plus the sideways ripple of the point's own row. The canvas spans the whole 3D view, and
 /// the amplitude scales with its height as in the pass (10 px at 480 lines).
@@ -1050,7 +1266,7 @@ fn wobble_point(x: f32, y: f32, w: f32, h: f32, phi: f32) -> (f32, f32) {
 fn nameplates(r: &RaceState, b: &mut Batch, transparent: bool) {
     let (w, h) = (b.canvas.w, b.canvas.h);
     for (i, sx, sy, _) in plate_points(r, w, h, r.sess.wobble()) {
-        let nick = &r.sess.race.racers[i].driver.nick;
+        let nick = r.sess.race.shown_nick(i);
         let tw = b.text_width(nick, 0.75);
         if sx < -tw || sx > w + tw || !(0.0..h).contains(&sy) {
             continue;

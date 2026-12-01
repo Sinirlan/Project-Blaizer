@@ -242,6 +242,8 @@ impl Game {
     /// `(pos, k)` = its place down the list and the track.
     fn circuit_card(&self, b: &mut Batch, d: Glass, (pos, k): (usize, usize), sel: bool, slot: Option<&RankSlot>, pulse: f32) {
         let (x, y) = (SLOT.0, SLOT.1 + SLOT_STEP * pos as f32);
+        // REMASTER (#557): a click picks the circuit (the table is the card's whole answer: no second step)
+        menu_hits::hit(menu_hits::MenuAct::Row { i: k, act: menu_hits::RowAct::Select }, menu_hits::design(d, (x, y, SLOT.2, SLOT.3)));
         Self::slot_ground(b, d, (x, y, SLOT.2, SLOT.3), sel, pulse);
         let tr = &self.tracks[k];
         // the map (`.mini` at 14, 4; 36 px): lit in the sector colours when selected, mono otherwise
@@ -288,6 +290,7 @@ impl Game {
     /// `.slot.tall`: a division's table, the trophy, what the table holds, your best season and place.
     fn division_card(&self, b: &mut Batch, d: Glass, k: usize, sel: bool, slot: Option<&RankSlot>, pulse: f32) {
         let (x, y) = (TALL.0, TALL.1 + TALL_STEP * k as f32);
+        menu_hits::hit(menu_hits::MenuAct::Row { i: k, act: menu_hits::RowAct::Select }, menu_hits::design(d, (x, y, TALL.2, TALL.3)));
         Self::slot_ground(b, d, (x, y, TALL.2, TALL.3), sel, pulse);
         let (name, what) = DIVISION_CARDS[k];
         Self::glass_icon(b, ui_font::icon::TROPHY, d.x(x + 1.0 + 12.0), d.y(y + 1.0 + 34.0), d.d(40.0), hex(if sel { G_ORANGE } else { G_DIM }, 1.0));

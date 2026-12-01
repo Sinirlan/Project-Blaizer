@@ -106,7 +106,7 @@ impl DemoCars {
 
     /// Body and wheels of every present car at `ms`.
     pub fn models(&self, ms: f64, scale: f32) -> Vec<(usize, Mat4)> {
-        self.poses(ms).into_iter().flat_map(|(c, p)| Session::pose_models(&c.params, c.mesh, c.radius, &p, scale)).collect()
+        self.poses(ms).into_iter().flat_map(|(c, p)| Session::pose_models(&c.params, c.mesh, c.radius, &p, scale, None)).collect()
     }
 
     /// Projected shadows of the present cars (Classic), appended to `out`.

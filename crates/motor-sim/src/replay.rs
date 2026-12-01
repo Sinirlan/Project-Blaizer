@@ -11,9 +11,10 @@
 //!
 //! Layout, little endian:
 //! ```text
-//! "MHR3"     ("MHR2" has no tick rate and plays on the per-frame path; "MHR1" has no driver list either and
+//! "MHR3"     ("MHR4": the same, with the solids trailer below; "MHR2" has no tick rate and plays on the per-frame path; "MHR1" has no driver list either and
 //!             reads as the fixed line-up)
-//! u32 track, u32 laps, u8 flags (1 catchup, 2 manual, 4 knockout), u8 ai row kind (0 difficulty,
+//! u32 track, u32 laps, u8 flags (1 catchup, 2 manual, 4 knockout, 8 Rivals AI: `AiStyle`, #577; a file without the bit
+//! is Classic, so every older recording plays as before; 16 rain: `Weather`, #201, an older file is dry; 32 with 16: light rain, #201 phase 4d, an older file is heavy), u8 ai row kind (0 difficulty,
 //! 1 division), u8 ai row value, i8 player slot (-1 none), u8 car count, u32 car id × count
 //! str track name, str player nick, str car name       (u8 length + Latin-1; for listings)
 //! u8 driver count, str driver nick × count            (MHR2+: the profile in each slot, "" for you)
@@ -22,17 +23,25 @@
 //! u32 frame count, then per frame:
 //!   f32 dt, f32 throttle, f32 brake, f32 steer, u8 bits (1 up, 2 down, 4 handbrake),
 //!   u8 respawn (0 none, else slot + 1)
+//! MHR4 only, after the last frame (REMASTER #674: the race's static solids, `Race::set_solids`; a race without any is
+//! written MHR3, byte for byte as before; at the end so the listings' 4 KB peek of the header is untouched):
+//!   u32 solid count, then per solid u8 kind and its f32s:
+//!   0 pole: foot x y z, height, radius; 1 box: base x y z, half x y z, rot x y z w;
+//!   2 cut (#687 phase 3, a World Editor Hide box: the walls in it are not solid): as a box. Still MHR4: a build before
+//!   the cut reads kind 2 as damaged and refuses the file, as it must (without the cut its replay would part ways).
 //! ```
 //! Input bits: 1 up, 2 down, 4 handbrake, 8 skip the start fly-by (our design, #216; older files have 0),
 //! bits 4..7 the slot + 1 the input drives when it is not the human's car (our design, #60; 0 = the
 //! human's, so older files read as before; at most 14 slots).
 
 use crate::car::Input;
-use crate::session::{load_drivers, AiRow, Difficulty, Driver, Race, Rules};
-use glam::{Mat3, Vec3};
+use crate::session::{load_drivers, AiRow, AiStyle, Difficulty, Driver, Race, Rules, Weather};
+use crate::solids::Solid;
+use glam::{Mat3, Quat, Vec3};
 use std::path::Path;
 
 const MAGIC: &[u8; 4] = b"MHR3";
+const MAGIC_V4: &[u8; 4] = b"MHR4";
 const MAGIC_V2: &[u8; 4] = b"MHR2";
 const MAGIC_V1: &[u8; 4] = b"MHR1";
 const FRAME_BYTES: usize = 18;
@@ -42,6 +51,8 @@ const MAX_CARS: usize = 16;
 const MAX_FRAME_S: f32 = 1.0;
 const MAX_TICK_HZ: f32 = 1000.0;
 const MAX_SECONDS: f64 = 7200.0;
+/// More solids than any fill plants (a lamp row is at most a few hundred posts) [design choice].
+const MAX_SOLIDS: usize = 8192;
 
 /// Everything needed to rebuild the race a recording belongs to.
 #[derive(Debug, Clone, PartialEq)]
@@ -53,6 +64,13 @@ pub struct Header {
     pub rules: Rules,
     pub manual: bool,
     pub row: AiRow,
+    /// how the AI cars drove (#577); stored as flag bit 8, so older files read as Classic
+    pub ai_style: AiStyle,
+    /// the race's weather (#201); stored as flag bit 16, so older files read as dry
+    pub weather: Weather,
+    /// a wet race gripped as dry on the road under cover (#736, `World::shelter_grip`); stored as flag bit 64, so a file
+    /// of before #736 reads as off and replays as it was driven
+    pub shelter: bool,
     pub player: Option<usize>,
     pub cars: Vec<u32>,
     pub track_name: String,
@@ -73,11 +91,13 @@ impl Header {
     /// The header alone, from the start of a file (a listing needs only the first few KB; the frames are not
     /// read or checked). #429's Lap Analysis lists race replays this way.
     pub fn peek(d: &[u8]) -> Result<Header, String> {
-        Header::read(&mut Reader { d, o: 0 })
+        Header::read(&mut Reader { d, o: 0 }).map(|h| h.0)
     }
 
-    fn read(r: &mut Reader) -> Result<Header, String> {
+    /// The header and the file's version (4 = MHR4: a solids trailer follows the frames).
+    fn read(r: &mut Reader) -> Result<(Header, u32), String> {
         let version = match r.take(4)? {
+            m if m == MAGIC_V4 => 4,
             m if m == MAGIC => 3,
             m if m == MAGIC_V2 => 2,
             m if m == MAGIC_V1 => 1,
@@ -106,7 +126,7 @@ impl Header {
         let tick_hz = if version >= 3 { Some(r.f32()?).filter(|&h| h > 0.0) } else { None };
         let race_ms = Some(r.u32()?).filter(|&t| t > 0);
         let best_lap_ms = Some(r.u32()?).filter(|&t| t > 0);
-        Ok(Header { track, laps, catchup: flags & 1 != 0, manual: flags & 2 != 0, rules: if flags & 4 != 0 { Rules::Elimination } else { Rules::Normal }, row, player, cars, track_name, nick, car_name, drivers, tick_hz, race_ms, best_lap_ms })
+        Ok((Header { track, laps, catchup: flags & 1 != 0, manual: flags & 2 != 0, rules: if flags & 4 != 0 { Rules::Elimination } else { Rules::Normal }, row, ai_style: if flags & 8 != 0 { AiStyle::Rivals } else { AiStyle::Classic }, weather: if flags & 16 == 0 { Weather::Dry } else if flags & 32 != 0 { Weather::LightRain } else { Weather::Rain }, shelter: flags & 64 != 0, player, cars, track_name, nick, car_name, drivers, tick_hz, race_ms, best_lap_ms }, version))
     }
 }
 
@@ -127,11 +147,13 @@ pub struct Frame {
 pub struct Recording {
     pub header: Header,
     pub frames: Vec<Frame>,
+    /// REMASTER (#674): the race's static solids (`Race::solids`), in its order; empty = none (MHR3 and older files)
+    pub solids: Vec<Solid>,
 }
 
 impl Recording {
     pub fn new(header: Header) -> Recording {
-        Recording { header, frames: Vec::new() }
+        Recording { header, frames: Vec::new(), solids: Vec::new() }
     }
 
     /// Append the frame that is about to be stepped.
@@ -153,9 +175,18 @@ impl Recording {
         let h = &self.header;
         let drivers = self.drivers(root);
         let mut race = Race::load_field(root, h.track, &h.cars, h.player, Some(h.laps), h.row, drivers.as_deref())?;
+        // first, as the live race (`Session::for_recording` the same): a wet race runs its grid drop again
+        race.set_weather(h.weather);
+        // #736: a file of before it drove the wet road under cover wet too
+        race.set_shelter_grip(h.shelter);
+        // #674: the solids the race had, before the AI style plans round them (a race without solids skips it)
+        if !self.solids.is_empty() {
+            race.set_solids(self.solids.clone());
+        }
         if h.rules != Rules::Normal {
             race.set_rules(h.rules);
         }
+        race.set_ai_style(h.ai_style);
         if !h.catchup {
             race.ai_vector[10] = 0.0;
         }
@@ -180,10 +211,10 @@ impl Recording {
     pub fn to_bytes(&self) -> Vec<u8> {
         let h = &self.header;
         let mut o = Vec::with_capacity(96 + self.frames.len() * FRAME_BYTES);
-        o.extend_from_slice(MAGIC);
+        o.extend_from_slice(if self.solids.is_empty() { MAGIC } else { MAGIC_V4 });
         o.extend_from_slice(&h.track.to_le_bytes());
         o.extend_from_slice(&h.laps.to_le_bytes());
-        o.push(h.catchup as u8 | (h.manual as u8) << 1 | ((h.rules == Rules::Elimination) as u8) << 2);
+        o.push(h.catchup as u8 | (h.manual as u8) << 1 | ((h.rules == Rules::Elimination) as u8) << 2 | ((h.ai_style == AiStyle::Rivals) as u8) << 3 | (h.weather.wet() as u8) << 4 | ((h.weather == Weather::LightRain) as u8) << 5 | (h.shelter as u8) << 6);
         match h.row {
             AiRow::Difficulty(d) => o.extend([0, d as u8]),
             AiRow::Division(n) => o.extend([1, n as u8]),
@@ -215,14 +246,29 @@ impl Recording {
             o.push(f.input.shift_up as u8 | (f.input.shift_down as u8) << 1 | (f.input.handbrake as u8) << 2 | (f.skip as u8) << 3 | f.hand.map_or(0, |h| (h.min(14) as u8 + 1) << 4));
             o.push(f.respawn.map_or(0, |s| s as u8 + 1));
         }
+        if !self.solids.is_empty() {
+            o.extend_from_slice(&(self.solids.len() as u32).to_le_bytes());
+            for s in &self.solids {
+                let (kind, v): (u8, Vec<f32>) = match *s {
+                    Solid::Pole { foot, height, radius } => (0, vec![foot.x, foot.y, foot.z, height, radius]),
+                    Solid::Box { base, half, rot } => (1, vec![base.x, base.y, base.z, half.x, half.y, half.z, rot.x, rot.y, rot.z, rot.w]),
+                    Solid::Cut { base, half, rot } => (2, vec![base.x, base.y, base.z, half.x, half.y, half.z, rot.x, rot.y, rot.z, rot.w]),
+                };
+                o.push(kind);
+                for x in v {
+                    o.extend_from_slice(&x.to_le_bytes());
+                }
+            }
+        }
         o
     }
 
     pub fn from_bytes(d: &[u8]) -> Result<Recording, String> {
         let mut r = Reader { d, o: 0 };
-        let header = Header::read(&mut r)?;
+        let (header, version) = Header::read(&mut r)?;
         let count = r.u32()? as usize;
-        if r.d.len() - r.o != count * FRAME_BYTES {
+        let rest = r.d.len() - r.o;
+        if (version < 4 && rest != count * FRAME_BYTES) || rest < count * FRAME_BYTES {
             return Err("recording is truncated".into());
         }
         let mut frames = Vec::with_capacity(count);
@@ -232,7 +278,39 @@ impl Recording {
             let input = Input { throttle, brake, steer, shift_up: bits & 1 != 0, shift_down: bits & 2 != 0, handbrake: bits & 4 != 0, hold: false };
             frames.push(Frame { dt, input, respawn: resp.checked_sub(1).map(|s| s as usize), skip: bits & 8 != 0, hand: (bits >> 4).checked_sub(1).map(|h| h as usize) });
         }
-        Ok(Recording { header, frames })
+        let solids = if version >= 4 { Self::read_solids(&mut r)? } else { Vec::new() };
+        if r.o != r.d.len() {
+            return Err("the recording has bytes after its end".into());
+        }
+        Ok(Recording { header, frames, solids })
+    }
+
+    /// The MHR4 trailer (#674). The count is checked against the bytes left before anything is allocated; the values are
+    /// read as they are (`validate` checks them).
+    fn read_solids(r: &mut Reader) -> Result<Vec<Solid>, String> {
+        let n = r.u32()? as usize;
+        // a pole, the smaller kind, is 21 bytes
+        if n > MAX_SOLIDS || n * 21 > r.d.len() - r.o {
+            return Err("the recording's solids are damaged".into());
+        }
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            let kind = r.u8()?;
+            let mut f = |k: usize| (0..k).map(|_| r.f32()).collect::<Result<Vec<f32>, String>>();
+            out.push(match kind {
+                0 => {
+                    let v = f(5)?;
+                    Solid::Pole { foot: Vec3::new(v[0], v[1], v[2]), height: v[3], radius: v[4] }
+                }
+                1 | 2 => {
+                    let v = f(10)?;
+                    let (base, half, rot) = (Vec3::new(v[0], v[1], v[2]), Vec3::new(v[3], v[4], v[5]), Quat::from_xyzw(v[6], v[7], v[8], v[9]));
+                    if kind == 1 { Solid::Box { base, half, rot } } else { Solid::Cut { base, half, rot } }
+                }
+                _ => return Err("the recording's solids are damaged".into()),
+            });
+        }
+        Ok(out)
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
@@ -301,6 +379,13 @@ impl Recording {
         }
         if total > MAX_SECONDS {
             return Err("the recording is too long".into());
+        }
+        let finite = |s: &Solid| match *s {
+            Solid::Pole { foot, height, radius } => foot.is_finite() && height.is_finite() && radius.is_finite(),
+            Solid::Box { base, half, rot } | Solid::Cut { base, half, rot } => base.is_finite() && half.is_finite() && rot.is_finite(),
+        };
+        if self.solids.len() > MAX_SOLIDS || !self.solids.iter().all(finite) {
+            return Err("the recording's solids are out of range".into());
         }
         Ok(())
     }
@@ -526,6 +611,9 @@ mod tests {
             rules: Rules::Normal,
             manual: true,
             row: AiRow::Difficulty(Difficulty::Hard),
+            ai_style: AiStyle::Classic,
+            weather: Weather::Dry,
+            shelter: false,
             player: Some(7),
             cars: vec![1, 2, 3],
             track_name: "NeoCity".into(),
@@ -553,6 +641,82 @@ mod tests {
     fn round_trip() {
         let rec = sample();
         assert_eq!(Recording::from_bytes(&rec.to_bytes()).unwrap(), rec);
+    }
+
+    /// #577: the AI style is flag bit 8. A header written before it (the bit clear) reads as Classic; Rivals survives a round
+    /// trip and does not disturb the other flags.
+    #[test]
+    fn ai_style_is_flag_bit_8_and_an_old_header_reads_classic() {
+        let rec = sample();
+        let flags_at = 4 + 4 + 4;
+        let b = rec.to_bytes();
+        assert_eq!(b[flags_at], 1 | 2, "catch-up and manual, no Rivals bit");
+        assert_eq!(Header::peek(&b).unwrap().ai_style, AiStyle::Classic);
+        let mut rivals = sample();
+        rivals.header.ai_style = AiStyle::Rivals;
+        rivals.header.rules = Rules::Elimination;
+        let b = rivals.to_bytes();
+        assert_eq!(b[flags_at], 1 | 2 | 4 | 8);
+        assert_eq!(Recording::from_bytes(&b).unwrap(), rivals);
+        // a file as an earlier build wrote it: the same bytes with the bit cleared
+        let mut old = b.clone();
+        old[flags_at] &= !8;
+        assert_eq!(Recording::from_bytes(&old).unwrap().header.ai_style, AiStyle::Classic);
+    }
+
+    /// The weather (#201) is flag bit 16 and leaves the other bits alone; a file without it (every earlier build's) is dry.
+    #[test]
+    fn weather_is_flag_bit_16_and_an_old_header_reads_dry() {
+        let flags_at = 4 + 4 + 4;
+        let b = sample().to_bytes();
+        assert_eq!(Header::peek(&b).unwrap().weather, Weather::Dry);
+        let mut wet = sample();
+        wet.header.weather = Weather::Rain;
+        let b = wet.to_bytes();
+        assert_eq!(b[flags_at], 1 | 2 | 16);
+        assert_eq!(Recording::from_bytes(&b).unwrap(), wet);
+        let mut old = b.clone();
+        old[flags_at] &= !16;
+        assert_eq!(Recording::from_bytes(&old).unwrap().header.weather, Weather::Dry);
+        // light rain is bit 32 with 16; a file with 16 alone (every earlier build's) is heavy; 32 without 16 is dry
+        let mut light = sample();
+        light.header.weather = Weather::LightRain;
+        let lb = light.to_bytes();
+        assert_eq!(lb[flags_at], 1 | 2 | 16 | 32);
+        assert_eq!(Recording::from_bytes(&lb).unwrap(), light);
+        let mut heavy = lb.clone();
+        heavy[flags_at] &= !32;
+        assert_eq!(Recording::from_bytes(&heavy).unwrap().header.weather, Weather::Rain);
+        let mut odd = lb.clone();
+        odd[flags_at] &= !16;
+        assert_eq!(Recording::from_bytes(&odd).unwrap().header.weather, Weather::Dry);
+    }
+
+    /// #736: the shelter grip is flag bit 64; a file of before it (no bit) replays without it, the race as it was driven.
+    #[test]
+    fn shelter_grip_is_flag_bit_64_and_an_old_header_reads_off() {
+        let flags_at = 4 + 4 + 4;
+        let mut rec = sample();
+        rec.header.weather = Weather::Rain;
+        rec.header.shelter = true;
+        let b = rec.to_bytes();
+        assert_eq!(b[flags_at], 1 | 2 | 16 | 64);
+        assert_eq!(Recording::from_bytes(&b).unwrap(), rec);
+        let mut old = b.clone();
+        old[flags_at] &= !64;
+        let h = Recording::from_bytes(&old).unwrap().header;
+        assert!(!h.shelter && h.weather == Weather::Rain);
+        // the race a file loads takes it (needs the install)
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../installed_game");
+        if root.exists() {
+            let mut one = rec.clone();
+            one.header.cars = vec![1];
+            one.header.player = Some(0);
+            one.header.drivers.clear();
+            assert!(one.load_race(&root).unwrap().world.shelter_grip);
+            one.header.shelter = false;
+            assert!(!one.load_race(&root).unwrap().world.shelter_grip);
+        }
     }
 
     /// The slot a frame's input drives (hand driving, #60) sits in the spare bits of the input byte
@@ -657,6 +821,91 @@ mod tests {
         assert!(Recording::from_bytes(b"nope").is_err());
     }
 
+    /// #674: a recording with solids is MHR4 (the trailer after the frames) and round-trips; without solids it stays MHR3;
+    /// an MHR3 file reads as no solids; the listings' 4 KB peek reads an MHR4 header; a damaged trailer is refused.
+    #[test]
+    fn solids_trailer_round_trips_and_mhr3_has_none() {
+        let mut rec = sample();
+        let plain = rec.to_bytes();
+        assert_eq!(&plain[..4], b"MHR3");
+        assert!(Recording::from_bytes(&plain).unwrap().solids.is_empty());
+        rec.solids = vec![
+            Solid::Pole { foot: Vec3::new(1.5, -2.0, 300.25), height: 8.0, radius: 0.12 },
+            Solid::Box { base: Vec3::new(-4.0, 0.5, 7.0), half: Vec3::new(2.0, 1.5, 0.25), rot: Quat::from_rotation_y(0.3) },
+            // #687 phase 3
+            Solid::Cut { base: Vec3::new(11.1, -2.0, -2.1), half: Vec3::new(0.9, 2.75, 0.8), rot: Quat::from_rotation_y(-0.7) },
+        ];
+        let b = rec.to_bytes();
+        assert_eq!(&b[..4], b"MHR4");
+        // the header and frames are MHR3's byte for byte; the trailer is count + (1 + 5 × 4) + 2 × (1 + 10 × 4)
+        assert_eq!(&b[4..plain.len()], &plain[4..]);
+        assert_eq!(b.len(), plain.len() + 4 + 21 + 41 + 41);
+        assert_eq!(b[b.len() - 41], 2, "a cut is kind 2");
+        assert_eq!(Recording::from_bytes(&b).unwrap(), rec);
+        assert_eq!(Header::peek(&b[..b.len().min(4096)]).unwrap(), rec.header);
+        // (the sample names slot 7 of its 3 cars: `validate` is checked on slot 2 without the frames)
+        let mut v = Recording { header: Header { player: Some(2), ..rec.header.clone() }, frames: Vec::new(), solids: rec.solids.clone() };
+        assert!(v.validate().is_ok());
+        // a cut trailer, a stray byte, an unknown kind, a count past the bytes
+        assert!(Recording::from_bytes(&b[..b.len() - 1]).is_err());
+        assert!(Recording::from_bytes(&[b.as_slice(), &[0]].concat()).is_err());
+        let mut odd = b.clone();
+        odd[plain.len() + 4] = 7;
+        assert!(Recording::from_bytes(&odd).is_err());
+        let mut many = b.clone();
+        many[plain.len()..plain.len() + 4].copy_from_slice(&1000u32.to_le_bytes());
+        assert!(Recording::from_bytes(&many).is_err());
+        // an MHR3 file with bytes after its frames is damaged, as before
+        assert!(Recording::from_bytes(&[plain.as_slice(), &[0; 4]].concat()).is_err());
+        v.solids[0] = Solid::Pole { foot: Vec3::new(f32::NAN, 0.0, 0.0), height: 8.0, radius: 0.12 };
+        assert!(v.validate().is_err());
+    }
+
+    /// #674: a race with a lamp post where a car drives replays to the same race frame by frame (the post comes from the
+    /// MHR4 trailer), and the post did change the race. Needs the game install (skipped without it).
+    #[test]
+    fn solids_recording_replays_identically() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../installed_game");
+        if !root.exists() {
+            return;
+        }
+        let mut rec = sample();
+        (rec.header.cars, rec.header.player, rec.header.race_ms) = (vec![1, 2, 3, 4], Some(3), None);
+        rec.frames.clear();
+        let input = |i: usize| Input { throttle: 1.0, steer: ((i as f32 * 0.05).sin() * 0.1), ..Default::default() };
+        // where AI car 0 is 25 s in, without solids: the post stands there
+        let mut dry = rec.load_race(&root).unwrap();
+        for i in 0..1500 {
+            dry.step(1.0 / 60.0, input(i));
+        }
+        let at = dry.racers[0].car.pos;
+        rec.solids = vec![Solid::Pole { foot: at - Vec3::Y, height: 8.0, radius: 0.12 }];
+        let mut live = rec.load_race(&root).unwrap();
+        assert_eq!(live.solids(), rec.solids.as_slice(), "the post was left out");
+        let (mut hit, mut poses) = (false, Vec::new());
+        for i in 0..1800 {
+            rec.push(1.0 / 60.0, input(i), None, false);
+            Recording::step(&mut live, rec.frames.last().unwrap());
+            hit |= live.racers.iter().any(|r| r.car.bump.is_some_and(|b| b.id == crate::solids::BUMP_ID));
+            poses.push(live.racers.iter().map(|r| (r.car.pos, r.car.vel)).collect::<Vec<_>>());
+        }
+        assert!(hit, "no car met the post");
+        let rec = Recording::from_bytes(&rec.to_bytes()).unwrap();
+        assert_eq!(rec.solids.len(), 1);
+        let (mut again, mut plain) = (rec.load_race(&root).unwrap(), Recording { solids: Vec::new(), ..rec.clone() }.load_race(&root).unwrap());
+        let mut same_as_plain = true;
+        for (f, want) in rec.frames.iter().zip(&poses) {
+            Recording::step(&mut again, f);
+            Recording::step(&mut plain, f);
+            assert_eq!(&again.racers.iter().map(|r| (r.car.pos, r.car.vel)).collect::<Vec<_>>(), want);
+            same_as_plain &= again.racers.iter().zip(&plain.racers).all(|(a, b)| a.car.pos == b.car.pos);
+        }
+        for (a, b) in live.racers.iter().zip(&again.racers) {
+            assert_eq!((a.car.pos, a.car.vel, a.progress.lap), (b.car.pos, b.car.vel, b.progress.lap));
+        }
+        assert!(!same_as_plain, "the post changed nothing");
+    }
+
     /// Replaying the frames in a second race gives the same state as the live one.
     /// Needs the game install (skipped without it).
     #[test]
@@ -693,6 +942,78 @@ mod tests {
         let last = g.poses.last().unwrap();
         assert_eq!(last.pos, live.racers[3].car.pos);
         assert_eq!(g.pose_at(last.clock_ms).unwrap().pos, last.pos);
+    }
+
+    /// #577: a Rivals recording plays back in Rivals and replays to the same race; the same frames on a Classic header give a
+    /// different race (an old recording, which has no bit, is Classic). Needs the game install (skipped without it).
+    #[test]
+    fn rivals_recording_replays_identically_and_a_classic_header_does_not() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../installed_game");
+        if !root.exists() {
+            return;
+        }
+        let mut rec = sample();
+        rec.header.cars = vec![1, 2, 3, 4];
+        rec.header.player = Some(3);
+        rec.header.race_ms = None;
+        rec.header.ai_style = AiStyle::Rivals;
+        rec.frames.clear();
+        let mut live = rec.load_race(&root).unwrap();
+        // (phase 5: the player's car carries the style as well; its driver only drives under autopilot)
+        assert!(live.racers.iter().all(|r| r.ai.style() == AiStyle::Rivals));
+        for i in 0..1500 {
+            rec.push(0.016 + (i % 3) as f32 * 0.004, Input { throttle: 1.0, ..Default::default() }, None, i == 100);
+            let f = *rec.frames.last().unwrap();
+            Recording::step(&mut live, &f);
+        }
+        let rec = Recording::from_bytes(&rec.to_bytes()).unwrap();
+        assert_eq!(rec.header.ai_style, AiStyle::Rivals);
+        let mut again = rec.load_race(&root).unwrap();
+        for f in &rec.frames {
+            Recording::step(&mut again, f);
+        }
+        let state = |r: &Race| r.racers.iter().map(|c| (c.car.pos, c.progress.lap)).collect::<Vec<_>>();
+        assert_eq!(state(&live), state(&again));
+        let mut classic = Recording { header: Header { ai_style: AiStyle::Classic, ..rec.header.clone() }, frames: rec.frames.clone(), solids: Vec::new() }.load_race(&root).unwrap();
+        for f in &rec.frames {
+            Recording::step(&mut classic, f);
+        }
+        assert_ne!(state(&live), state(&classic), "Rivals changes the AI cars' pace");
+    }
+
+    /// #201: a wet race (its grid drop wet too) replays to the same race; the same frames on a dry header give another
+    /// (an old recording, which has no bit, is dry). Needs the game install (skipped without it).
+    #[test]
+    fn wet_recording_replays_identically_and_a_dry_header_does_not() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../installed_game");
+        if !root.exists() {
+            return;
+        }
+        let mut rec = sample();
+        rec.header.cars = vec![1, 2, 3, 4];
+        rec.header.player = Some(3);
+        rec.header.race_ms = None;
+        rec.header.weather = Weather::Rain;
+        rec.frames.clear();
+        let mut live = rec.load_race(&root).unwrap();
+        assert_eq!(live.weather(), Weather::Rain);
+        for i in 0..1500 {
+            rec.push(0.016 + (i % 3) as f32 * 0.004, Input { throttle: 1.0, steer: if i % 200 < 40 { 0.6 } else { 0.0 }, ..Default::default() }, None, i == 100);
+            let f = *rec.frames.last().unwrap();
+            Recording::step(&mut live, &f);
+        }
+        let rec = Recording::from_bytes(&rec.to_bytes()).unwrap();
+        let mut again = rec.load_race(&root).unwrap();
+        for f in &rec.frames {
+            Recording::step(&mut again, f);
+        }
+        let state = |r: &Race| r.racers.iter().map(|c| (c.car.pos, c.progress.lap)).collect::<Vec<_>>();
+        assert_eq!(state(&live), state(&again));
+        let mut dry = Recording { header: Header { weather: Weather::Dry, ..rec.header.clone() }, frames: rec.frames.clone(), solids: Vec::new() }.load_race(&root).unwrap();
+        for f in &rec.frames {
+            Recording::step(&mut dry, f);
+        }
+        assert_ne!(state(&live), state(&dry), "the wet grip changes the race");
     }
 
     /// #374: a recording made on the fixed tick replays to the same state at any frame length (the tick itself

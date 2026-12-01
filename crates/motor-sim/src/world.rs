@@ -39,7 +39,13 @@ pub struct Material {
     /// Snd* lines: kind (lower-case key without "snd", e.g. "slide", "hardimpulse") ->
     /// sample, volume, pitch. Format: `SndX sample loop priority volume pitch loopstart loopend`.
     pub sounds: Vec<(String, MatSound)>,
+    /// Rain (#201, our design): a paved surface that loses grip in a wet race (`PAVED`, set by `World::load`)
+    pub paved: bool,
 }
+
+/// Rain (#201, our design): the surfaces a wet race makes slippery, by `MaterialName` (grass, gravel and the rest keep
+/// their grip) [design choice].
+pub const PAVED: [&str; 4] = ["asphalt", "concrete", "sidewalk", "kerbing"];
 
 #[derive(Debug, Clone)]
 pub struct MatSound {
@@ -57,6 +63,72 @@ pub struct MatSound {
 impl Material {
     pub fn sound(&self, kind: &str) -> Option<&MatSound> {
         self.sounds.iter().find(|(k, _)| k == kind).map(|(_, s)| s)
+    }
+
+    /// Soft ground: grass, gravel, a gravel trap, rock (the tyre effects 2 and 3). What the Rivals practice counts as off
+    /// the road and the racing line keeps off (#587).
+    pub fn soft(&self) -> bool {
+        matches!(self.contact_anim, 2 | 3)
+    }
+
+    /// RIVALS (#577 phase 8): what a driver has to know of this surface to tell how its car answers the wheel on it
+    /// while it grips (`CarParams::handling`).
+    pub fn surface(&self) -> Surface {
+        Surface { turn: self.nospin_turn_reduce, yaw_keep: self.rot_nospin, side_keep: self.x_nospin, slide_speed: self.spin_speed_limit, side_rate: 1.0 }
+    }
+
+    /// Rain (#640): `surface` as a wet race drives it: a paved surface slides sooner (`WET_SLIDE`) and loses its sideways
+    /// speed at `WET_LATERAL` of the dry rate, as `Car::grip` does with all wheels on it; the rest stays dry.
+    pub fn wet_surface(&self) -> Surface {
+        let mut s = self.surface();
+        if self.paved {
+            s.slide_speed *= crate::car::WET_SLIDE.get();
+            s.side_rate = crate::car::WET_LATERAL.get();
+        }
+        s
+    }
+}
+
+impl Surface {
+    /// Rain (#736): the surface `t` of the way from `self` to `to` (0 = `self`, 1 = `to`).
+    pub fn mix(self, to: Surface, t: f32) -> Surface {
+        let m = |a: f32, b: f32| a + (b - a) * t;
+        Surface { turn: m(self.turn, to.turn), yaw_keep: m(self.yaw_keep, to.yaw_keep), side_keep: m(self.side_keep, to.side_keep), slide_speed: m(self.slide_speed, to.slide_speed), side_rate: m(self.side_rate, to.side_rate) }
+    }
+
+    /// CHEAT greatscott (ours): this surface as a hovering car drives it (`Car::grip`): it slides at `HOVER_SLIDE` of
+    /// the sideways speed and loses that speed at `HOVER_LATERAL` of the rate.
+    pub fn hovering(mut self) -> Surface {
+        self.slide_speed *= crate::car::HOVER_SLIDE.get();
+        self.side_rate *= crate::car::HOVER_LATERAL.get();
+        self
+    }
+}
+
+/// RIVALS (#577 phase 8): a surface as the car step reads it (0x47d68a.., `Car::grip`): the factor on the steering
+/// force, what is left of a gripping car's yaw rate and sideways speed after a second (before the car's grip scales),
+/// and the sideways speed at which it starts to slide (before its scale).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Surface {
+    pub turn: f32,
+    pub yaw_keep: f32,
+    pub side_keep: f32,
+    pub slide_speed: f32,
+    /// Rain (#640): the share of the dry rate at which the sideways speed goes (the exponent on `side_keep`'s per-second
+    /// retention, `WET_LATERAL` on a wet paved surface); 1 dry
+    pub side_rate: f32,
+}
+
+impl Surface {
+    /// The mean of some wheels' surfaces (the car step averages its wheels' the same way); `None` of none.
+    pub fn mean(of: impl Iterator<Item = Surface>) -> Option<Surface> {
+        let (mut n, mut s) = (0.0f32, Surface { turn: 0.0, yaw_keep: 0.0, side_keep: 0.0, slide_speed: 0.0, side_rate: 0.0 });
+        for o in of {
+            n += 1.0;
+            (s.turn, s.yaw_keep, s.side_keep, s.slide_speed) = (s.turn + o.turn, s.yaw_keep + o.yaw_keep, s.side_keep + o.side_keep, s.slide_speed + o.slide_speed);
+            s.side_rate += o.side_rate;
+        }
+        (n > 0.0).then(|| Surface { turn: s.turn / n, yaw_keep: s.yaw_keep / n, side_keep: s.side_keep / n, slide_speed: s.slide_speed / n, side_rate: s.side_rate / n })
     }
 }
 
@@ -82,6 +154,7 @@ impl Default for Material {
             skid_mark: 0,
             slide_type: 0,
             sounds: Vec::new(),
+            paved: false,
         }
     }
 }
@@ -167,6 +240,18 @@ pub struct World {
     surface: Vec<usize>,
     /// `GRAVITY` normally, half with the low-gravity flag (0x4814ac)
     pub gravity: f32,
+    /// Rain (#201): the race is wet, so the `paved` surfaces lose grip (`Car::grip`); set by `Race::set_weather`
+    pub wet: bool,
+    /// CHEAT greatscott (ours, 08 §8.14): the cars hover, so every surface grips less (`Car::grip`); set by
+    /// `Race::set_hover`
+    pub hover: bool,
+    /// REMASTER (#687 phase 3): the boxes where the walls are not solid (`Race::set_solids`); empty in a Classic race
+    pub cuts: crate::solids::Cuts,
+    /// Rain (#736): the track's road under cover (the shipped map, `Shelter::for_track`)
+    pub shelter: crate::shelter::Shelter,
+    /// Rain (#736): a wet race grips as dry where `shelter` says the road is covered (`Car::grip`). On from the load;
+    /// a recording made before #736 turns it off (`Race::set_shelter_grip`), so it replays as it was driven.
+    pub shelter_grip: bool,
 }
 
 motor_tune::tunable! {
@@ -197,11 +282,23 @@ impl World {
         if materials.is_empty() {
             materials.push(Material::default());
         }
-        Ok(World { col, materials, surface, gravity: GRAVITY.get() })
+        for m in &mut materials {
+            m.paved = PAVED.iter().any(|p| m.name.eq_ignore_ascii_case(p));
+        }
+        Ok(World { col, materials, surface, gravity: GRAVITY.get(), wet: false, hover: false, cuts: Default::default(), shelter: crate::shelter::Shelter::for_track(track), shelter_grip: true })
     }
 
+    /// The segment `a -> b` against the track (`Collision::raycast`). REMASTER (#687 phase 3): near a cut, a wall face
+    /// the cut takes (`Cuts::skips`) is passed through (`Collision::raycast_skip`); without cuts nearby the query is the
+    /// original's.
     pub fn raycast(&self, a: Vec3, b: Vec3) -> Option<RayHit> {
-        let h = self.col.raycast(a.to_array(), b.to_array())?;
+        // a hit point lies at most the 0.08 m skin off the segment
+        let h = if self.cuts.near(a, b, 0.1) {
+            self.col.raycast_skip(a.to_array(), b.to_array(), |h| self.cuts.skips(Vec3::from(h.point), Vec3::from(h.normal)))?
+        } else {
+            // CLASSIC 0x416840
+            self.col.raycast(a.to_array(), b.to_array())?
+        };
         Some(RayHit {
             t: h.t,
             point: Vec3::from(h.point),

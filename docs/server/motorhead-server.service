@@ -1,0 +1,84 @@
+# motorhead-server.service: runs the Motorhead multiplayer server as a system service (Linux, systemd).
+#
+# Install (the guide, "Linux with systemd", has the whole list):
+#   program   /opt/motorhead-server/motorhead-server
+#   settings  /etc/motorhead-server/motorhead-server.cfg
+#   this file /etc/systemd/system/motorhead-server.service
+# then: systemctl daemon-reload && systemctl enable --now motorhead-server
+#
+# The ban list is kept in /var/lib/motorhead-server/bans.txt, the one folder the service may write to; the flag on
+# the ExecStart line puts it there whatever BanFile says in the settings. The web page's accounts (WebUsers) are kept
+# there too, in users.txt, the same way. The log files (a file per UTC day, zipped after midnight, #715) go to
+# /var/lib/motorhead-server/logs the same way: without LogDir they would be written beside the settings file in /etc,
+# which this unit cannot write to. The journal has the same lines.
+# The web page's Server Settings (owner token, #634) saves the settings file in place, through a temporary file beside
+# it, so the file's FOLDER has to be writable too, and ProtectSystem=strict below makes everything but the state
+# folder read-only ("Read-only file system" when saving). Either keep the settings in /var/lib/motorhead-server
+# (--config there) or uncomment ReadWritePaths below with the settings file's folder. The user the service runs as
+# must also own that folder (DynamicUser: an own fixed User= and Group=, see the guide).
+# The race archive (RecordDir, off by default) has to be in that folder too: set
+# "RecordDir /var/lib/motorhead-server/races" in the settings (or add --record-dir with that path to ExecStart). A
+# folder anywhere else cannot be written, and the server then stops at its start and says so.
+
+[Unit]
+Description=Motorhead multiplayer server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/opt/motorhead-server/motorhead-server --config /etc/motorhead-server/motorhead-server.cfg --ban-file /var/lib/motorhead-server/bans.txt --web-users /var/lib/motorhead-server/users.txt --log-dir /var/lib/motorhead-server/logs
+
+# systemctl stop sends SIGTERM: the server tells every player that it is closing, and ends at once.
+KillSignal=SIGTERM
+TimeoutStopSec=15
+
+# A crash starts it again. A settings error (exit status 2) or a port that cannot be opened (1) does not: it would
+# only fail again every few seconds; read the journal instead (journalctl -u motorhead-server).
+Restart=on-failure
+RestartSec=5
+RestartPreventExitStatus=1 2
+
+# A user that exists only while the service runs, and /var/lib/motorhead-server for it to write in.
+DynamicUser=yes
+StateDirectory=motorhead-server
+WorkingDirectory=/var/lib/motorhead-server
+
+# The server needs one UDP socket and that folder, nothing else.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+# A port below 1024 needs these two lines instead of the two above:
+#CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+#AmbientCapabilities=CAP_NET_BIND_SERVICE
+ProtectSystem=strict
+# The folder of the settings file, if the web page may save the settings (see the top of this file):
+#ReadWritePaths=/etc/motorhead-server
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+UMask=0077
+
+# A server that is working normally stays far below these.
+MemoryMax=512M
+TasksMax=32
+
+[Install]
+WantedBy=multi-user.target

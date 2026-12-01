@@ -9,12 +9,20 @@
 //! of their segment to stay readable; best lap / best race are the `.CL` / `.CR` records, the original's loading
 //! screen fields (0x427dc0), not the statistics. APPROX: the canvas `shadowBlur` glows of the lit road and the
 //! head dot are wider low-alpha strokes and halos (the GPU glow pass would break the painter order).
+//!
+//! A network race (#552, mockup `loadingHTML` of reference_materials/ui-overhaul/multi-overhaul/lobby.html): the event
+//! card becomes the players card (`PLAYERS \u{b7} n OF N LOADED`, a tick or a loader per player), the stage line reads
+//! WAITING FOR PLAYERS (then EVERYBODY IS HERE) once this game's own load is done, and the hint LEAVE THE RACE.
+//! Deviations: the stage word keeps the loading screen's 25 px (the mockup's 21 px is its stand-in); "THE SERVER WAITS
+//! FOR THEM" instead of "UP TO 60 S" (the game does not know the server's `LoadTimeout`); the still-loading names are
+//! cut at three plus `+N`; a player who left the race gets a dim X and no longer counts.
 
 use super::personal::rgb_hex;
 use super::results::{tag, txt, txt_r};
 use super::*;
 use motor_sim::race::TrackProfile;
 use motorview::loading::Stage;
+use motorview::netplay::LoadMark;
 
 /// The event card and the progress rule (design px).
 const CARD: (f32, f32, f32, f32) = (62.0, 228.0, 300.0, 160.0);
@@ -90,10 +98,46 @@ pub(crate) struct LoadFacts {
     pub(crate) car: String,
     /// the player's units for the length and the climb (#501)
     pub(crate) units: Units,
+    /// #201: the race's weather (`Game::roll_weather`); a wet one gets the RAIN tag by the location
+    pub(crate) weather: motor_sim::Weather,
 }
 
+/// One player of the players card (#552).
+pub(crate) struct LoadRow {
+    pub(crate) name: String,
+    pub(crate) colour: [u8; 3],
+    pub(crate) mark: LoadMark,
+    pub(crate) me: bool,
+}
+
+/// The wait at the loading barrier (#552): who has loaded and who is still at it.
+struct Wait {
+    loaded: usize,
+    total: usize,
+    still: Vec<String>,
+}
+
+impl Wait {
+    fn of(rows: &[LoadRow]) -> Wait {
+        let live = || rows.iter().filter(|r| r.mark != LoadMark::Gone);
+        Wait { loaded: live().filter(|r| r.mark == LoadMark::Loaded).count(), total: live().count(), still: live().filter(|r| r.mark == LoadMark::Loading).map(|r| r.name.to_uppercase()).collect() }
+    }
+}
+
+/// `--multi-state loading[:K]`: the players of the shot's network race (the room mockup's, plus EQ and ARNOLD).
+const DEMO_PLAYERS: [(&str, [u8; 3]); 8] = [
+    ("Fredrik", [0x7c, 0xf0, 0xa8]),
+    ("Sin", [0x2f, 0x6b, 0xff]),
+    ("Danne", [0xc7, 0x9b, 0xff]),
+    ("Abe", [0xc9, 0xa7, 0x26]),
+    ("Bonnie", [0xff, 0x5d, 0x8f]),
+    ("Axl", [0xa3, 0xfa, 0xfa]),
+    ("EQ", [0xff, 0xb3, 0x5a]),
+    ("Arnold", [0x5a, 0xd1, 0xff]),
+];
+
 /// `m:ss.mmm` (the mockup's `fmtLap`), dashes without a time.
-fn lap_time(ms: Option<u32>) -> String {
+pub(super) fn lap_time(ms: Option<u32>) -> String {
     ms.map_or_else(|| "-:--.---".into(), |ms| format!("{}:{:02}.{:03}", ms / 60_000, (ms / 1000) % 60, ms % 1000))
 }
 
@@ -166,6 +210,10 @@ impl Game {
                     }
                     None => ("LEAGUE", vec![("MODE".into(), "LEAGUE".into()), laps_row(laps)], GRID_SIZE),
                 },
+                GameType::Multi => {
+                    let n = self.load_demo.map_or_else(|| self.net.as_ref().and_then(|n| n.load.as_ref()).map_or(1, |l| l.cars.len()), |_| DEMO_PLAYERS.len());
+                    ("MULTIPLAYER", vec![("MODE".into(), "MULTIPLAYER".into()), laps_row(laps), ("FIELD".into(), cars(n))], n)
+                }
                 GameType::Single | GameType::Knockout => {
                     let mode = if self.game_type == GameType::Knockout { "KNOCKOUT" } else { "SINGLE RACE" };
                     let rows = vec![
@@ -181,7 +229,32 @@ impl Game {
         };
         let rec_dir = hiscore::dir(self.persist);
         let records = hiscore::Records::load(rec_dir.as_deref(), &self.tracks[track].name, laps);
-        LoadFacts { track, laps, mode, rows, best_lap: records.lap.map(|r| r.lap_ms), best_race: records.race.map(|r| r.race_ms), field, car, units: self.settings.units }
+        // (a network race's is the server's: `roll_weather`, #638)
+        let weather = self.next_weather;
+        LoadFacts { track, laps, mode, rows, best_lap: records.lap.map(|r| r.lap_ms), best_race: records.race.map(|r| r.race_ms), field, car, units: self.settings.units, weather }
+    }
+
+    /// #554: the loading screen is a rejoin's (`--multi-state loading-rejoin` for a shot).
+    pub(crate) fn net_rejoining(&self) -> bool {
+        self.load_rejoin || self.multi() && self.net.as_ref().is_some_and(|n| n.rejoined)
+    }
+
+    /// The players of a network race with what the barrier says of each (#552); None for every other race. A shot
+    /// (`--multi-state loading[:K]`) has `DEMO_PLAYERS`, the first K of them loaded, "Sin" (the second) as this game.
+    pub(crate) fn load_roster(&self) -> Option<Vec<LoadRow>> {
+        if let Some(k) = self.load_demo {
+            let rows = DEMO_PLAYERS.iter().enumerate().map(|(i, (name, colour))| LoadRow { name: (*name).into(), colour: *colour, mark: if i < k { LoadMark::Loaded } else { LoadMark::Loading }, me: i == 1 });
+            return Some(rows.collect());
+        }
+        let n = self.net.as_ref().filter(|_| self.multi())?;
+        let l = n.load.as_ref()?;
+        let marks = n.player.load_marks();
+        let ready = self.load_ready();
+        let rows = l.names.iter().enumerate().map(|(i, (name, colour))| {
+            let me = i == l.me;
+            LoadRow { name: name.clone(), colour: *colour, mark: if me && ready { LoadMark::Loaded } else { marks.get(i).copied().unwrap_or(LoadMark::Loading) }, me }
+        });
+        Some(rows.collect())
     }
 
     /// The bar as drawn: the stage, the share of the bar (0..1) and READY (the scene is on the GPU). Without a
@@ -229,14 +302,28 @@ impl Game {
         Self::glass_title_wash(&mut m, d);
         b.mesh(&m);
         let header = format!("{} // LOADING // {}", f.mode, tr.name.to_uppercase());
-        Self::glass_furniture(b, d, self.t, &header, if ready { "READY" } else { "LOADING" }, GlassRules::None);
+        let roster = self.load_roster();
+        // a network race waits at the barrier once this game is ready (#552)
+        let wait = roster.as_deref().filter(|_| ready).map(Wait::of);
+        // #554: a game back in the race it was in before its restart: the race is running, nobody waits for this game
+        let rejoin = self.net_rejoining();
+        let status = if rejoin { "REJOINING" } else if wait.is_some() { "WAITING" } else if ready { "READY" } else { "LOADING" };
+        Self::glass_furniture(b, d, self.t, &header, status, GlassRules::None);
         Self::glass_title_sized(b, d, "loading", "88-137:90", Some((54.0, 39.0)));
         Self::glass_plate(b, d, (d.r(1021.0), d.t(GLASS_PLATE_TOP), d.d(234.0), d.d(119.0)), "187-C-90", "LOADINGSCREEN");
         Self::glass_version(b, d);
-        Self::loading_event(b, d, f);
-        Self::loading_name(b, d, f, tr, self.tracks.len());
-        Self::loading_progress(b, d, f, tr, (stage, p, ready));
-        if !ready {
+        // #703: the cards, the name and the bar stay within a 21:9 band on a wider screen
+        let dc = d.band(GLASS_BAND_W);
+        match &roster {
+            Some(rows) => Self::loading_players(b, dc, rows),
+            None => Self::loading_event(b, dc, f),
+        }
+        Self::loading_name(b, dc, f, tr, self.tracks.len());
+        Self::loading_progress(b, dc, f, tr, (stage, p, ready), wait.as_ref(), rejoin);
+        // a network race is left for good (#552): the hint stays while it waits for the others
+        if roster.is_some() {
+            Self::glass_hints_at(b, d, self.controls.last, &[(&[3], "LEAVE THE RACE")], (640.0, 670.0), 0.8, 20.0);
+        } else if !ready {
             Self::glass_hints_at(b, d, self.controls.last, &[(&[3], "CANCEL")], (640.0, 670.0), 0.8, 20.0);
         }
     }
@@ -461,8 +548,45 @@ impl Game {
         b.mesh(&m);
     }
 
+    /// The players card of a network race in the event card's place (#552, `loadingHTML`): `PLAYERS \u{b7} n OF N LOADED`
+    /// and the players in two columns of four (x 16 / 156, 28 px apart from y 34), each a tick (loaded) or a loader
+    /// (still at it) or a dim X (left the race), the colour bar and the name (white for this game).
+    fn loading_players(b: &mut Batch, d: Glass, rows: &[LoadRow]) {
+        let (x, y, w, h) = (d.l(CARD.0), d.y(CARD.1), d.d(CARD.2), d.d(CARD.3));
+        let mut m = Mesh::default();
+        glass_card(&mut m, d, (x, y, w, h), d.d(12.0), (0.13, 0.04), 0.36, (10.0, 26.0, 0.45), 0.35, None);
+        b.mesh(&m);
+        let dim = hex(G_DIM, 1.0);
+        let wait = Wait::of(rows);
+        txt(b, d, HudFont::GlassMed, 11.0, 1.5, dim, &format!("PLAYERS \u{b7} {} OF {} LOADED", wait.loaded, wait.total), x + d.d(16.0), y + d.d(12.0), None);
+        let st = d.font(HudFont::GlassMed, 15.0, 0.8, WHITE);
+        for (i, r) in rows.iter().take(2 * 4).enumerate() {
+            let (cx, cy) = (x + d.d(if i < 4 { 16.0 } else { 156.0 }), y + d.d(34.0 + 28.0 * (i % 4) as f32));
+            let (icon, col) = match r.mark {
+                LoadMark::Loaded => (ui_font::icon::CHECK, hex(super::league_load::GAIN, 1.0)),
+                LoadMark::Loading => (ui_font::icon::LOADER, hex(G_ORANGE, 1.0)),
+                LoadMark::Gone => (ui_font::icon::X, hex(G_DIM, 0.7)),
+            };
+            Self::glass_icon(b, icon, cx, cy + d.d(1.5), d.d(15.0), col);
+            let mut m = Mesh::default();
+            m.fill(&vec::rounded_rect(cx + d.d(23.0), cy + d.d(1.0), d.d(4.0), d.d(16.0), d.d(2.0)), [f32::from(r.colour[0]) / 255.0, f32::from(r.colour[1]) / 255.0, f32::from(r.colour[2]) / 255.0, 1.0], d.px);
+            b.mesh(&m);
+            // the name, cut to the column's 132 px less the icon and the bar
+            let mut name = r.name.clone();
+            while name.chars().count() > 1 && b.font_width(HudFont::GlassMed, &name, &st) > d.d(132.0 - 35.0) {
+                name.pop();
+            }
+            let col = match (r.mark, r.me) {
+                (LoadMark::Gone, _) => hex(G_DIM, 0.7),
+                (_, true) => WHITE,
+                _ => hex(G_TEXT, 1.0),
+            };
+            txt(b, d, HudFont::GlassMed, 15.0, 0.8, col, &name, cx + d.d(35.0), cy, Some(18.0));
+        }
+    }
+
     /// The name block at (62, 400), 560 wide: `TRACK n OF 8 · CD TRACK nn` (+ BONUS TRACK), the name in the chromatic
-    /// style shrunk to fit, the location, then the cells LENGTH / LAPS / CLIMB / BEST LAP / BEST RACE.
+    /// style shrunk to fit, the location (+ RAIN, #201), then the cells LENGTH / LAPS / CLIMB / BEST LAP / BEST RACE.
     fn loading_name(b: &mut Batch, d: Glass, f: &LoadFacts, tr: &TrackInfo, count: usize) {
         let (x, mut top) = (d.l(62.0), d.y(400.0));
         let dim = hex(G_DIM, 1.0);
@@ -482,7 +606,12 @@ impl Game {
         top += d.d(lh + 6.0);
         // the location line (17 px, the pin icon in the dim colour, 8 px gap)
         Self::glass_icon(b, ui_font::icon::MAP_PIN, x, top + d.d(1.5), d.d(17.0), dim);
-        txt(b, d, HudFont::GlassMed, 17.0, 1.5, hex(G_TEXT, 1.0), &tr.location.to_uppercase(), x + d.d(25.0), top, Some(20.0));
+        let lw = txt(b, d, HudFont::GlassMed, 17.0, 1.5, hex(G_TEXT, 1.0), &tr.location.to_uppercase(), x + d.d(25.0), top, Some(20.0));
+        // #201 [design choice]: a wet race's LIGHT RAIN / HEAVY RAIN tag beside the location, in the sector-1 blue (the "on" colour), as the BONUS
+        // TRACK tag sits beside the caption; a dry race shows none
+        if f.weather.wet() {
+            tag(b, d, &f.weather.label().to_uppercase(), (x + d.d(25.0) + lw + d.d(10.0), top + d.d(1.0)), G_S1, 0.6);
+        }
         top += d.d(20.0 + 12.0);
         // the cells: caption over value, 18 px padding, a hairline between
         let u = f.units;
@@ -537,16 +666,35 @@ impl Game {
     }
 
     /// The stage line (name, `k OF 7 · detail`), the percentage, the stage labels and the bar with its stage ticks.
-    fn loading_progress(b: &mut Batch, d: Glass, f: &LoadFacts, tr: &TrackInfo, (stage, p, ready): (Stage, f32, bool)) {
+    fn loading_progress(b: &mut Batch, d: Glass, f: &LoadFacts, tr: &TrackInfo, (stage, p, ready): (Stage, f32, bool), wait: Option<&Wait>, rejoin: bool) {
         let dim = hex(G_DIM, 1.0);
         // the stage line, both runs on one baseline
         let (x, top) = (d.l(62.0), d.y(596.0));
         let name_top = d.cap_top(HudFont::Glass, 25.0, top, None);
         let base = name_top + d.font(HudFont::Glass, 25.0, 0.0, WHITE).size;
-        let (word, col) = if ready { ("READY", hex(G_ORANGE, 1.0)) } else { (stage.name(), WHITE) };
+        // a network race at the barrier (#552): WAITING FOR PLAYERS, then EVERYBODY IS HERE
+        let all = wait.is_some_and(|w| w.still.is_empty());
+        let (word, col) = match wait {
+            // #554: the start is long past
+            Some(_) if all && rejoin => ("RACE IN PROGRESS", WHITE),
+            Some(_) if all => ("EVERYBODY IS HERE", WHITE),
+            Some(_) => ("WAITING FOR PLAYERS", WHITE),
+            None if ready => ("READY", hex(G_ORANGE, 1.0)),
+            None => (stage.name(), WHITE),
+        };
         let w = b.font_text(HudFont::Glass, word, x, name_top, &d.font(HudFont::Glass, 25.0, 1.0, col));
         let k = Stage::ALL.iter().position(|&s| s == stage).unwrap_or(0);
-        let detail = if ready {
+        let detail = if let Some(w) = wait {
+            if all && rejoin {
+                "REJOINING \u{b7} YOUR CAR GOES BACK WHERE IT WAS LAST SEEN".to_string()
+            } else if all {
+                "THE SERVER SETS THE START \u{b7} FLY-BY NEXT".to_string()
+            } else {
+                let cut = w.still.len().saturating_sub(3);
+                let names = if cut > 0 { format!("{} +{cut}", w.still[..3].join(", ")) } else { w.still.join(", ") };
+                format!("{} OF {} LOADED \u{b7} {names} STILL LOADING \u{b7} THE SERVER WAITS FOR THEM", w.loaded, w.total)
+            }
+        } else if ready {
             if f.field > 1 { "TO THE GRID".to_string() } else { "TO THE LINE".to_string() }
         } else {
             format!("{} OF {} \u{b7} {}", k + 1, Stage::ALL.len(), stage_detail(stage, f, tr.cd_track))
@@ -570,6 +718,9 @@ impl Game {
         let bw = x1 - x0;
         let mut after = x0;
         for (i, s) in Stage::ALL.iter().enumerate() {
+            if wait.is_some() {
+                break;
+            }
             let col = if ready || i < k { dim } else if i == k { hex(G_ORANGE, 1.0) } else { [191.0 / 255.0, 227.0 / 255.0, 243.0 / 255.0, 0.35] };
             let lx = (x0 + s.span().0 * bw).max(after);
             after = lx + txt(b, d, HudFont::Glass, 10.0, 1.5, col, s.name(), lx, d.y(636.0), None) + d.d(10.0);
@@ -587,7 +738,7 @@ impl Game {
             let tx = x0 + s.span().0 * bw;
             m.fill(&[[tx - d.d(1.0), y - d.d(3.0)], [tx + d.d(1.0), y - d.d(3.0)], [tx + d.d(1.0), y + h + d.d(3.0)], [tx - d.d(1.0), y + h + d.d(3.0)]], hex(0x04070d, 1.0), d.px);
         }
-        if !ready {
+        if !ready || wait.is_some() {
             let head = circle([x0 + fw + d.d(2.0), y + h * 0.5], d.d(5.0));
             m.halo(&head, d.d(20.0), [1.0, 154.0 / 255.0, 60.0 / 255.0, 0.45]);
             m.halo(&head, d.d(10.0), [1.0, 154.0 / 255.0, 60.0 / 255.0, 0.8]);

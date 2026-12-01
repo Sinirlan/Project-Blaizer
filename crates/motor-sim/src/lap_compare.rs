@@ -809,7 +809,7 @@ mod tests {
     use crate::demo_stats::analyse;
     use crate::race::Turn;
     use crate::replay::GhostPose;
-    use crate::session::{AiRow, Difficulty, Rules};
+    use crate::session::{AiRow, AiStyle, Difficulty, Rules};
     use glam::{Mat3, Vec3};
     use motor_data::mde::{CarInfo, CarState, Header as MdeHeader, Record, CAR_ENTRIES};
 
@@ -1001,6 +1001,9 @@ mod tests {
             rules: Rules::Normal,
             manual: false,
             row: AiRow::Difficulty(Difficulty::Hard),
+            ai_style: AiStyle::Classic,
+            weather: crate::session::Weather::Dry,
+            shelter: true,
             player: Some(0),
             cars: vec![10],
             track_name: String::new(),
@@ -1030,6 +1033,9 @@ mod tests {
             rules: Rules::Normal,
             manual: false,
             row: AiRow::Difficulty(Difficulty::Hard),
+            ai_style: AiStyle::Classic,
+            weather: crate::session::Weather::Dry,
+            shelter: true,
             player,
             cars: vec![10, 4],
             track_name: "OkkunSpeedway".into(),

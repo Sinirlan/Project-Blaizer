@@ -2,9 +2,9 @@
 //! menu sounds, CD music and movie sound. Spec: re-notes/07-audio.md.
 
 use crate::front::{Game, Screen, Sfx};
-use motor_audio::{Audio, MusicStream, Params, VoiceId};
+use motor_audio::{Audio, MusicStream, Params, Tone, VoiceId};
 use motorview::drive::CamMode;
-use motorview::race_audio::{index_music, Bank, EngineSound, Ear, RaceAudio, MASTER, MUSIC_VOLUME};
+use motorview::race_audio::{index_music, Bank, EngineSound, Ear, RaceAudio, HORN_FAR, HORN_NEAR, MASTER, MUSIC_VOLUME};
 use motorview::render::RenderMode;
 pub use motorview::race_audio::{race_sounds, RaceSounds};
 use std::collections::HashMap;
@@ -35,6 +35,8 @@ pub struct GameAudio {
     amb: f32,
     /// REMASTER Car screen: the horn being tried (a new one cuts it)
     horn_try: Option<VoiceId>,
+    /// by racer: the network car's horn presses played so far (`NetCar::honks`, #560)
+    honks: Vec<u32>,
     /// the id of the output the sound is on (#260): what the player picked on the Sound screen, None = the system default
     device: Option<String>,
 }
@@ -96,12 +98,34 @@ impl GameAudio {
         audio.with(|m| m.master = MASTER.get());
         let cd = index_music(root);
         if !cd.is_empty() {
-            println!("music: {} CD tracks in Music/", cd.len());
+            log::info!(target: "audio", "music: {} CD tracks in Music/", cd.len());
         }
         let race = RaceAudio::new(root, audio.share());
-        GameAudio { audio, bank: Bank::new(root), menu: menu_events(root), music: None, race, cd, cd_playing: None, movie_sound: false, sfx: 0.8, mus: 0.7, amb: 0.8, horn_try: None, device }
+        GameAudio { audio, bank: Bank::new(root), menu: menu_events(root), music: None, race, cd, cd_playing: None, movie_sound: false, sfx: 0.8, mus: 0.7, amb: 0.8, horn_try: None, honks: Vec::new(), device }
     }
 
+
+    /// Rain (#648): how open to the sky the race's listener is (`RaceAudio::rain_open`), for `--record-audio`'s report
+    pub fn rain_open(&self) -> Option<f32> {
+        self.race.rain_open()
+    }
+
+    /// REMASTER Acoustics (#752): the space the race's listener is in and the probe's mean cost (µs a frame), for
+    /// `--record-audio`'s report; None while the bus is off
+    pub fn acoustics(&self) -> Option<(motorview::acoustics::Space, f64)> {
+        self.race.acoustic_space().map(|s| (s, self.race.probe_us()))
+    }
+
+    /// REMASTER Acoustics (#752): how hidden each racer was from the race's listener (`RaceAudio::occlusion`), for
+    /// `--record-audio`'s report
+    pub fn occlusion(&self) -> &[Option<f32>] {
+        self.race.occlusion()
+    }
+
+    /// REMASTER (#756): the speed level of each skyway train voice in the last frame, for `--record-audio`'s report
+    pub fn extra_levels(&self) -> Vec<f32> {
+        self.race.extra_levels()
+    }
 
     /// Stop the race's sound (`--record-audio`'s end)
     pub fn stop_race(&mut self) {
@@ -117,6 +141,13 @@ impl GameAudio {
     fn stop_slot(&self, slot: &mut Option<VoiceId>) {
         if let Some(v) = slot.take() {
             self.audio.stop(v);
+        }
+    }
+
+    /// REMASTER Acoustics (#752): send a horn to the race's reverb while it plays (nothing with the bus off).
+    fn send(&self, v: Option<VoiceId>) {
+        if let (Some(v), Some(level)) = (v, self.race.send_level()) {
+            self.audio.set_send(v, level);
         }
     }
 
@@ -157,6 +188,7 @@ impl GameAudio {
                     if let Some(h) = game.horns.get(i).cloned() {
                         let p = Params { volume: 0.9 * (1.0 + h.volume_change * 0.01) * self.sfx, pitch: 1.0 + h.pitch_change * 0.01, ..Default::default() };
                         let v = self.play(&h.sample, p);
+                        self.send(v);
                         if s == Sfx::HornTry {
                             self.horn_try = v;
                         }
@@ -169,6 +201,7 @@ impl GameAudio {
         if self.race.active() && (!racing || game.race.is_none()) {
             self.race.stop();
             self.music = None;
+            self.honks.clear();
         }
         self.movie(game);
         if !game.screen.is_movie() {
@@ -177,6 +210,10 @@ impl GameAudio {
         // REMASTER: the setting's engine sound, Classic in the Classic mode; a change (the menu row, F9) swaps the
         // engine voices of a running race
         self.race.set_engine_sound(effective_engine_sound(game));
+        // REMASTER Acoustics (#752): the setting in the Remaster mode, off in Classic (no bus, the dry mix bit for bit)
+        self.race.set_acoustics(game.settings.acoustics && game.settings.view.mode == RenderMode::Remaster);
+        // REMASTER (#756): the skyway trains are heard while they are drawn (World fill on, Remaster; `world_fill` is false in Classic)
+        self.race.set_extras(game.settings.view.world_fill());
         if let (Some(r), false, Screen::Race) = (&mut game.race, self.race.active(), game.screen) {
             // #335 the sounds the loading worker decoded
             if let Some(pre) = r.sounds.take() {
@@ -186,10 +223,50 @@ impl GameAudio {
         }
         if let Some(r) = &game.race {
             if game.screen == Screen::Race && !game.frozen && !r.pb.as_ref().is_some_and(|p| r.watch.is_some() && game.settings.view.modern_hud() && p.silent()) {
-                let ear = Ear { cam: if r.sess.top_down() { r.sess.base_camera() } else { r.cam }, focus: r.sess.focus, in_car: r.sess.cam == CamMode::InCar, cine: None };
+                let ear = Ear { cam: if r.sess.top_down() { r.sess.base_camera() } else { r.cam }, focus: r.sess.focus, in_car: r.sess.cam == CamMode::InCar, enclosed: matches!(r.sess.cam, CamMode::InCar | CamMode::Bumper), cine: None };
                 self.race.update(&r.sess, &ear, dt);
+                self.remote_horns(game, &ear);
             } else {
                 self.race.silence();
+            }
+        }
+    }
+
+    /// The other players' horns in a network race (#560): one horn per press their samples carried, the horn each
+    /// picked (else ours), heard from its car like the race sound (Remaster Acoustics: muffled by what hides the car, #754).
+    fn remote_horns(&mut self, game: &Game, ear: &Ear) {
+        let (Some(r), Some(net)) = (&game.race, &game.net) else { return };
+        let racers = &r.sess.race.racers;
+        self.honks.resize(racers.len(), 0);
+        for (slot, rc) in racers.iter().enumerate() {
+            let Some(n) = &rc.net else { continue };
+            let seen = std::mem::replace(&mut self.honks[slot], n.honks);
+            // #578: an empty seat of a weekly run honks no more
+            if n.honks <= seen || rc.absent() {
+                continue;
+            }
+            let theirs = net.player.horn_of(slot).and_then(|name| game.horns.iter().find(|h| motor_net::proto::horn_name(&h.name) == name));
+            let Some(h) = theirs.or_else(|| game.horns.get(game.settings.horn)).cloned() else { continue };
+            let (volume, pan) = ear.place(rc.car.pos, HORN_NEAR.get(), HORN_FAR.get(), 0.9 * (1.0 + h.volume_change * 0.01) * self.sfx);
+            if volume > 0.0 {
+                let p = Params { volume, pan, pitch: 1.0 + h.pitch_change * 0.01, ..Default::default() };
+                // REMASTER Acoustics (#754): a horn from behind the world is quieter and duller, like its car's engine
+                match self.race.horn_muffle(&r.sess, ear, slot) {
+                    Some((hide, low_pass)) => {
+                        let Some(clip) = self.bank.get(&h.sample) else { continue };
+                        // the reverb gets the level the occlusion took (#752's rule), the filter is in before the first buffer
+                        let send = self.race.send_level().unwrap_or(1.0) / hide.max(1e-3);
+                        self.audio.with(|m| {
+                            let v = m.play(&clip, Params { volume: volume * hide, ..p });
+                            m.set_tone(v, Some(Tone { low_pass, ..Default::default() }));
+                            m.set_send(v, send);
+                        });
+                    }
+                    None => {
+                        let v = self.play(&h.sample, p);
+                        self.send(v);
+                    }
+                }
             }
         }
     }

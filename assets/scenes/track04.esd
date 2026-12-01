@@ -1,0 +1,8 @@
+//
+// #756 (REMASTER): the sound of the objects the added scene of Atlantika (track04.lws) puts on the skyways.
+// Same line format as the track's own .esd. The sample is not read from the install: `train_loop.wav` is
+// embedded (assets/audio/train/). Volume 3.5 = NeoCity's 2.8 raised by the loop's 2 dB lower level.
+//
+// format: "ObjectEnvSound" number samplename priority volume pitch mindistance maxdistance
+
+ObjectEnvSound 18 train_loop.wav 3 3.5 1.0 0.0 100.0

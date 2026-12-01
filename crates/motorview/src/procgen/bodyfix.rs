@@ -84,11 +84,11 @@ pub fn load(root: &Path, car: u32) -> Vec<Fix> {
         match parse(&text) {
             Ok(fixes) => {
                 if !fixes.is_empty() {
-                    eprintln!("car{car:02}: {} body fixes from {}", fixes.len(), p.display());
+                    log::info!(target: "data", "car{car:02}: {} body fixes from {}", fixes.len(), p.display());
                 }
                 return fixes;
             }
-            Err(e) => eprintln!("{}: {e}", p.display()),
+            Err(e) => log::warn!(target: "data", "{}: {e}", p.display()),
         }
     }
     embedded(car).map(|t| parse(t).unwrap_or_else(|e| panic!("embedded car{car:02}.fix: {e}"))).unwrap_or_default()

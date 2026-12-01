@@ -2,6 +2,8 @@
 //! froxel grid filled by a compute pass (`volfog.wgsl` `cs_inject`, jittered inside each froxel), blended with
 //! the previous frame's froxels and integrated front to back (`cs_integrate`, 17-fog-rework.md "Temporal
 //! filter"), and applied to the opaque scene by a depth-based full-screen pass (`fs_apply`).
+//! With RT shadows (#743) the lamps' and the headlights' in-scatter comes traced from a pass of its own before the
+//! inject (volfog_rt.wgsl `cs_fog_lights`, pipeline `rt::Rt::fog_pipe`), into the `lights` volume `cs_inject` adds.
 //! Built on first use and kept across F9.
 
 use std::cell::{OnceCell, RefCell};
@@ -32,7 +34,7 @@ motor_tune::tunable! {
 /// Frames of the jitter sequence (Halton 2, 3, 5).
 const JITTER_FRAMES: u32 = 16;
 
-const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+pub(crate) const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const WORKGROUP: u32 = 8;
 
 /// `volfog.wgsl` `U`.
@@ -60,8 +62,10 @@ pub struct VolU {
     /// y, z: cosine of the cone's inner and outer half angle, w: scatter gain (`FogTune::lamps`)
     pub lamp_n: [f32; 4],
     pub lamps: [[f32; 4]; 2 * crate::render::MAX_LAMPS],
-    /// the car headlights of `Globals` (kind 0 spots only): x: in use, w: scatter gain
-    /// (`FogTune::lamps` x `HEAD_SCATTER`)
+    /// each lamp's cone (axis x, axis z, cos inner, cos outer) of `Globals::lamp_aim` (#687)
+    pub lamp_aim: [[f32; 4]; crate::render::MAX_LAMPS],
+    /// the car headlights of `Globals` (kind 0 spots only): x: in use, y: 1 = traced, z: 1 = the lamps traced (#743:
+    /// `cs_inject` skips them and adds the `lights` volume), w: scatter gain (`FogTune::lamps` x `HEAD_SCATTER`)
     pub spot_n: [f32; 4],
     /// (position, range), (rgb, 0), (beam axis, 0), (up, 0) per headlight
     pub spots: [[f32; 4]; 4 * crate::render::MAX_SPOTS],
@@ -76,6 +80,24 @@ pub struct VolU {
     /// REMASTER clouds of `Globals` (#470): `CLOUD_ROWS` vec4 per cloud; x: clouds in use
     pub clouds: [[f32; 4]; crate::render::CLOUD_ROWS * crate::render::MAX_CLOUDS],
     pub cloud_n: [f32; 4],
+    /// REMASTER Dynamic sky light of `Globals` (#439 phase 3, `Cumulus::shade_rows`): the cloud shadow map's place;
+    /// [0].z 0 = off
+    pub sky_shade: [[f32; 4]; 2],
+}
+
+/// `volfog_rt.wgsl` `FlU` (#743): the traced fog lights' uniform, filled from `VolU` (`VolFog::write`).
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct FlU {
+    inv_vp: [[f32; 4]; 4],
+    cam: [f32; 4],
+    fwd: [f32; 4],
+    vol: [f32; 4],
+    jit: [f32; 4],
+    /// lamp gain, headlight gain, headlights traced, lamps traced
+    gain: [f32; 4],
+    /// a froxel's width per metre of view depth, the frame (the jitter's)
+    misc: [f32; 4],
 }
 
 /// The last frame's camera, for the history.
@@ -104,6 +126,11 @@ fn halton(mut i: u32, base: u32) -> f32 {
 
 pub struct VolFog {
     uniform: wgpu::Buffer,
+    /// (#743) the traced fog lights' uniform (`FlU`) and their in-scatter (written by `cs_fog_lights`, read by `cs_inject`)
+    fl_uniform: wgpu::Buffer,
+    lights: wgpu::TextureView,
+    /// (#743) group 2 of the traced fog lights' pass (`rt::Rt::fog_group`), made on first use
+    traced_bind: OnceCell<wgpu::BindGroup>,
     view: wgpu::TextureView,
     sampler: wgpu::Sampler,
     compute: wgpu::ComputePipeline,
@@ -117,10 +144,13 @@ pub struct VolFog {
     apply_layouts: [wgpu::BindGroupLayout; 2],
     /// per sample count (log2); the scene is always the HDR target
     apply: [OnceCell<wgpu::RenderPipeline>; 5],
+    /// the Dynamic sky's cloud shadow map (#439 phase 3), for the apply pass's bind groups
+    cloud: wgpu::TextureView,
 }
 
 impl VolFog {
-    pub fn new(device: &wgpu::Device, shaft: &wgpu::TextureView, shaft_sampler: &wgpu::Sampler) -> Self {
+    /// `cloud`: the Dynamic sky's cloud shadow map (`render.rs` `Gpu::cloud_shade`), read by the inject and apply passes.
+    pub fn new(device: &wgpu::Device, shaft: &wgpu::TextureView, shaft_sampler: &wgpu::Sampler, cloud: &wgpu::TextureView) -> Self {
         let volume = |label| {
             device
                 .create_texture(&wgpu::TextureDescriptor {
@@ -139,6 +169,14 @@ impl VolFog {
         let view = volume("fog volume");
         let scatter = volume("fog volume samples");
         let history = [volume("fog volume history 0"), volume("fog volume history 1")];
+        // (#743) the traced lamps' and headlights' in-scatter
+        let lights = volume("fog volume lights");
+        let fl_uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("fog volume lights globals"),
+            size: std::mem::size_of::<FlU>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("fog volume globals"),
             size: std::mem::size_of::<VolU>() as u64,
@@ -158,6 +196,13 @@ impl VolFog {
                 source: wgpu::ShaderSource::Wgsl(crate::shaders::src("volfog.wgsl").replace("DEPTH_TEX", ty).into()),
             })
         });
+        // the cloud shadow map (#439 phase 3), binding 11 of the inject and the apply pass
+        let cloud_entry = |visibility| wgpu::BindGroupLayoutEntry {
+            binding: 11,
+            visibility,
+            ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+            count: None,
+        };
         let buffer = |visibility| wgpu::BindGroupLayoutEntry {
             binding: 0,
             visibility,
@@ -188,6 +233,9 @@ impl VolFog {
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry { binding: 10, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison), count: None },
+                cloud_entry(wgpu::ShaderStages::COMPUTE),
+                wgpu::BindGroupLayoutEntry { binding: 12, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+                sampled(13, false),
             ],
         });
         let integrate_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -218,6 +266,9 @@ impl VolFog {
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&scatter) },
                 wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(shaft) },
                 wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::Sampler(shaft_sampler) },
+                wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(cloud) },
+                wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::Sampler(&sampler) },
+                wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(&lights) },
             ],
         });
         let ipl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("fog volume integrate"), bind_group_layouts: &[Some(&integrate_layout)], immediate_size: 0 });
@@ -261,15 +312,43 @@ impl VolFog {
                         count: None,
                     },
                     wgpu::BindGroupLayoutEntry { binding: 3, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+                    cloud_entry(wgpu::ShaderStages::FRAGMENT),
                 ],
             })
         });
         let temporal = Temporal { valid: false, vp: Mat4::IDENTITY, pos: Vec3::ZERO, fwd: Vec3::Z, far: 0.0, age: 0, frame: 0 };
-        VolFog { uniform, view, sampler, compute, compute_bind, integrate, integrate_bind, temporal: RefCell::new(temporal), shaders, apply_layouts, apply: Default::default() }
+        VolFog { uniform, fl_uniform, lights, traced_bind: OnceCell::new(), view, sampler, compute, compute_bind, integrate, integrate_bind, temporal: RefCell::new(temporal), shaders, apply_layouts, apply: Default::default(), cloud: cloud.clone() }
     }
 
     pub fn write(&self, queue: &wgpu::Queue, u: &VolU) {
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(u));
+        if u.spot_n[1] > 0.5 || u.spot_n[2] > 0.5 {
+            // (#743) the traced fog lights: the same froxels and gains; the jitter's frame from the history's age
+            let fl = FlU {
+                inv_vp: u.inv_vp,
+                cam: u.cam,
+                fwd: u.fwd,
+                vol: u.vol,
+                jit: u.jit,
+                gain: [u.lamp_n[3], u.spot_n[3], u.spot_n[1], u.spot_n[2]],
+                misc: [2.0 / (u.proj[0] * COLUMNS.0 as f32), (self.temporal.borrow().age % 1024) as f32, 0.0, 0.0],
+            };
+            queue.write_buffer(&self.fl_uniform, 0, bytemuck::bytes_of(&fl));
+        }
+    }
+
+    /// (#743) Group 2 of the traced fog lights' pass over `layout` (`rt::Rt::fog_group`): `FlU` and the `lights` volume.
+    pub fn traced_bind(&self, device: &wgpu::Device, layout: &wgpu::BindGroupLayout) -> &wgpu::BindGroup {
+        self.traced_bind.get_or_init(|| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("traced fog lights"),
+                layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: crate::rt::FOG_U_BINDING, resource: self.fl_uniform.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: crate::rt::FOG_OUT_BINDING, resource: wgpu::BindingResource::TextureView(&self.lights) },
+                ],
+            })
+        })
     }
 
     /// Drop the history: the next frame is drawn from its own samples (a camera cut, the volume was
@@ -306,10 +385,21 @@ impl VolFog {
         (out.0.to_cols_array_2d(), out.1)
     }
 
-    /// Fill the grid, blend it with the history and integrate it (after `write`, which follows `step`).
-    pub fn inject(&self, enc: &mut wgpu::CommandEncoder) {
+    /// Fill the grid, blend it with the history and integrate it (after `write`, which follows `step`). `traced` (#743,
+    /// with `VolU::spot_n` y or z set): the traced fog lights' pipeline and its groups 0, 1 and 3 (the Remaster mesh
+    /// pass's groups 0 and 1, the frame's traced scene), dispatched first.
+    pub fn inject(&self, enc: &mut wgpu::CommandEncoder, traced: Option<(&wgpu::ComputePipeline, &wgpu::BindGroup, [&wgpu::BindGroup; 3])>) {
         // `step` counted this frame already: it reads the history the frame before wrote
         let read = (self.temporal.borrow().frame.wrapping_sub(1) % 2) as usize;
+        if let Some((pipe, group2, [g0, g1, scene])) = traced {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("fog volume lights traced"), timestamp_writes: None });
+            pass.set_pipeline(pipe);
+            pass.set_bind_group(0, g0, &[]);
+            pass.set_bind_group(1, g1, &[]);
+            pass.set_bind_group(2, group2, &[]);
+            pass.set_bind_group(3, scene, &[]);
+            pass.dispatch_workgroups(COLUMNS.0.div_ceil(WORKGROUP), COLUMNS.1.div_ceil(WORKGROUP), SLICES);
+        }
         {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("fog volume inject"), timestamp_writes: None });
             pass.set_pipeline(&self.compute);
@@ -338,6 +428,7 @@ impl VolFog {
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(depth) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&self.view) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(&self.cloud) },
             ],
         })
     }

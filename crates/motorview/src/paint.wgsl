@@ -17,7 +17,8 @@ struct Finish {
     hue: vec4<f32>,        // x: pearl turn (radians) at grazing, y: glint hue share, z: reflection hue share, w: pearl seed
     look: vec4<f32>,       // x: share of the softened environment, y: how much shadow dims the reflection,
                            // z: softened reflection kept on dark paint (1 = all), w: how much of the base the reflection replaces
-    shape: vec4<f32>,      // x: exponent of the colour's angle curve (1 = linear in n.v; below 1 keeps the paint's own colour longer)
+    shape: vec4<f32>,      // x: exponent of the colour's angle curve (1 = linear in n.v; below 1 keeps the paint's own colour longer),
+                           // y: lit turn (radians, 0 = none), z: exponent of its sun lobe, w: share driven by a bright reflection
 }
 
 // What the caller has already worked out for this pixel.
@@ -38,6 +39,23 @@ struct FinishIn {
 // white and silver pearls shift towards a pink-gold at the edges (black has nothing to turn). Scaled by `Finish.hue.w`
 // and by the paint's brightness, fades out as the paint's own chroma grows.
 const FIN_SEED: vec3<f32> = vec3<f32>(0.40, -0.25, -0.15);
+
+// Pearl (#556, NFS Underground 2's two-tone pearls as the reference) [design choice]: two turns of the paint's hue
+// around the grey axis, in opposite directions. A positive turn moves red towards green and blue (hue up), so with
+// the defaults a violet goes blue on the panels turned away and pink where the light hits; red goes magenta / gold.
+// View turn (radians) at grazing: the panels turned away from the eye.
+const FIN_PEARL_TURN: f32 = -1.3;
+// Exponent of the view turn's angle curve (n.v^p is the paint's own share): 0.6 lets about half of the turn show on
+// the bonnet and roof seen from the chase camera (n.v about 0.3), all of it on the sides.
+const FIN_PEARL_SHAPE: f32 = 0.6;
+// Lit turn (radians), the other way: where the sun's broad lobe or a bright reflection lies on the paint.
+const FIN_PEARL_LIT_TURN: f32 = 0.9;
+// Blinn-Phong exponent of the sun lobe that drives the lit turn (broad: whole panels, not a spot).
+const FIN_PEARL_LIT_SHINE: f32 = 6.0;
+// Share of the lit turn driven by a bright reflection (lamps, bright sky), above `FIN_PEARL_LIT_FLOOR`.
+const FIN_PEARL_LIT_ENV: f32 = 0.6;
+// Reflection brightness (gamma, channel mean) below which the reflection drives no lit turn; full at floor + 0.5.
+const FIN_PEARL_LIT_FLOOR: f32 = 0.45;
 
 // Gloss: a lacquer. The colour hardly changes with the angle, a Fresnel rim of reflection that replaces the paint
 // where it rises (the clear coat), a tight white glint. Starts from the Enhanced clear coat of #135 (F0 0.2, shine 48,
@@ -72,8 +90,8 @@ fn fin_metallic() -> Finish {
     );
 }
 
-// Pearl: the colour turns towards a second hue at the edges, where reflection and glint also live; facing
-// the camera it is mostly its own colour with little reflection.
+// Pearl: the colour turns towards a second hue on the panels turned away and towards a third (the other way) where
+// the light hits; reflection and glint live mostly at the edges and take the turned hue.
 fn fin_pearl() -> Finish {
     return Finish(
         vec4<f32>(vec3<f32>(0.9), 1.0),
@@ -81,9 +99,9 @@ fn fin_pearl() -> Finish {
         vec4<f32>(vec3<f32>(1.0), 2.0),
         vec4<f32>(vec3<f32>(0.45), 40.0),
         vec4<f32>(1.0, 0.14, 0.2, 1.0),
-        vec4<f32>(0.6, 0.8, 0.4, 1.2),
+        vec4<f32>(FIN_PEARL_TURN, 0.8, 0.4, 1.2),
         vec4<f32>(0.0, 0.3, 1.0, 0.75),
-        vec4<f32>(0.2, 0.0, 0.0, 0.0),
+        vec4<f32>(FIN_PEARL_SHAPE, FIN_PEARL_LIT_TURN, FIN_PEARL_LIT_SHINE, FIN_PEARL_LIT_ENV),
     );
 }
 
@@ -126,11 +144,22 @@ fn fin_shade(f: Finish, i: FinishIn) -> vec3<f32> {
     let chroma = peak - min(i.zone.r, min(i.zone.g, i.zone.b));
 
     // the colour: the zone's own facing the camera, turned (pearl; greys get a seed to turn) and tinted towards the
-    // edges; linear in n.v
+    // edges along n.v^shape.x; a pearl also turns the other way where the light hits
     let seeded = i.zone + FIN_SEED * (f.hue.w * min(peak, 1.0) * (1.0 - clamp(chroma * 4.0, 0.0, 1.0)));
     let edge_colour = fin_hue_turn(seeded, f.hue.x);
     let own = pow(t, f.shape.x);
-    let hue = fin_hue(mix(edge_colour, i.zone, own));
+    var colour = mix(edge_colour * f.tint_edge.rgb, i.zone * f.tint_face.rgb, own);
+    var turned = mix(edge_colour, i.zone, own);
+    if (f.shape.y != 0.0) {
+        // the lit turn (pearl, #556): towards the third hue where the sun's broad lobe or a bright reflection lies
+        let lobe = select(0.0, pow(max(dot(i.n, normalize(i.l + i.v)), 0.0), f.shape.z) * i.vis, dot(i.n, i.l) > 0.0);
+        let bright = smoothstep(FIN_PEARL_LIT_FLOOR, FIN_PEARL_LIT_FLOOR + 0.5, (i.env.r + i.env.g + i.env.b) / 3.0);
+        let lit = clamp(lobe + bright * f.shape.w, 0.0, 1.0);
+        let lit_colour = fin_hue_turn(seeded, f.shape.y);
+        colour = mix(colour, lit_colour * f.tint_face.rgb, lit);
+        turned = mix(turned, lit_colour, lit);
+    }
+    let hue = fin_hue(turned);
     let mask = mix(f.tint_edge.w, f.tint_face.w, t);
 
     // the reflection: a Fresnel-like rise towards the edges, part of it in the paint's hue, on a sharp or a softened
@@ -143,7 +172,7 @@ fn fin_shade(f: Finish, i: FinishIn) -> vec3<f32> {
     let mirrored = env * refl * mix(vec3<f32>(1.0), hue, f.hue.z);
 
     // the base, which the reflection (the clear coat) replaces by `look.w` of its strength
-    let base = mix(edge_colour * f.tint_edge.rgb, i.zone * f.tint_face.rgb, own) * i.light * (1.0 - f.look.w * clamp(refl, 0.0, 1.0));
+    let base = colour * i.light * (1.0 - f.look.w * clamp(refl, 0.0, 1.0));
 
     // the sun glint: Blinn-Phong, its colour along its own angle curve, part of it in the paint's hue
     let h = normalize(i.l + i.v);

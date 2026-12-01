@@ -39,6 +39,8 @@ pub struct Layers {
     pub lights: bool,
     /// REMASTER irradiance probes near the camera (probes.rs)
     pub probes: bool,
+    /// #577: every AI car's driving style and mode over the car, and the lane it steers to marked on the road
+    pub ai: bool,
 }
 
 impl Layers {
@@ -54,7 +56,8 @@ impl Layers {
                 "bounds" => l.bounds = true,
                 "lights" => l.lights = true,
                 "probes" => l.probes = true,
-                _ => return Err(format!("unknown debug layer {name} (car, all, track, col, bounds, lights, probes)")),
+                "ai" => l.ai = true,
+                _ => return Err(format!("unknown debug layer {name} (car, all, track, col, bounds, lights, probes, ai)")),
             }
         }
         Ok(l)
@@ -260,6 +263,75 @@ pub fn car(g: &mut Gizmos, sess: &Session, slot: usize, label: bool) {
     }
 }
 
+/// #577, the layer `ai`: over every AI car its nick and how it drives (Classic, or the Rivals mode with the side and the car it
+/// is after), and on the road a cross at the lane it steers to, joined to the car by a line. A Rivals car's lane is its
+/// racecraft plan's (`Plan::lane_target`), a Classic car's the lane the original's traffic rule has put it on.
+///
+/// #577 phase 6: the track's alternative routes are drawn on the road where their lines leave the main one (magenta the
+/// ones the drivers take, grey the ones practice found no quicker), each named at its start with its gain (#588: and the
+/// range of the cars' own gains; magenta when any car takes it); a car on a route has its marker on that route's line and
+/// the route's name after its mode.
+pub fn ai(g: &mut Gizmos, sess: &Session, cache: &TrackCache) {
+    let race = &sess.race;
+    for (k, (pts, _)) in cache.routes.iter().enumerate() {
+        let Some(r) = race.ai_routes.get(k) else { continue };
+        // #588: driven when the shared table or any car's own says so; the label tells the range of the cars' own gains
+        let driven = |gain: f32| gain >= motor_sim::racecraft::ROUTE_MIN_GAIN.get() && gain > 0.0;
+        let colour = if driven(r.gain) || r.own.iter().any(|o| driven(o.gain)) { MAGENTA } else { GREY };
+        let (lo, hi) = r.own.iter().fold((f32::MAX, f32::MIN), |(lo, hi), o| (lo.min(o.gain), hi.max(o.gain)));
+        let own = if r.own.is_empty() { String::new() } else { format!(" (cars {lo:+.2}..{hi:+.2})") };
+        g.polyline(pts, false, colour, false);
+        // (a way through several routes is drawn over its parts: its name goes a little higher)
+        if let Some(&p) = pts.first() {
+            g.label(p + Vec3::Y * (1.5 + 0.8 * r.parts.count_ones() as f32), format!("{} {:+.2} s{own}", r.name, r.gain), colour);
+        }
+    }
+    for (slot, r) in race.racers.iter().enumerate().filter(|(_, r)| !r.human && r.net.is_none()) {
+        let route = usize::from(r.ai.route()).checked_sub(1).and_then(|k| race.ai_routes.get(k));
+        let Some(n) = route.map_or(&race.ai_line, |r| &r.line).nodes.get(r.ai.node()) else { continue };
+        let colour = palette(slot);
+        let rivals = r.ai.style() == motor_sim::AiStyle::Rivals;
+        let lane = if rivals { r.ai.racecraft().plan.lane_target } else { r.ai.traffic().lane };
+        let marker = Vec3::new(n.x, r.car.pos.y, n.z) + right_of(Vec3::from(n.dir)) * lane;
+        g.cross(marker, 0.6, colour, true);
+        g.line(r.car.pos, marker, colour, true);
+        let how = if rivals { ai_label(race, r.ai.racecraft()) } else { "classic".to_string() };
+        let via = route.map_or(String::new(), |r| format!(" [{}]", r.name));
+        g.label(r.car.pos + Vec3::Y * 2.2, format!("{} {how}{via}", r.driver.nick), colour);
+    }
+}
+
+/// What a Rivals car is doing, for the `ai` layer and the headless mode log: `Pressure > Zeb 9 m`, `Attack right > Zeb 6 m`,
+/// `Side by side > Zeb` (its own attack), `Defend right < Zeb` (the inside it covers, the car behind), `Yield left < Zeb`
+/// (the lapping car), the bare mode, `! early brake` / `! ran wide` / `! slow corner` while a mistake is on its way, and
+/// `(start)` after it while the car keeps its grid column (#613: `(start inside)` / `(start outside)` = the column it
+/// runs to turn 1 in).
+pub fn ai_label(race: &Race, rc: &motor_sim::racecraft::Racecraft) -> String {
+    use motor_sim::racecraft::Mode;
+    let nick = |slot: usize| race.racers.get(slot).map_or("?", |o| o.driver.nick.as_str());
+    let gap = |slot: usize| rc.seen.ahead.filter(|a| a.slot == slot).map_or(String::new(), |a| format!(" {:.0} m", a.gap));
+    let label = match (rc.mode, rc.target, rc.threat) {
+        (Mode::Pressure, Some(t), _) => format!("{} \u{2192} {}{}", rc.mode.name(), nick(t), gap(t)),
+        (Mode::Attack, Some(t), _) => format!("{} {} \u{2192} {}{}", rc.mode.name(), rc.side.name(), nick(t), gap(t)),
+        (Mode::SideBySide, Some(t), _) if rc.attacking() => format!("{} \u{2192} {}", rc.mode.name(), nick(t)),
+        (Mode::Defend | Mode::Yield, _, Some(b)) => format!("{} {} \u{2190} {}", rc.mode.name(), rc.side.name(), nick(b)),
+        _ => rc.mode.name().to_string(),
+    };
+    // a mistake on its way (#577 phase 4): `Cruise ! early brake`
+    let label = match rc.slip() {
+        Some(k) => format!("{label} ! {}", k.name()),
+        None => label,
+    };
+    if let Some(run) = rc.start_run() {
+        // #613: the column it runs to turn 1 in
+        format!("{label} (start {})", if run.inside { "inside" } else { "outside" })
+    } else if rc.launching() {
+        format!("{label} (start)")
+    } else {
+        label
+    }
+}
+
 /// Track geometry for the gizmos, computed once per race (ground heights need raycasts).
 pub struct TrackCache {
     /// centreline every `CENTRE_STEP` m
@@ -268,6 +340,9 @@ pub struct TrackCache {
     pub checkpoints: Vec<(Vec3, Vec3, u32)>,
     /// AI node: position on the ground, left and right road edges
     pub nodes: Vec<(Vec3, Vec3, Vec3)>,
+    /// #577 phase 6: per alternative route (`Race::ai_routes`) its line on the ground where it is not the main line,
+    /// and the node it starts at
+    pub routes: Vec<(Vec<Vec3>, usize)>,
 }
 
 const CENTRE_STEP: f32 = 4.0;
@@ -303,7 +378,26 @@ impl TrackCache {
             let r = right_of(Vec3::from(n.dir));
             nodes.push((p, p - r * n.w_left, p + r * n.w_right));
         }
-        TrackCache { centre, checkpoints, nodes }
+        // the routes' lines, from the main line's height where each leaves it
+        let routes = race
+            .ai_routes
+            .iter()
+            .map(|r| {
+                let mut y = nodes.get(r.from).map(|n: &(Vec3, Vec3, Vec3)| n.0.y - 0.25);
+                let pts = (r.from..=r.to.min(r.line.nodes.len().saturating_sub(1)))
+                    .step_by(2)
+                    .map(|i| {
+                        let n = &r.line.nodes[i];
+                        let top = y.map_or(1000.0, |y: f32| y + 5.0);
+                        let h = race.world.ground(n.x, n.z, top).or_else(|| race.world.ground(n.x, n.z, 1000.0)).or(y).unwrap_or(0.0);
+                        y = Some(h);
+                        Vec3::new(n.x, h + 0.3, n.z)
+                    })
+                    .collect();
+                (pts, r.from)
+            })
+            .collect();
+        TrackCache { centre, checkpoints, nodes, routes }
     }
 }
 

@@ -1,0 +1,175 @@
+# Rivals AI (#577): the character of each League driver. One `Name trait value` line each (design choice, not from the
+# original). `Name` is the driver's PlayerNick; spaces, case and punctuation are ignored (Crazy_Joe = "Crazy Joe").
+# Aggression and eagerness come from the driver's .adp file, not from here. The four traits, and the name:
+#   pace         factor on the line's corner speed, 0.97 (slow) .. 1.02 (quick)
+#   defence      0..1  willingness to block a car behind
+#   consistency  0..1  how steady the pace is, and how seldom a mistake happens
+#   composure    0..1  how well the driver keeps that steadiness with a car on its tail
+#   name         the first name the driver goes by under AI: Rivals (shown only: saves and replays keep the nick)
+# A name that is not here (a mod's profile) gets all four traits from a hash of its name, and keeps its nick.
+# Six archetypes (#577 phase 4), matched to each profile's .adp aggression (the chargers have the most):
+#   charger     quick (1.014-1.020), attacks, seldom blocks (0.25-0.35), middling steadiness
+#   wall        average pace, blocks nearly every time (0.90-0.95), steady
+#   steady      a shade quick, hardly ever errs (consistency 0.90-0.95), calm under pressure
+#   nervous     quick on its own, cracks when chased (composure 0.10-0.20)
+#   journeyman  a little slow (0.983-0.990), solid, blocks now and then
+#   wildcard    anything can happen (consistency 0.15-0.30)
+# Over the 26 the pace averages about 1.0, so the field keeps the difficulty's pace.
+#
+# name         trait         value
+# B: charger
+B              pace          1.015
+B              defence       0.30
+B              consistency   0.65
+B              composure     0.55
+B              name          Lewis
+# Scarface: wildcard
+Scarface       pace          1.000
+Scarface       defence       0.35
+Scarface       consistency   0.30
+Scarface       composure     0.30
+Scarface       name          Sergio
+# Spreddo: charger
+Spreddo        pace          1.016
+Spreddo        defence       0.30
+Spreddo        consistency   0.60
+Spreddo        composure     0.50
+Spreddo        name          Lando
+# Zeb: journeyman
+Zeb            pace          0.988
+Zeb            defence       0.65
+Zeb            consistency   0.75
+Zeb            composure     0.65
+Zeb            name          Valtteri
+# Baby: nervous
+Baby           pace          1.012
+Baby           defence       0.40
+Baby           consistency   0.70
+Baby           composure     0.15
+Baby           name          Susie
+# Bullit: nervous
+Bullit         pace          1.010
+Bullit         defence       0.40
+Bullit         consistency   0.60
+Bullit         composure     0.20
+Bullit         name          Sebastian
+# Everest: wall
+Everest        pace          0.995
+Everest        defence       0.95
+Everest        consistency   0.85
+Everest        composure     0.85
+Everest        name          Fernando
+# Gangsta: charger
+Gangsta        pace          1.014
+Gangsta        defence       0.35
+Gangsta        consistency   0.55
+Gangsta        composure     0.45
+Gangsta        name          Carlos
+# El_Toro: journeyman
+El_Toro        pace          0.985
+El_Toro        defence       0.60
+El_Toro        consistency   0.70
+El_Toro        composure     0.55
+El_Toro        name          Felipe
+# Shiny: steady
+Shiny          pace          1.000
+Shiny          defence       0.50
+Shiny          consistency   0.90
+Shiny          composure     0.85
+Shiny          name          Jenson
+# Crazy_Joe: wildcard
+Crazy_Joe      pace          0.995
+Crazy_Joe      defence       0.20
+Crazy_Joe      consistency   0.15
+Crazy_Joe      composure     0.20
+Crazy_Joe      name          Pastor
+# Bongo: journeyman
+Bongo          pace          0.990
+Bongo          defence       0.60
+Bongo          consistency   0.70
+Bongo          composure     0.60
+Bongo          name          Rubens
+# Radical: nervous
+Radical        pace          1.006
+Radical        defence       0.40
+Radical        consistency   0.65
+Radical        composure     0.15
+Radical        name          Esteban
+# Lightning: nervous
+Lightning      pace          1.010
+Lightning      defence       0.35
+Lightning      consistency   0.65
+Lightning      composure     0.10
+Lightning      name          Daniel
+# Big_Monty: wall
+Big_Monty      pace          0.990
+Big_Monty      defence       0.90
+Big_Monty      consistency   0.80
+Big_Monty      composure     0.85
+Big_Monty      name          Mark
+# The_Russian: steady
+The_Russian    pace          1.002
+The_Russian    defence       0.60
+The_Russian    consistency   0.90
+The_Russian    composure     0.90
+The_Russian    name          Nico
+# Bulldog: wall
+Bulldog        pace          0.992
+Bulldog        defence       0.92
+Bulldog        consistency   0.80
+Bulldog        composure     0.80
+Bulldog        name          Michael
+# Stripes: nervous
+Stripes        pace          1.008
+Stripes        defence       0.45
+Stripes        consistency   0.70
+Stripes        composure     0.20
+Stripes        name          George
+# Barbie: charger
+Barbie         pace          1.020
+Barbie         defence       0.30
+Barbie         consistency   0.60
+Barbie         composure     0.50
+Barbie         name          Sabine
+# Redneck: journeyman
+Redneck        pace          0.987
+Redneck        defence       0.55
+Redneck        consistency   0.65
+Redneck        composure     0.55
+Redneck        name          Oscar
+# Doc: steady
+Doc            pace          1.004
+Doc            defence       0.50
+Doc            consistency   0.92
+Doc            composure     0.90
+Doc            name          Heikki
+# Slasher: wildcard
+Slasher        pace          1.005
+Slasher        defence       0.30
+Slasher        consistency   0.25
+Slasher        composure     0.25
+Slasher        name          Pierre
+# Spitfire: charger
+Spitfire       pace          1.018
+Spitfire       defence       0.25
+Spitfire       consistency   0.55
+Spitfire       composure     0.45
+Spitfire       name          Charles
+# Shades: wall
+Shades         pace          0.985
+Shades         defence       0.90
+Shades         consistency   0.85
+Shades         composure     0.80
+Shades         name          Robert
+# Iceman: steady
+Iceman         pace          1.008
+Iceman         defence       0.55
+Iceman         consistency   0.95
+Iceman         composure     0.95
+Iceman         name          Kimi
+# Gekko: journeyman
+Gekko          pace          0.983
+Gekko          defence       0.60
+Gekko          consistency   0.75
+Gekko          composure     0.60
+Gekko          name          Max

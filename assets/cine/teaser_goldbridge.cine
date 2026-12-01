@@ -1,0 +1,43 @@
+# Motorhead cine v1
+# Teaser #455, Goldbridge: the side tracking shot, rendered `--from 30.65 --to 37.15` (scripts/teaser.sh, segment goldbridge),
+# and three cuts of the cockpit flurry (ck_anose, ck_kwheel, ck_aface), each its own window.
+# ASC II (5) on pole, Serpent (4) and Kobra X3 (1) behind it, Titan (10) fourth.
+Race Track 8 Cars 5 4 1 10 3 2 6 7 Difficulty medium Laps 5 Catchup on Start go
+Output Size 1920 1080 Fps 60 Letterbox 2.39
+Audio on Doppler on
+
+# ASC II out of the left-hander (AI nodes ~1480..1590) and down the 420 m straight (nodes 1590..2010, heading 130) over the
+# bridge's crest (node ~1830, 9 m up), Kobra X3 drafting it from 10 m back and drawing level on the crest at 280 km/h. The two
+# touch at race 36.95 and spin (ASC II's heading 134 -> 178 within 0.8 s); the shot ends at 37.15 on the first twitch of its
+# nose, the cut into the music's breakdown. Eye 8 m right of the AI line (the side with the trees and lamps; from the left
+# Kobra would hide ASC II), 2.5 m over ASC II, sliding from 4 m behind it to 2 m ahead. Keys at ASC II's lap arc (`progress s`
+# probed at Fps 60), the offset square to the AI line's direction at its node so the camera holds through the bend.
+# No Lag / Lead (at 70 m/s either one pushes the car off-centre).
+Camera track path Drive car 0 Target car 0 Lag 0 Lead 0
+Key track 1482 Eye -815.4 -26.6 114.2
+Key track 1507 Eye -817.6 -28.8 86.3
+Key track 1534 Eye -813.2 -30.6 58.6
+Key track 1560 Eye -803.4 -31.9 31.4
+Key track 1580 Eye -790.8 -32.5 11.7
+Key track 1601 Eye -774.4 -32.7 -3.6
+Key track 1647 Eye -738.5 -32.7 -33.0
+Key track 1697 Eye -699.7 -31.9 -66.0
+Key track 1751 Eye -658.1 -28.2 -101.1
+Key track 1809 Eye -613.9 -24.5 -138.5
+Key track 1870 Eye -567.0 -24.7 -178.1
+Key track 1917 Eye -530.6 -27.8 -208.1
+Key track 1955 Eye -502.6 -30.6 -234.3
+Key track 1482 Fov 55
+
+# Cockpit flurry (Remaster): ck_anose race 6.0..6.9333, ASC II's nose (body hidden) through the white chevrons as a car blasts
+# past on its right; ck_aface race 7.45..8.3833, ASC II's face with that car alongside; ck_kwheel race 19.35..20.2833, low on
+# Kobra's left flank behind the orange car ahead, a flare of light.
+# (aface sits 0.9 m to ASC II's left: on the centre line the passing car's body went through the lens.)
+Camera anose mounted Target car 0 Offset 0 0.55 2.1 Angles 0 0 0 Zoom 1 Hide on
+Camera aface mounted Target car 0 Offset -0.9 0.7 4.2 Angles 6 180 0 Zoom 1
+Camera kwheel mounted Target car 2 Offset -1.85 0.25 -0.7 Angles 1 10 0 Zoom 1
+
+Shot 5 anose Mode remaster
+Shot 7.2 aface Mode remaster
+Shot 19 kwheel Mode remaster
+Shot 30 track Mode remaster

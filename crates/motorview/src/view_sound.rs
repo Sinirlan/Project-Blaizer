@@ -20,10 +20,14 @@ pub struct Frame<'a> {
     /// the camera on screen
     pub cam: Camera,
     pub in_car: bool,
+    /// Rain (#201): the in-car or bumper camera (the rain is heard quieter)
+    pub enclosed: bool,
     /// .trk number and car number of the race (a change rebuilds the voices)
     pub track: u32,
     pub car: u32,
     pub mode: RenderMode,
+    /// the World fill switch (`View::world_fill`): Atlantika's trains are drawn, so heard (#756)
+    pub world_fill: bool,
     /// wall-clock seconds when the sim ran forward at normal pace this frame; None paused, rewinding or running ahead
     pub play: Option<f32>,
 }
@@ -132,6 +136,10 @@ impl Out {
         let fresh = !self.race.active() || self.key != Some(key) || self.heard.is_none_or(|h| p < h - 1e-6 || p - h > JUMP);
         // REMASTER: the setting's engine sound, the game's own in Classic (as the game, audio.rs `effective_engine_sound`)
         self.race.set_engine_sound(if f.mode == RenderMode::Remaster { engine } else { EngineSound::Classic });
+        // REMASTER Acoustics (#752): the game's setting, off in Classic (as audio.rs)
+        self.race.set_acoustics(prefs.acoustics && f.mode == RenderMode::Remaster);
+        // REMASTER (#756): the added scene's objects (the skyway trains) are heard while they are drawn
+        self.race.set_extras(f.world_fill);
         if fresh {
             self.race.stop();
             self.race.start(f.track, race);
@@ -140,7 +148,7 @@ impl Out {
         (self.race.sfx, self.race.amb) = (pct(prefs.vol_sfx), pct(prefs.vol_ambient));
         match f.play {
             Some(dt) => {
-                let ear = Ear { cam: f.cam, focus: f.sess.focus, in_car: f.in_car, cine: None };
+                let ear = Ear { cam: f.cam, focus: f.sess.focus, in_car: f.in_car, enclosed: f.enclosed, cine: None };
                 self.race.update(f.sess, &ear, dt);
                 self.heard = Some(p);
             }

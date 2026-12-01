@@ -13,5 +13,6 @@ fn validate(label: &str, src: &str) {
 fn paint_wgsl_validates_alone_and_appended() {
     let paint = include_str!("../src/paint.wgsl");
     validate("paint.wgsl", paint);
-    validate("shader.wgsl + paint.wgsl", &format!("{}\n{}", include_str!("../src/shader.wgsl"), paint));
+    // (shader.wgsl's `rt_*` calls resolve in the ray tracing stand-in, #625: `shaders::scene` ends with it)
+    validate("shader.wgsl + paint.wgsl", &format!("{}\n{}\n{}", include_str!("../src/shader.wgsl"), paint, include_str!("../src/rt_stub.wgsl")));
 }

@@ -7,17 +7,18 @@
 use crate::render::{FogColour, FogTune};
 use std::path::{Path, PathBuf};
 
-/// The code defaults per track (index = track number - 1). Start = CueStart x ViewDistance and Full =
-/// ViewDistance of the track [O], the rest first guesses, set from shots (phase 4).
+/// The code defaults per track (index = track number - 1). First Start = CueStart x ViewDistance and Full = ViewDistance of
+/// the track [O], the rest guesses set from shots (phase 4); since #444 phase 8 the user's tuned F11 saves
+/// (`remaster/fog/trackNN.fog` of 2026-10-27 to 11-23), so a fresh install gets the tuned haze.
 const TABLE: [FogTune; 8] = [
-    FogTune { start: 36.0, full: 180.0, density: 0.33, height: 40.0, glow: 0.8, lamps: 5.0, ..FogTune::BASE },  // 1 RedRock
-    FogTune { start: 56.0, full: 180.0, density: 0.17, height: 40.0, glow: 0.8, lamps: 5.0, ..FogTune::BASE },  // 2 NolbyHills (clear sky)
-    FogTune { start: 40.0, full: 180.0, density: 0.44, height: 60.0, brightness: 1.5, glow: 0.8, lamps: 5.0, ..FogTune::BASE },  // 3 NeoCity (night: lifted)
-    FogTune { start: 50.0, full: 180.0, density: 0.28, height: 50.0, glow: 0.8, lamps: 5.0, ..FogTune::BASE },  // 4 Atlantika
-    FogTune { start: 40.0, full: 180.0, density: 0.44, height: 60.0, glow: 0.8, lamps: 5.0, ..FogTune::BASE },  // 5 OkkunSpeedway (night)
-    FogTune { start: 40.0, full: 180.0, density: 0.22, height: 40.0, glow: 0.8, lamps: 5.0, ..FogTune::BASE },  // 6 Olympos (clear sky)
-    FogTune { start: 24.0, full: 120.0, density: 0.83, height: 60.0, glow: 0.8, lamps: 5.0, ..FogTune::BASE },  // 7 RuhrStadt
-    FogTune { start: 32.0, full: 160.0, density: 0.63, height: 60.0, brightness: 1.3, glow: 0.8, lamps: 5.0, ..FogTune::BASE },  // 8 Goldbridge (night: lifted)
+    FogTune { start: 70.0, full: 500.0, opacity: 0.95, density: 0.33, height: 40.0, ..FogTune::BASE },  // 1 RedRock
+    FogTune { start: 270.0, full: 410.0, opacity: 0.75, density: 0.03, height: 5.0, glow: 0.4, sky_haze: 0.0, shafts: 0.55, ..FogTune::BASE },  // 2 NolbyHills (clear sky)
+    FogTune { start: 100.0, full: 310.0, opacity: 0.97, height: 60.0, brightness: 1.5, sky_haze: 1.0, lamps: 1.5, ..FogTune::BASE },  // 3 NeoCity (night: lifted)
+    FogTune { start: 200.0, full: 600.0, opacity: 0.83, curve: 0.85, density: 0.08, height: 15.0, glow: 0.56, sky_haze: 0.25, ..FogTune::BASE },  // 4 Atlantika
+    FogTune { start: 100.0, full: 500.0, opacity: 0.9, density: 0.1, height: 5.0, ..FogTune::BASE },  // 5 OkkunSpeedway (night)
+    FogTune { start: 200.0, full: 450.0, density: 0.06, height: 10.0, ..FogTune::BASE },  // 6 Olympos (clear sky)
+    FogTune { start: 50.0, full: 219.0, density: 0.45, height: 5.0, tint: [0.5410086, 0.91944844, 0.5368455], glow: 0.95, anisotropy: 0.45, sky_haze: 0.35, lamps: 20.0, ..FogTune::BASE },  // 7 RuhrStadt
+    FogTune { start: 100.0, full: 580.0, opacity: 0.75, density: 0.1, height: 40.0, brightness: 0.9, sky_haze: 0.42, lamps: 15.0, ..FogTune::BASE },  // 8 Goldbridge (night: lifted)
 ];
 
 /// The table's values for `track` (the global default for an unknown track).
@@ -36,7 +37,7 @@ pub fn load(root: &Path, track: u32) -> FogTune {
     let Ok(text) = std::fs::read_to_string(&p) else { return base };
     let (f, warnings) = from_text(&text, base);
     for w in warnings {
-        eprintln!("{}: {w}", p.display());
+        log::warn!(target: "render", "{}: {w}", p.display());
     }
     f
 }
@@ -142,7 +143,8 @@ mod tests {
     #[test]
     fn v1_migrates() {
         let (g, w) = from_text("# Motorhead fog v1\nDensity 0.9\nHeight 280\nGlow 0.8\nGlowPower 6\nLamps 1\n", track_default(3));
-        assert!((g.density - 0.5).abs() < 1e-6);
+        // (a v1 density was a share of the track's Full distance)
+        assert!((g.density - 0.9 * 100.0 / track_default(3).full).abs() < 1e-6);
         assert_eq!(g.height, 280.0);
         assert_eq!(g.lamps, 1.0);
         assert_eq!(w.len(), 1);

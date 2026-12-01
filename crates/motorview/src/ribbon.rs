@@ -19,7 +19,7 @@ use motorview::gui::{wheel_drag, wheel_slider};
 use motorview::icons as ic;
 use motorview::inspect::{Passes, Tab};
 use motorview::race_audio::EngineSound;
-use motorview::render::{aa_stop, CarShading, DebugShade, FogStyle, GrassLevel, LightShadows, PostAaKind, RemasterView, RenderAaKind, RenderMode, ShadowQuality, Tonemap, View, AA_STOPS, AA_STOP_STRENGTH};
+use motorview::render::{aa_stop, CarShading, CloudQuality, DebugShade, FogStyle, GlassLevel, GrassLevel, LightShadows, PostAaKind, RemasterView, RenderAaKind, RenderMode, ShadowQuality, SkySource, Tonemap, View, AA_STOPS, AA_STOP_STRENGTH};
 use motorview::tune::{Page, Tune, CAM_MODES};
 use motorview::wire::WireStyle;
 use motorview::world_edit::{kind_icon, Cmd, Kind, WorldEdit};
@@ -198,6 +198,8 @@ pub struct Ribbon<'a> {
     pub car: u32,
     /// the followed car drawn with the other model (`Act::SwapMesh`)
     pub mesh_swap: bool,
+    /// REMASTER ray tracing (#625): the GPU traces (`Gpu::rt_available`), so the RT switches are shown
+    pub rt: bool,
     /// the speaker button's switches (`Act::Sound` / `Act::Music`, #495) and whether the machine has no output to play on
     pub sound: bool,
     pub music: bool,
@@ -477,6 +479,11 @@ const fn gif(name: &'static str, page: Option<Page>, fly: bool, shown: fn(&Ribbo
     Group { name, page, fly, shown, body }
 }
 
+/// REMASTER ray tracing (#625): the GPU traces, so the Ray tracing group is shown
+fn rt_gpu(s: &Ribbon<'_>) -> bool {
+    s.rt
+}
+
 fn world_is_open(s: &Ribbon<'_>) -> bool {
     s.world_open()
 }
@@ -494,7 +501,7 @@ fn cine_is_open(s: &Ribbon<'_>) -> bool {
 macro_rules! bodies {
     ($($n:ident),* $(,)?) => { $( fn $n(s: &mut Ribbon<'_>, ui: &mut Ui, l: Look) { s.$n(ui, l) } )* };
 }
-bodies!(cine_cameras, cine_clock, cine_file, cine_history, cine_preview, cine_render, dbg_gizmos, dbg_inspect, ghost_ghost, ghost_show, ghost_window, help_keys, render_debug, render_effects, render_light, rm_aa, rm_car, rm_fog, rm_grass, rm_hdr, rm_post, rm_shadows, rm_sky, rm_surface, sim_car, sim_physics, sim_playback, sim_race, sim_run_file, view_camera, view_capture, view_show, world_editor, world_file, world_generate, world_history, world_select, world_view);
+bodies!(cine_cameras, cine_clock, cine_file, cine_history, cine_preview, cine_render, dbg_gizmos, dbg_inspect, ghost_ghost, ghost_show, ghost_window, help_keys, render_debug, render_effects, render_light, rm_aa, rm_car, rm_fog, rm_grass, rm_hdr, rm_post, rm_rt, rm_shadows, rm_sky, rm_surface, sim_car, sim_physics, sim_playback, sim_race, sim_run_file, view_camera, view_capture, view_show, world_editor, world_file, world_generate, world_history, world_select, world_view);
 
 pub(crate) fn groups(tab: RTab) -> &'static [Group] {
     const VIEW: [Group; 3] = [g("Camera", Some(Page::Camera), true, view_camera), g("Show", None, false, view_show), g("Capture", None, false, view_capture)];
@@ -506,7 +513,7 @@ pub(crate) fn groups(tab: RTab) -> &'static [Group] {
         g("Physics", Some(Page::Car), false, sim_physics),
     ];
     const RENDER: [Group; 3] = [g("Effects", None, true, render_effects), g("Light", None, true, render_light), g("Debug view", None, true, render_debug)];
-    const REMASTER: [Group; 9] = [
+    const REMASTER: [Group; 10] = [
         g("Car", Some(Page::CarLights), true, rm_car),
         g("Surface", None, false, rm_surface),
         g("Anti-aliasing", None, true, rm_aa),
@@ -516,6 +523,7 @@ pub(crate) fn groups(tab: RTab) -> &'static [Group] {
         g("Sky & water", Some(Page::Sky), false, rm_sky),
         g("Grass", None, true, rm_grass),
         g("Shadows", Some(Page::Lamps), true, rm_shadows),
+        gif("Ray tracing", None, true, rt_gpu, rm_rt),
     ];
     const DEBUG: [Group; 2] = [g("Gizmos", None, true, dbg_gizmos), g("Inspect", None, true, dbg_inspect)];
     const WORLD: [Group; 6] = [
@@ -559,8 +567,9 @@ impl Ribbon<'_> {
         };
         glass_ui::set_held(&ctx, &held);
         let width = ui.available_width();
-        // a narrow window: only the open tab keeps its label (all nine labels need about 1720 px, #438), then the key cap goes
-        let (compact, tiny) = (width < 1760.0, width < 1300.0);
+        // a narrow window drops things in steps (#438, #728): the version, F9 cap and switch texts, then the dropdowns' names,
+        // then the brand's word; the tabs lose their labels by measured fit in `top_bar`, then scroll
+        let fit = if width >= 1400.0 { 0 } else if width >= 1180.0 { 1 } else if width >= 1000.0 { 2 } else { 3 };
         let mut h = 0.0;
         let top = egui::Panel::top("ribbon_bar").frame(Frame::NONE).show(ui, |ui| {
             ui.add_space(10.0);
@@ -573,7 +582,7 @@ impl Ribbon<'_> {
                     let rect = Rect::from_min_size(ui.cursor().min, Vec2::new(inner, 46.0));
                     ui.scope_builder(egui::UiBuilder::new().max_rect(rect).layout(Layout::left_to_right(Align::Center)), |ui| {
                         ui.set_min_size(rect.size());
-                        self.top_bar(ui, compact, tiny);
+                        self.top_bar(ui, fit);
                     });
                 });
                 glass_ui::finish(&ctx, &card.response);
@@ -715,26 +724,112 @@ impl Ribbon<'_> {
         }
     }
 
-    /// The top bar's content: brand, tabs, pickers, mode switch, dock and shelf buttons.
-    fn top_bar(&mut self, ui: &mut Ui, compact: bool, tiny: bool) {
+    /// The top bar's content: brand, tabs, pickers, mode switch, dock and shelf buttons. `fit` 0 = everything, 1 = no version,
+    /// F9 cap or switch texts, 2 = the dropdowns show only their number, 3 = the brand is the M alone (#728). The right
+    /// group is drawn first and the tabs take the room that is left (labels by measured fit, then a scroll).
+    fn top_bar(&mut self, ui: &mut Ui, fit: u8) {
         let unsaved = self.world.as_ref().is_some_and(|w| w.open && w.unsaved());
-        {
-            ui.spacing_mut().item_spacing = Vec2::ZERO;
-            ui.add_space(16.0);
-            // brand: Orbitron, the M orange (`.brand`; the mockup's 14 degree skew and letter-spacing are not drawn [APPROX])
-            let orbitron = egui::FontId::new(15.0, egui::FontFamily::Name(theme::BRAND_FAMILY.into()));
-            ui.label(RichText::new("M").font(orbitron.clone()).color(theme::ORANGE));
+        let tiny = fit >= 1;
+        ui.spacing_mut().item_spacing = Vec2::ZERO;
+        ui.add_space(16.0);
+        // brand: Orbitron, the M orange (`.brand`; the mockup's 14 degree skew and letter-spacing are not drawn [APPROX])
+        let orbitron = egui::FontId::new(15.0, egui::FontFamily::Name(theme::BRAND_FAMILY.into()));
+        ui.label(RichText::new("M").font(orbitron.clone()).color(theme::ORANGE));
+        if fit < 3 {
             ui.label(RichText::new("OTORVIEW").font(orbitron).color(theme::PLATE));
-            if !tiny {
-                ui.add_space(8.0);
-                ui.label(RichText::new(motor_version::VERSION).font(theme::glass_font(11.0)).color(theme::VERSION));
+        }
+        if !tiny {
+            ui.add_space(8.0);
+            ui.label(RichText::new(motor_version::VERSION).font(theme::glass_font(11.0)).color(theme::VERSION));
+        }
+        ui.add_space(if fit < 3 { 14.0 } else { 10.0 });
+        glass_ui::vsep(ui, 28.0);
+        ui.add_space(2.0);
+        let tabs_x = ui.cursor().min.x;
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.add_space(8.0);
+            let shelf_tip = format!("{} the tools  [{}]", if self.st.minimised { "show" } else { "hide" }, key_name(Act::MenuBar));
+            if glass_ui::ibtn(ui, if self.st.minimised { ic::CHEVRON_DOWN } else { ic::CHEVRON_UP }, false).on_hover_text(shelf_tip).clicked() {
+                self.acts.push((Act::MenuBar, 0));
             }
-            ui.add_space(14.0);
+            self.sound_button(ui);
+            let dock_on = self.tune.page.is_some();
+            if glass_ui::ibtn_shape(ui, dock_on, glass_ui::dock_icon).on_hover_text(format!("properties dock  [{}]", key_name(Act::Tune))).clicked() {
+                self.acts.push((Act::Tune, 0));
+            }
             glass_ui::vsep(ui, 28.0);
-            ui.add_space(2.0);
+            if !tiny {
+                glass_ui::kcap(ui, "F9", true);
+            }
+            let remaster = self.view.mode == RenderMode::Remaster;
+            let opts = if tiny {
+                [glass_ui::SegOpt { icon: ic::IMAGE, text: "" }, glass_ui::SegOpt { icon: ic::SPARKLES, text: "" }]
+            } else {
+                [glass_ui::SegOpt { icon: ic::IMAGE, text: "CLASSIC" }, glass_ui::SegOpt { icon: ic::SPARKLES, text: "REMASTER" }]
+            };
+            if let Some(i) = glass_ui::seg(ui, &opts, usize::from(remaster), None) {
+                if (i == 1) != remaster {
+                    self.acts.push((Act::Mode, 0));
+                }
+            }
+            glass_ui::vsep(ui, 28.0);
+            let (car_w, track_w) = match fit {
+                0 => (118.0, 134.0),
+                1 => (96.0, 112.0),
+                _ => (20.0, 12.0),
+            };
+            let car = car_pos(self.car);
+            if let Some(i) = glass_ui::dropdown(ui, ic::CAR, car_names(), car, 2, car_w, self.st.pick == Some(Pick::Car)) {
+                self.acts.push((Act::Car, i));
+            }
+            let track = (self.track.clamp(1, 8) - 1) as usize;
+            if let Some(i) = glass_ui::dropdown(ui, ic::ROUTE, &TRACKS, track, 1, track_w, self.st.pick == Some(Pick::Track)) {
+                self.acts.push((Act::Track, i));
+            }
+            // the tabs: the room left of the pickers
+            let free = ui.available_rect_before_wrap();
+            let rect = Rect::from_min_max(egui::pos2(tabs_x, free.top()), egui::pos2((free.right() - 8.0).max(tabs_x), free.bottom()));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(rect).layout(Layout::left_to_right(Align::Center)), |ui| self.tabs(ui, rect.width(), unsaved));
+        });
+    }
+
+    /// The nine tabs in `room` points: every label if they fit, else the open tab's, else icons only; when even the icons do
+    /// not fit the row scrolls sideways (no bar) and the open tab is brought into view when it changes (#728).
+    fn tabs(&mut self, ui: &mut Ui, room: f32, unsaved: bool) {
+        let open = self.st.tab;
+        let width = |ui: &Ui, labels: u8| -> f32 {
+            RTab::ALL
+                .iter()
+                .map(|&t| {
+                    let label = (labels == 2 || (labels == 1 && open == t)).then(|| t.name());
+                    glass_ui::tab_width(ui, t.icon(), label, t == RTab::World && unsaved)
+                })
+                .sum()
+        };
+        let labels = if width(ui, 2) <= room {
+            2
+        } else if width(ui, 1) <= room {
+            1
+        } else {
+            0
+        };
+        let scroll = labels == 0 && width(ui, 0) > room;
+        let seen_id = Id::unique("ribbon::tab_seen");
+        let seen = ui.ctx().data(|d| d.get_temp::<u8>(seen_id));
+        ui.ctx().data_mut(|d| d.insert_temp(seen_id, self.st.tab as u8));
+        // the open tab changed (or first frame): centre it, set in this frame so a headless shot shows it
+        let centre = (scroll && seen != Some(self.st.tab as u8)).then(|| {
+            let icon = |t: RTab| glass_ui::tab_width(ui, t.icon(), None, t == RTab::World && unsaved);
+            let before: f32 = RTab::ALL.iter().take_while(|&&t| t != self.st.tab).map(|&t| icon(t)).sum();
+            let total: f32 = RTab::ALL.iter().map(|&t| icon(t)).sum();
+            (before + icon(self.st.tab) / 2.0 - room / 2.0).clamp(0.0, (total - room).max(0.0))
+        });
+        let mut draw = |ui: &mut Ui| {
+            ui.spacing_mut().item_spacing = Vec2::ZERO;
             for t in RTab::ALL {
                 let on = self.st.tab == t;
-                let label = (!compact || on).then(|| t.name());
+                let label = (labels == 2 || (labels == 1 && on)).then(|| t.name());
                 let r = glass_ui::tab(ui, t.icon(), label, on, t == RTab::World && unsaved, 46.0).on_hover_text(if self.st.minimised && on { "double-click: show the tools" } else { t.name() });
                 if r.double_clicked() {
                     self.st.minimised ^= true;
@@ -746,43 +841,18 @@ impl Ribbon<'_> {
                     self.st.minimised = false;
                 }
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                ui.add_space(8.0);
-                let shelf_tip = format!("{} the tools  [{}]", if self.st.minimised { "show" } else { "hide" }, key_name(Act::MenuBar));
-                if glass_ui::ibtn(ui, if self.st.minimised { ic::CHEVRON_DOWN } else { ic::CHEVRON_UP }, false).on_hover_text(shelf_tip).clicked() {
-                    self.acts.push((Act::MenuBar, 0));
-                }
-                self.sound_button(ui);
-                let dock_on = self.tune.page.is_some();
-                if glass_ui::ibtn_shape(ui, dock_on, glass_ui::dock_icon).on_hover_text(format!("properties dock  [{}]", key_name(Act::Tune))).clicked() {
-                    self.acts.push((Act::Tune, 0));
-                }
-                glass_ui::vsep(ui, 28.0);
-                if !tiny {
-                    glass_ui::kcap(ui, "F9", true);
-                }
-                let remaster = self.view.mode == RenderMode::Remaster;
-                let opts = if tiny {
-                    [glass_ui::SegOpt { icon: ic::IMAGE, text: "" }, glass_ui::SegOpt { icon: ic::SPARKLES, text: "" }]
-                } else {
-                    [glass_ui::SegOpt { icon: ic::IMAGE, text: "CLASSIC" }, glass_ui::SegOpt { icon: ic::SPARKLES, text: "REMASTER" }]
-                };
-                if let Some(i) = glass_ui::seg(ui, &opts, usize::from(remaster), None) {
-                    if (i == 1) != remaster {
-                        self.acts.push((Act::Mode, 0));
-                    }
-                }
-                glass_ui::vsep(ui, 28.0);
-                let car = car_pos(self.car);
-                if let Some(i) = glass_ui::dropdown(ui, ic::CAR, car_names(), car, 2, if tiny { 96.0 } else { 118.0 }, self.st.pick == Some(Pick::Car)) {
-                    self.acts.push((Act::Car, i));
-                }
-                let track = (self.track.clamp(1, 8) - 1) as usize;
-                if let Some(i) = glass_ui::dropdown(ui, ic::ROUTE, &TRACKS, track, 1, if tiny { 112.0 } else { 134.0 }, self.st.pick == Some(Pick::Track)) {
-                    self.acts.push((Act::Track, i));
-                }
+        };
+        if scroll {
+            let mut area = ScrollArea::horizontal().id_salt("ribbon_tabs").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).auto_shrink([false, true]);
+            if let Some(x) = centre {
+                area = area.horizontal_scroll_offset(x);
+            }
+            area.show(ui, |ui| {
+                ui.set_min_height(46.0);
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| draw(ui));
             });
+        } else {
+            draw(ui);
         }
     }
 
@@ -965,6 +1035,8 @@ impl Ribbon<'_> {
         flip(ui, l, &It::new(ic::FLAME, "Sparks", "Sparks"), &mut v.sparks);
         flip(ui, l, &It::new(ic::CLOUD, "Sky image", "Sky"), &mut v.sky_image);
         flip(ui, l, &It::new(ic::BLEND, "Motion blur", "Blur").hide(), &mut v.motion_blur);
+        // REMASTER only: Classic has no lens drops
+        ui.add_enabled_ui(v.mode == RenderMode::Remaster, |ui| flip(ui, l, &It::new(ic::DROPLETS, "Camera droplets", "Droplets").hide(), &mut v.remaster.camera_drops));
     }
 
     fn render_light(&mut self, ui: &mut Ui, l: Look) {
@@ -1054,6 +1126,26 @@ impl Ribbon<'_> {
         fslider(ui, l, &It::new(ic::SPARKLES, "Bloom", "Bloom"), &mut r.bloom, 0..=100, pct);
     }
 
+    /// REMASTER ray tracing (#625, #760): the master and the effects under it, only where the GPU traces. The sun's
+    /// shadows trace with Car shadows on, the lamps' and car lights' at night with Dynamic lights, the fog beams with those
+    /// and the volumetric fog; the ambient occlusion with it above 0. The master only gates them (it never writes their
+    /// switches). Phase 2: the softness (with TAA), the reflection distance and the traced occlusion's reach.
+    fn rm_rt(&mut self, ui: &mut Ui, l: Look) {
+        let r = &mut self.view.remaster;
+        flip(ui, l, &It::new(ic::ZAP, "Ray tracing", "RT"), &mut r.rt);
+        flip(ui, l, &It::new(ic::SUN, "RT sun shadows", "RT sun"), &mut r.rt_sun_shadows);
+        flip(ui, l, &It::new(ic::BULB, "RT lamp shadows", "RT lamps"), &mut r.rt_lamp_shadows);
+        flip(ui, l, &It::new(ic::CLOUD, "RT fog beams", "RT fog"), &mut r.rt_fog_beams);
+        flip(ui, l, &It::new(ic::GEM, "RT reflections", "RT refl."), &mut r.rt_reflections);
+        flip(ui, l, &It::new(ic::CIRCLE_DOT, "RT ambient occlusion", "RT AO"), &mut r.rt_ao);
+        let (lo, hi) = RemasterView::RT_SOFTNESS;
+        fslider(ui, l, &It::new(ic::SHADOW, "RT shadow softness", "Soft").hide(), &mut r.rt_softness, lo..=hi, pct);
+        let (lo, hi) = RemasterView::RT_REFL_DISTANCE;
+        fslider(ui, l, &It::new(ic::BINOCULARS, "RT reflection distance", "Refl. far").hide(), &mut r.rt_refl_distance, lo..=hi, |v| format!("{} m", v.round()));
+        let (lo, hi) = RemasterView::RT_AO_REACH;
+        fslider(ui, l, &It::new(ic::CIRCLE_DOT, "RT occlusion reach", "AO reach").hide(), &mut r.rt_ao_reach, lo..=hi, |v| format!("{:.1} m", v / 100.0));
+    }
+
     fn rm_post(&mut self, ui: &mut Ui, l: Look) {
         let grade = self.view.remaster.post();
         self.tog_act(ui, l, It::new(ic::PALETTE, "Colour grade", "Grade").act(Act::Grade), grade);
@@ -1071,9 +1163,11 @@ impl Ribbon<'_> {
 
     fn rm_sky(&mut self, ui: &mut Ui, l: Look) {
         let r = &mut self.view.remaster;
-        flip(ui, l, &It::new(ic::CLOUD, "HDRI sky", "HDRI"), &mut r.sky_hdri);
+        pick(ui, l, &It::new(ic::CLOUD, "Sky source", "Sky"), &mut r.sky, &SkySource::ALL, |s| s.name().to_string());
+        pick(ui, l, &It::new(ic::CLOUD, "Cloud quality", "Clouds"), &mut r.cloud_quality, &CloudQuality::ALL, |q| q.name().to_string());
         flip(ui, l, &It::new(ic::WAVES, "Water", "Water"), &mut r.water);
         flip(ui, l, &It::new(ic::WAVES, "Water reflections (SSR)", "SSR"), &mut r.water_ssr);
+        pick(ui, l, &It::new(ic::BUILDING, "Glass reflections", "Glass"), &mut r.glass, &GlassLevel::ALL, |g| GlassLevel::NAMES[g as usize].to_string());
         flip(ui, l, &It::new(ic::SUN, "Local light", "Local"), &mut r.local_light);
     }
 
@@ -1162,10 +1256,10 @@ impl Ribbon<'_> {
         match l {
             Look::Shelf => {
                 ui.add_space(4.0);
-                // 8 kinds (no water) and "all": two rows of 5
-                let (area, _) = ui.allocate_exact_size(Vec2::new(5.0 * 26.0 + 4.0 * 3.0, 2.0 * 24.0 + 3.0), Sense::hover());
-                let kinds: Vec<Kind> = Kind::ALL.into_iter().filter(|k| *k != Kind::Water).collect();
-                let cell = |i: usize| Rect::from_min_size(area.min + Vec2::new((i % 5) as f32 * 29.0, (i / 5) as f32 * 27.0), Vec2::new(26.0, 24.0));
+                // 12 kinds (no water, no glass) and "all": two rows of 7
+                let (area, _) = ui.allocate_exact_size(Vec2::new(7.0 * 26.0 + 6.0 * 3.0, 2.0 * 24.0 + 3.0), Sense::hover());
+                let kinds: Vec<Kind> = Kind::ALL.into_iter().filter(|k| !matches!(k, Kind::Water | Kind::Glass)).collect();
+                let cell = |i: usize| Rect::from_min_size(area.min + Vec2::new((i % 7) as f32 * 29.0, (i / 7) as f32 * 27.0), Vec2::new(26.0, 24.0));
                 for (i, k) in kinds.iter().enumerate() {
                     let on = !w.hidden[*k as usize];
                     if glass_ui::layer_cell(ui, cell(i), i, kind_icon(*k), on).on_hover_text(format!("{} layer", k.name())).clicked() {

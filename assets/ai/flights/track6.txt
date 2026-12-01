@@ -1,0 +1,13 @@
+# Rivals flights (#582), written by `motorrace --flights`: where the practising cars are in the air, in nodes of the
+# racing line. The line runs straight over them (crates/motor-sim/src/flights.rs, raceline.rs). Do not edit by hand:
+# learn them again, then practise again (`motorrace --practice`, `--practice-routes`).
+# track 6, cars 1,2,3,4,5,6,7,8,9,10,11,12,13,14, held laps with the table of the line as it was
+# 0 of 4 zones kept: two made the 14 cars a little quicker when the track was practised with that zone alone, but
+# together, over three practice lengths, the track was no quicker (62.80 s for 62.81 s) and the table slower (+0.08 s)
+# (scripts/flights-prove.sh); the others, with what they cost, as comments below
+nodes 4328
+line 47813935
+# not kept: 839 859  (20 m, 295 km/h at the take-off, the line turns -5.9 deg, 5 of 14 cars; alone +0.46 s a lap (0 cars quicker, 14 slower))
+# not kept: 1952 2013  (60 m, 272 km/h at the take-off, the line turns -7.6 deg, 14 of 14 cars; alone +1.67 s a lap (0 cars quicker, 14 slower))
+# not kept: 1479 1515  (36 m, 267 km/h at the take-off, the line turns -4.9 deg, 14 of 14 cars; alone -0.07 s a lap (12 cars quicker, 0 slower); no gain together)
+# not kept: 2882 2895  (13 m, 224 km/h at the take-off, the line turns -2.1 deg, 4 of 14 cars; alone -0.26 s a lap (14 cars quicker, 0 slower); no gain together)

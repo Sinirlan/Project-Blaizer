@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Motorhead server</title>
+<link rel="stylesheet" href="style.css">
+<script src="app.js" defer></script>
+</head>
+<body>
+<header class="card bar">
+  <div class="brand">MOTORHEAD <span>SERVER</span></div>
+  <div class="who"><span id="srv-name" class="val">...</span> <span id="srv-version" class="dim"></span></div>
+  <div class="grow"></div>
+  <span id="live" class="live" title="Connection to the server"><i></i><span id="live-text">connecting</span></span>
+  <span id="me" class="me" hidden><span id="me-name" class="val"></span> <span id="me-role" class="chip"></span></span>
+  <button id="password-toggle" class="btn" type="button" hidden>Password</button>
+  <button id="signin-toggle" class="btn" type="button">Sign in</button>
+  <button id="signout" class="btn" type="button" hidden>Sign out</button>
+</header>
+
+<form id="login-form" class="card signin" hidden>
+  <h2 id="login-title">Sign in</h2>
+  <div id="login-account" class="row">
+    <input id="login-name" placeholder="Name" autocomplete="username" spellcheck="false" maxlength="24" aria-label="Name">
+    <input id="login-password" type="password" placeholder="Password" autocomplete="current-password" maxlength="128" aria-label="Password">
+  </div>
+  <div id="login-token" class="row" hidden>
+    <input id="token-input" type="password" placeholder="Owner token" autocomplete="off" spellcheck="false" maxlength="128" aria-label="Owner token">
+  </div>
+  <div class="row">
+    <button class="btn on" type="submit">Sign in</button>
+    <button id="login-switch" class="btn link" type="button" hidden>Use the owner token</button>
+  </div>
+</form>
+
+<form id="password-form" class="card signin" hidden>
+  <h2 id="password-title">Change your password</h2>
+  <p id="password-why" class="dim note" hidden>You signed in with a start password. Choose your own password before anything else.</p>
+  <div class="row">
+    <input id="pw-now" type="password" placeholder="Password now" autocomplete="current-password" maxlength="128" aria-label="Password now">
+  </div>
+  <div class="row">
+    <input id="pw-new" type="password" placeholder="New password" autocomplete="new-password" maxlength="128" aria-label="New password">
+    <input id="pw-again" type="password" placeholder="New password again" autocomplete="new-password" maxlength="128" aria-label="New password again">
+  </div>
+  <p class="dim note">10 to 128 characters: letters, digits, spaces and the signs of a keyboard. Not your name, not the password now.</p>
+  <div class="row">
+    <button class="btn on" type="submit">Change password</button>
+    <button id="pw-cancel" class="btn" type="button">Cancel</button>
+  </div>
+</form>
+
+<div class="stats-row">
+  <section id="stats" class="stats"></section>
+  <button id="settings-open" class="btn tile" type="button" title="Every key of the server's settings file (owner token)" hidden>Server Settings</button>
+</div>
+<dialog id="settings" class="settings" aria-labelledby="settings-title">
+  <div class="set-head">
+    <h2 id="settings-title">Server settings</h2>
+    <span id="settings-path" class="dim path"></span>
+    <input id="settings-search" class="search" type="search" placeholder="Search" spellcheck="false" aria-label="Search the settings">
+    <button id="settings-close" class="btn small" type="button" title="Close without saving" aria-label="Close">✕</button>
+  </div>
+  <div id="settings-body" class="set-body"></div>
+  <div class="set-foot">
+    <span id="settings-result" class="dim"></span>
+    <span class="grow"></span>
+    <button id="settings-cancel" class="btn" type="button" title="Close without saving">Cancel</button>
+    <button id="settings-save" class="btn on" type="button" title="Write the changed keys to the settings file">Save</button>
+  </div>
+</dialog>
+<section id="motd" class="card motd" hidden></section>
+<section id="daily" hidden>
+  <h2>Weekly challenge</h2>
+  <div class="card">
+    <div class="room-head"><span id="daily-track" class="room-name"></span><span id="daily-week" class="chip"></span><span id="daily-weather" class="chip racing" hidden></span><span id="daily-blind" class="chip orange" hidden>blind sunday</span></div>
+    <div id="daily-meta" class="meta"></div>
+    <div id="daily-live" class="meta" hidden></div>
+    <div class="two">
+      <div><h2>This week</h2><div class="scroll"><table id="daily-week-table"></table></div></div>
+      <div><h2>Today</h2><div class="scroll"><table id="daily-today-table"></table></div></div>
+    </div>
+  </div>
+</section>
+<section id="rooms" class="rooms"></section>
+
+<section id="races-box" hidden>
+  <h2>Recorded races</h2>
+  <div class="card wide"><div class="scroll"><table id="races"></table></div></div>
+</section>
+
+<section id="admin" hidden>
+  <h2>Connections</h2>
+  <div class="card wide"><div class="scroll"><table id="players"></table></div></div>
+
+  <div id="mod-tools" class="two">
+    <div class="card">
+      <h2>Bans</h2>
+      <ul id="bans" class="bans"></ul>
+      <form id="ban-form" class="row">
+        <input id="ban-input" placeholder="IP address" spellcheck="false" maxlength="45" aria-label="IP address to ban">
+        <button class="btn" type="submit">Ban IP</button>
+      </form>
+    </div>
+    <div class="card">
+      <h2>Messages</h2>
+      <form id="motd-form" class="row">
+        <input id="motd-input" placeholder="Message of the day (empty clears)" maxlength="200" aria-label="Message of the day">
+        <button class="btn" type="submit">Set MOTD</button>
+      </form>
+      <form id="say-form" class="row">
+        <input id="say-input" placeholder="Say to every player" maxlength="200" aria-label="Say to every player">
+        <button class="btn" type="submit">Say</button>
+      </form>
+    </div>
+  </div>
+
+  <section id="accounts-box" hidden>
+    <h2>Accounts</h2>
+    <div class="card">
+      <div id="start-pw" class="startpw" hidden>
+        <div id="start-pw-text"></div>
+        <div class="row">
+          <code id="start-pw-value" class="pw"></code>
+          <button id="start-pw-copy" class="btn small" type="button" hidden>Copy</button>
+          <button id="start-pw-done" class="btn small" type="button">Done</button>
+        </div>
+      </div>
+      <div class="scroll"><table id="accounts"></table></div>
+      <form id="add-form" class="row add">
+        <input id="add-name" placeholder="New account's name" spellcheck="false" autocomplete="off" maxlength="24" aria-label="New account's name">
+        <select id="add-role" aria-label="Role of the new account"></select>
+        <button class="btn" type="submit">Add</button>
+      </form>
+    </div>
+  </section>
+
+  <h2>Counters</h2>
+  <div id="counters" class="card counters"></div>
+  <section id="log-box">
+    <h2>Log</h2>
+    <div class="card"><pre id="log" class="log"></pre></div>
+  </section>
+</section>
+
+<footer class="card status"><span id="result" class="dim">ready</span></footer>
+</body>
+</html>

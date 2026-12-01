@@ -1,0 +1,19 @@
+# Motorhead cine v1
+# Teaser #455, the last shot: NeoCity's east street (AI nodes 580..740, heading east), rendered `--from 12 --to 17.25`
+# (scripts/teaser.sh). Replaces the NolbyHills slow-motion finale (teaser_nolby_finale.cine).
+# Titan (10) on pole, Serpent (4) beside it: the teaser's hero cars.
+Race Track 3 Cars 10 4 3 1 2 5 6 7 Difficulty medium Laps 3 Catchup on Start go
+Output Size 1920 1080 Fps 60 Letterbox 2.39
+Audio on Doppler on
+End 17.25
+
+# Already at road level: 0.9 m over the road (y 17.8), 7 m left of the AI line at x 345, where the street is about 9 m
+# wide on that side (the cars hold z -227..-231.6 here, probed at race 13..17.5). It tracks Titan out of the bend at the
+# far end of the street (a long lens through Zoom auto: the pack is a cluster of headlights), the field streams past on
+# the camera's right at race 14.4..16.2 (Titan at about 14.9, a whip pan), then the camera follows them away under the
+# orange bridge into the bend; the fade ends before the street's dark wall fills the frame. The window starts at 12 so that
+# the pass-by (film 104.3..106.1) rings out with the music's last hit and the picture fades as the music ends.
+Camera final static Eye 345 18.7 -224.5 Target car 0 Lag 0.15 Zoom auto 14
+Shake final proximity 2
+
+Shot 11.7 final FadeOut 1.1

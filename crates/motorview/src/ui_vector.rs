@@ -87,18 +87,170 @@ fn positive_y() -> f32 {
     })
 }
 
-struct FillCtor<'a>(&'a dyn Fn(P) -> Rgba);
-impl FillVertexConstructor<V> for FillCtor<'_> {
-    fn new_vertex(&mut self, v: FillVertex) -> V {
+struct PosCtor;
+impl FillVertexConstructor<P> for PosCtor {
+    fn new_vertex(&mut self, v: FillVertex) -> P {
         let p = v.position();
-        V { pos: [p.x, p.y], color: (self.0)([p.x, p.y]) }
+        [p.x, p.y]
+    }
+}
+impl StrokeVertexConstructor<P> for PosCtor {
+    fn new_vertex(&mut self, v: StrokeVertex) -> P {
+        let q = v.position();
+        [q.x, q.y]
     }
 }
 
-struct StrokeCtor<F: Fn(&StrokeVertex) -> V>(F);
-impl<F: Fn(&StrokeVertex) -> V> StrokeVertexConstructor<V> for StrokeCtor<F> {
-    fn new_vertex(&mut self, v: StrokeVertex) -> V {
-        (self.0)(&v)
+/// A vertex of a fill's feather ring: where it lies, the point on the outline its colour is taken at, and whether it
+/// is on the outer (transparent) edge.
+#[derive(Clone, Copy)]
+struct FeatherV {
+    pos: P,
+    on: P,
+    outer: bool,
+}
+
+/// The colourless result of `Mesh::fill_with`'s tessellation: the body and the feather ring (`None` = lyon failed or
+/// no feather), vertices in lyon's order and their triangles.
+struct FillGeo {
+    body: Option<(Vec<P>, Vec<u32>)>,
+    feather: Option<(Vec<FeatherV>, Vec<u32>)>,
+}
+
+fn fill_geo(pts: &[P], aa: f32) -> FillGeo {
+    let p = path(pts, true);
+    let mut buf: VertexBuffers<P, u32> = VertexBuffers::new();
+    let body = FillTessellator::new().tessellate_path(&p, &FillOptions::default().with_tolerance(0.05), &mut BuffersBuilder::new(&mut buf, PosCtor)).is_ok().then_some((buf.vertices, buf.indices));
+    let feather = (aa > 0.0)
+        .then(|| {
+            // feather: positive_y() is the y offset of the Left side of an eastbound path and an
+            // eastbound edge of a polygon with positive area has its outside at -y
+            let outward_y = if area(pts) > 0.0 { -1.0 } else { 1.0 };
+            let outer = if positive_y() == outward_y { Side::Positive } else { Side::Negative };
+            struct C(Side);
+            impl StrokeVertexConstructor<FeatherV> for C {
+                fn new_vertex(&mut self, v: StrokeVertex) -> FeatherV {
+                    let (q, on) = (v.position(), v.position_on_path());
+                    let outer = v.side() == self.0;
+                    FeatherV { pos: if outer { [q.x, q.y] } else { [on.x, on.y] }, on: [on.x, on.y], outer }
+                }
+            }
+            let mut buf: VertexBuffers<FeatherV, u32> = VertexBuffers::new();
+            let opts = StrokeOptions::default().with_line_width(2.0 * aa).with_line_join(LineJoin::Round).with_tolerance(0.05);
+            StrokeTessellator::new().tessellate_path(&p, &opts, &mut BuffersBuilder::new(&mut buf, C(outer))).is_ok().then_some((buf.vertices, buf.indices))
+        })
+        .flatten();
+    FillGeo { body, feather }
+}
+
+fn stroke_geo(pts: &[P], closed: bool, width: f32, ends: Ends) -> Option<(Vec<P>, Vec<u32>)> {
+    let p = path(pts, closed);
+    let mut buf: VertexBuffers<P, u32> = VertexBuffers::new();
+    let (cap, join) = if ends == Ends::Round { (LineCap::Round, LineJoin::Round) } else { (LineCap::Butt, LineJoin::Miter) };
+    let opts = StrokeOptions::default().with_line_width(width).with_line_cap(cap).with_line_join(join).with_tolerance(0.05);
+    StrokeTessellator::new().tessellate_path(&p, &opts, &mut BuffersBuilder::new(&mut buf, PosCtor)).is_ok().then_some((buf.vertices, buf.indices))
+}
+
+/// A memoised tessellation.
+enum Geo {
+    Fill(FillGeo),
+    Stroke(Option<(Vec<P>, Vec<u32>)>),
+}
+
+impl Weigh for Geo {
+    fn weight(&self) -> usize {
+        1 + match self {
+            Geo::Fill(g) => g.body.as_ref().map_or(0, |b| b.0.len()) + g.feather.as_ref().map_or(0, |f| f.0.len()),
+            Geo::Stroke(s) => s.as_ref().map_or(0, |s| s.0.len()),
+        }
+    }
+}
+
+/// Vertices one generation of the tessellation memo holds (`GenCache`): the Glass menus' frame uses well under it.
+const MEMO_GEN_VERTS: usize = 1 << 20;
+
+struct Memo {
+    on: bool,
+    cache: GenCache<Geo>,
+    key: Vec<u32>,
+}
+
+thread_local! {
+    static MEMO: std::cell::RefCell<Memo> = std::cell::RefCell::new(Memo { on: true, cache: GenCache::new(MEMO_GEN_VERTS), key: Vec::new() });
+}
+
+/// REMASTER #571 (phase 4): the lyon tessellation of `fill_with` / `stroke_raw` memoised by its whole input (`tag`,
+/// the parameters' bits, the points' bits), so a shape drawn again next frame is not tessellated again. The output is
+/// the same by construction: the same input gives the same geometry, and the caller colours it each time [design
+/// choice]. Off (`set_memo`), every call tessellates.
+fn memo(tag: u32, params: &[u32], pts: &[P], make: impl FnOnce() -> Geo, use_it: impl FnOnce(&Geo)) {
+    MEMO.with(|m| {
+        let mut m = m.borrow_mut();
+        if !m.on {
+            drop(m);
+            return use_it(&make());
+        }
+        let Memo { cache, key, .. } = &mut *m;
+        key.clear();
+        key.push(tag);
+        key.push(pts.len() as u32);
+        key.extend_from_slice(params);
+        key.extend(pts.iter().flat_map(|p| [p[0].to_bits(), p[1].to_bits()]));
+        if cache.get(key).is_none() {
+            cache.insert(key.as_slice().into(), make());
+        }
+        use_it(cache.get(key).expect("just inserted"));
+    })
+}
+
+/// Turn the tessellation memo on or off for this thread (the UI check, `--ui-check`); on by default.
+pub fn set_memo(on: bool) {
+    MEMO.with(|m| m.borrow_mut().on = on);
+}
+
+/// The size of a cached value, for `GenCache`'s bound (vertices, or any unit the cache's cap is given in).
+pub trait Weigh {
+    fn weight(&self) -> usize;
+}
+
+/// A cache of two generations keyed by whole `u32` keys (never a hash alone, so a collision cannot return the wrong
+/// value): a hit in the old generation moves the entry to the current one, and when the current one weighs more than
+/// `cap` it becomes the old one and the previous old one is dropped. What every frame uses stays; what changes every
+/// frame (an animated shape, the sizes of a window being dragged) ages out without a per-frame call.
+pub struct GenCache<T: Weigh> {
+    cur: std::collections::HashMap<Box<[u32]>, T>,
+    old: std::collections::HashMap<Box<[u32]>, T>,
+    weight: usize,
+    cap: usize,
+}
+
+impl<T: Weigh> GenCache<T> {
+    pub fn new(cap: usize) -> GenCache<T> {
+        GenCache { cur: Default::default(), old: Default::default(), weight: 0, cap }
+    }
+
+    pub fn get(&mut self, key: &[u32]) -> Option<&T> {
+        if !self.cur.contains_key(key) {
+            let (k, v) = self.old.remove_entry(key)?;
+            self.insert(k, v);
+        }
+        self.cur.get(key)
+    }
+
+    pub fn insert(&mut self, key: Box<[u32]>, value: T) {
+        let w = value.weight();
+        if self.weight + w > self.cap && !self.cur.is_empty() {
+            self.old = std::mem::take(&mut self.cur);
+            self.weight = 0;
+        }
+        self.weight += w;
+        self.cur.insert(key, value);
+    }
+
+    pub fn clear(&mut self) {
+        self.cur.clear();
+        self.old.clear();
+        self.weight = 0;
     }
 }
 
@@ -136,68 +288,50 @@ impl Mesh {
         (self.verts, self.idx) = (v, i);
     }
 
-    fn append(&mut self, buf: VertexBuffers<V, u32>) {
-        let base = self.verts.len() as u32;
-        self.verts.extend(buf.vertices);
-        self.idx.extend(buf.indices.into_iter().map(|i| i + base));
-    }
-
     /// Fill a closed polygon (nonzero winding, concave is fine); `shade` colours each vertex.
-    /// `aa` (canvas px; 0 = none) is the width of the feather ring.
+    /// `aa` (canvas px; 0 = none) is the width of the feather ring. The tessellation is memoised (`memo`): `shade`
+    /// colours the stored geometry again on every call, in lyon's vertex order.
     pub fn fill_with(&mut self, pts: &[P], shade: &dyn Fn(P) -> Rgba, aa: f32) {
         if pts.len() < 3 {
             return;
         }
-        let p = path(pts, true);
-        let mut buf: VertexBuffers<V, u32> = VertexBuffers::new();
-        if FillTessellator::new().tessellate_path(&p, &FillOptions::default().with_tolerance(0.05), &mut BuffersBuilder::new(&mut buf, FillCtor(shade))).is_ok() {
-            self.append(buf);
-        }
-        if aa > 0.0 {
-            // feather: positive_y() is the y offset of the Left side of an eastbound path and an
-            // eastbound edge of a polygon with positive area has its outside at -y
-            let outward_y = if area(pts) > 0.0 { -1.0 } else { 1.0 };
-            let outer = if positive_y() == outward_y { Side::Positive } else { Side::Negative };
-            let mut buf: VertexBuffers<V, u32> = VertexBuffers::new();
-            let ctor = StrokeCtor(|v: &StrokeVertex| {
-                let on = v.position_on_path();
-                if v.side() == outer {
-                    let q = v.position();
-                    V { pos: [q.x, q.y], color: {
-                        let c = shade([on.x, on.y]);
-                        [c[0], c[1], c[2], 0.0]
-                    } }
-                } else {
-                    V { pos: [on.x, on.y], color: shade([on.x, on.y]) }
-                }
-            });
-            let opts = StrokeOptions::default().with_line_width(2.0 * aa).with_line_join(LineJoin::Round).with_tolerance(0.05);
-            if StrokeTessellator::new().tessellate_path(&p, &opts, &mut BuffersBuilder::new(&mut buf, ctor)).is_ok() {
-                self.append(buf);
+        memo(0, &[aa.to_bits()], pts, || Geo::Fill(fill_geo(pts, aa)), |g| {
+            let Geo::Fill(g) = g else { unreachable!() };
+            if let Some((pos, idx)) = &g.body {
+                self.put(pos.iter().map(|&p| V { pos: p, color: shade(p) }), idx);
             }
-        }
+            if let Some((fv, idx)) = &g.feather {
+                self.put(
+                    fv.iter().map(|f| {
+                        let c = shade(f.on);
+                        V { pos: f.pos, color: if f.outer { [c[0], c[1], c[2], 0.0] } else { c } }
+                    }),
+                    idx,
+                );
+            }
+        });
+    }
+
+    /// Append vertices and their triangles (indices from 0).
+    fn put(&mut self, verts: impl Iterator<Item = V>, idx: &[u32]) {
+        let base = self.verts.len() as u32;
+        self.verts.extend(verts);
+        self.idx.extend(idx.iter().map(|i| i + base));
     }
 
     pub fn fill(&mut self, pts: &[P], color: Rgba, aa: f32) {
         self.fill_with(pts, &|_| color, aa);
     }
 
-    /// One plain stroke, no antialiasing; `shade` colours each vertex.
+    /// One plain stroke, no antialiasing; `shade` colours each vertex (memoised like `fill_with`).
     fn stroke_raw(&mut self, pts: &[P], closed: bool, width: f32, ends: Ends, shade: &dyn Fn(P) -> Rgba) {
         if pts.len() < 2 {
             return;
         }
-        let p = path(pts, closed);
-        let mut buf: VertexBuffers<V, u32> = VertexBuffers::new();
-        let ctor = StrokeCtor(|v: &StrokeVertex| {
-            let q = v.position();
-            V { pos: [q.x, q.y], color: shade([q.x, q.y]) }
+        memo(1, &[u32::from(closed), width.to_bits(), u32::from(ends == Ends::Round)], pts, || Geo::Stroke(stroke_geo(pts, closed, width, ends)), |g| {
+            let Geo::Stroke(Some((pos, idx))) = g else { return };
+            self.put(pos.iter().map(|&p| V { pos: p, color: shade(p) }), idx);
         });
-        let (cap, join) = if ends == Ends::Round { (LineCap::Round, LineJoin::Round) } else { (LineCap::Butt, LineJoin::Miter) };
-        let opts = StrokeOptions::default().with_line_width(width).with_line_cap(cap).with_line_join(join).with_tolerance(0.05);
-        if StrokeTessellator::new().tessellate_path(&p, &opts, &mut BuffersBuilder::new(&mut buf, ctor)).is_ok() {
-            self.append(buf);
-        }
     }
 
     /// An antialiased stroke: `STROKE_AA_LAYERS` strokes of falling width, `px` = one window
@@ -673,6 +807,60 @@ mod tests {
             // and the opaque ones stay on or inside it
             assert!(m.verts.iter().filter(|v| v.color[3] > 0.0).all(|v| v.pos.iter().all(|&c| (10.0 - 1e-3..=20.0 + 1e-3).contains(&c))));
         }
+    }
+
+    fn bytes(m: &Mesh) -> Vec<u32> {
+        m.verts.iter().flat_map(|v| [v.pos[0], v.pos[1], v.color[0], v.color[1], v.color[2], v.color[3]].map(f32::to_bits)).chain(m.idx.iter().copied()).collect()
+    }
+
+    /// The memo gives what a fresh tessellation gives, on the first call and on a hit, for a feathered fill (either
+    /// winding), a gradient fill, round and butt strokes and a degenerate shape; the colour comes from the call.
+    #[test]
+    fn memo_matches_fresh() {
+        let draw = |m: &mut Mesh, a: f32| {
+            let r = rounded_rect(10.5, 20.25, 80.0, 30.0, 6.0);
+            m.fill(&r, [1.0, 0.5, 0.25, a], 0.7);
+            let rev: Vec<P> = r.iter().rev().copied().collect();
+            m.fill_with(&rev, &|q| [q[0] / 100.0, q[1] / 100.0, a, 1.0], 0.5);
+            m.fill_with(&r, &|q| [0.0, 0.0, 0.0, q[1] * a], 0.0);
+            m.stroke(&r, true, 1.5, Ends::Round, [1.0, 1.0, 1.0, a], 0.66);
+            m.stroke(&arc([50.0, 50.0], 30.0, 0.0, 2.0, 24), false, 3.0, Ends::Butt, [0.0, 1.0, 0.0, a], 0.66);
+            m.fill(&[[1.0, 1.0], [1.0, 1.0], [1.0, 1.0]], [1.0; 4], 0.5);
+            m.glow_fill(&r, 4.0, [1.0, 0.0, 0.0, a], 3);
+        };
+        set_memo(false);
+        let (mut fresh, mut fresh2) = (Mesh::default(), Mesh::default());
+        draw(&mut fresh, 0.5);
+        draw(&mut fresh2, 0.25);
+        set_memo(true);
+        let (mut miss, mut hit, mut hit2) = (Mesh::default(), Mesh::default(), Mesh::default());
+        draw(&mut miss, 0.5);
+        draw(&mut hit, 0.5);
+        draw(&mut hit2, 0.25);
+        assert_eq!(bytes(&fresh), bytes(&miss));
+        assert_eq!(bytes(&fresh), bytes(&hit));
+        assert_eq!(bytes(&fresh2), bytes(&hit2));
+        assert_eq!(fresh.glow_verts.len(), hit.glow_verts.len());
+    }
+
+    struct W(usize);
+    impl Weigh for W {
+        fn weight(&self) -> usize {
+            self.0
+        }
+    }
+
+    /// A generation that grows past the cap becomes the old one; an old entry that is used again comes back.
+    #[test]
+    fn gen_cache_ages_out() {
+        let mut c = GenCache::new(10);
+        c.insert(vec![1].into(), W(6));
+        c.insert(vec![2].into(), W(6)); // swap: 1 old, 2 current
+        assert!(c.get(&[1]).is_some()); // promoted: swap again, 2 old
+        c.insert(vec![3].into(), W(6)); // swap: 1 old, 3 current; 2 dropped
+        assert!(c.get(&[2]).is_none());
+        assert!(c.get(&[3]).is_some());
+        assert!(c.get(&[1]).is_some());
     }
 
     /// A single line segment is one strip: alpha 0 | a | a | 0 across it, at both ends.

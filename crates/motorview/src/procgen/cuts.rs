@@ -398,6 +398,33 @@ pub fn warp_point(p: [f32; 3], warps: &[Warp]) -> [f32; 3] {
     p
 }
 
+/// The span of a `Warp` table where its weight is not 0 (`table_weight`: monotone between two
+/// points, so a run of 0 values stays 0 between them; the end values hold beyond), or None when
+/// it is 0 everywhere. An empty table weighs 1 everywhere.
+fn table_reach(t: &[[f32; 2]]) -> Option<(f32, f32)> {
+    let (Some(first), Some(last)) = (t.first(), t.last()) else { return Some((f32::MIN, f32::MAX)) };
+    let i = t.iter().position(|p| p[1] != 0.0)?;
+    let j = t.iter().rposition(|p| p[1] != 0.0)?;
+    let lo = if first[1] != 0.0 { f32::MIN } else { t[i - 1][0] };
+    let hi = if last[1] != 0.0 { f32::MAX } else { t[j + 1][0] };
+    Some((lo, hi))
+}
+
+/// REMASTER (#215): whether the segment `a`-`b` may come within any warp's reach (conservative:
+/// its box against each table's span, x by |x| as `warp_point` reads it). The adaptive refine
+/// keeps such an edge at the fine step: the warps run after it and bend its cut points.
+pub(super) fn warp_reach(warps: &[Warp], a: Vec3, b: Vec3) -> bool {
+    const PAD: f32 = 1e-3;
+    let ax = if a.x * b.x <= 0.0 { 0.0 } else { a.x.abs().min(b.x.abs()) };
+    let range = [(ax, a.x.abs().max(b.x.abs())), (a.y.min(b.y), a.y.max(b.y)), (a.z.min(b.z), a.z.max(b.z))];
+    warps.iter().any(|w| {
+        [&w.x, &w.y, &w.z].iter().zip(range).all(|(t, (lo, hi))| match table_reach(t) {
+            Some((tl, th)) => hi >= tl - PAD && lo <= th + PAD,
+            None => false,
+        })
+    })
+}
+
 /// Apply the warps; the moved faces get their plane normals again.
 pub fn warp(faces: &mut [Face], warps: &[Warp]) {
     for w in warps {

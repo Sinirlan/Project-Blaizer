@@ -5,7 +5,8 @@
 //! bar's "N CHANGED" chip and its Changes card (`tune_changes`, #434) list them.
 
 use crate::drive::{CamMode, CamTune, Session};
-use crate::render::{CarLightTune, FogColour, FogStyle, FogTune, LampTune, LocalLightTune, RenderMode, SkyTune, View};
+use crate::render::{CarLightTune, FogColour, FogStyle, FogTune, LampTune, LocalLightTune, RenderMode, SkySource, SkyTune, View};
+use crate::sky_dyn::Recipe;
 use crate::icons as ic;
 use crate::glass_ui;
 use crate::tune_changes::{self as tc, Change, Row, Sect, Snap, Val, F};
@@ -28,6 +29,14 @@ pub struct Targets<'a> {
     pub track_fog: Option<(u32, FogTune)>,
     /// REMASTER: the loaded track and its HDRI dome (sky.cfg values in `Dome`), for the sky page
     pub track_sky: Option<(u32, crate::sky::Dome)>,
+    /// REMASTER: the loaded track and its own Dynamic sky recipe (`Look::sky`, #439), for the sky page
+    pub track_atmos: Option<(u32, Recipe)>,
+    /// REMASTER: the loaded track's own sun direction (`Look::sun_dir`, the MYW header's), shown while the recipe leaves it (#635)
+    pub track_sun: Option<[f32; 3]>,
+    /// the track's `Look::darkness` (#444 phase 7 stage C: a night track's day is anchored at its twilight)
+    pub track_darkness: Option<f32>,
+    /// REMASTER rain (#201): the loaded track, the race's weather and its rain look (`Look::weather`; None in a dry race), for the weather page
+    pub track_weather: Option<(u32, motor_sim::Weather, Option<crate::weather::WeatherLook>)>,
     /// the followed car's paint as drawn and its own (the car file's Colour1..3), for the car page
     pub paint: Option<(Paint, Paint)>,
     /// REMASTER (#478): what loading the followed car's model file found (None: it has none), for the car page
@@ -46,7 +55,7 @@ pub struct Targets<'a> {
 /// hairline before the World Editor page (`A-paddock` `i === 8`)
 const RAIL_W: f32 = 76.0;
 const DOCK_W: f32 = 404.0;
-const WORLD_AT: usize = 8;
+const WORLD_AT: usize = 9;
 
 /// CarColour1..3 (CustomCarColours)
 pub type Paint = [[u8; 3]; 3];
@@ -59,6 +68,7 @@ pub enum Page {
     Camera,
     Fog,
     Sky,
+    Weather,
     Lamps,
     CarLights,
     LocalLight,
@@ -69,7 +79,7 @@ pub enum Page {
 }
 
 impl Page {
-    pub const ALL: [Page; 12] = [Page::Sim, Page::Car, Page::Camera, Page::Fog, Page::Sky, Page::Lamps, Page::CarLights, Page::LocalLight, Page::World, Page::Ghost, Page::Cine, Page::Constants];
+    pub const ALL: [Page; 13] = [Page::Sim, Page::Car, Page::Camera, Page::Fog, Page::Sky, Page::Weather, Page::Lamps, Page::CarLights, Page::LocalLight, Page::World, Page::Ghost, Page::Cine, Page::Constants];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -78,6 +88,7 @@ impl Page {
             Page::Camera => "camera",
             Page::Fog => "fog",
             Page::Sky => "sky",
+            Page::Weather => "weather",
             Page::Lamps => "lamps",
             Page::CarLights => "car lights",
             Page::LocalLight => "local light",
@@ -90,7 +101,7 @@ impl Page {
 
     /// The page edits only Remaster settings (nothing of it is drawn in Classic, #432).
     pub fn remaster_only(self) -> bool {
-        matches!(self, Page::Fog | Page::Sky | Page::Lamps | Page::CarLights | Page::LocalLight)
+        matches!(self, Page::Fog | Page::Sky | Page::Weather | Page::Lamps | Page::CarLights | Page::LocalLight)
     }
 
     /// The icon of the page's tab in the strip.
@@ -101,6 +112,7 @@ impl Page {
             Page::Camera => ic::CAMERA,
             Page::Fog => ic::FOG,
             Page::Sky => ic::SUN,
+            Page::Weather => ic::CLOUD,
             Page::Lamps => ic::BULB,
             Page::CarLights => ic::ZAP,
             Page::LocalLight => ic::SHADOW,
@@ -131,6 +143,15 @@ pub struct Tune {
     /// set when the sky page's 'save for track' was pressed: track, yaw, exposure, sun follows; the
     /// caller writes `remaster/sky/sky.cfg` (`sky::save`) and resets `View::remaster.sky_tune`
     pub sky_saved: Option<(u32, f32, f32, bool)>,
+    /// set when the sky page's Dynamic 'save for track' was pressed: the caller writes `remaster/sky/trackNN.sky`
+    /// (`sky_dyn::save`)
+    pub atmos_saved: Option<(u32, Recipe)>,
+    /// set when the weather page's 'save for track' was pressed: the caller writes `remaster/weather/trackNN.weather`
+    /// (`weather::save`)
+    pub weather_saved: Option<(u32, crate::weather::WeatherLook)>,
+    /// set when the weather page's Rain switch was flipped: the new state (true = wet); the caller wets or dries the race
+    /// (motorview `apply_weather`)
+    pub weather_set: Option<motor_sim::Weather>,
     /// set when the car page's paint was edited: car slot, CarColour1..3; the caller reloads the
     /// scene with it (CustomCarColours, `scene::load`) once no mouse button is down
     pub paint_req: Option<(usize, Paint)>,
@@ -283,7 +304,8 @@ impl Tune {
                 }
             },
             Page::Fog => fog(ui, t.view, t.track_fog, &mut self.fog_saved),
-            Page::Sky => sky(ui, t.view, t.track_sky, &mut self.sky_saved),
+            Page::Weather => weather(ui, t.view, t.track_weather, &mut self.weather_saved, &mut self.weather_set),
+            Page::Sky => sky(ui, t.view, t.track_sky, t.track_atmos, (t.track_sun, t.track_darkness), &mut self.sky_saved, &mut self.atmos_saved),
             Page::Lamps => lamps(ui, t.view),
             Page::CarLights => car_lights(ui, &mut t.view.remaster.car_lights),
             Page::LocalLight => local_light(ui, t.view, t.local_status, t.probe_gizmos.as_deref_mut()),
@@ -543,17 +565,120 @@ fn fog(ui: &mut Ui, v: &mut View, track_fog: Option<(u32, FogTune)>, saved: &mut
     });
 }
 
+/// REMASTER rain (#201): the wet race's look (`weather.rs`), the track's own until overridden here; saving writes it for
+/// the track. The Rain switch wets or dries the running race (`set`, grip and picture; `--weather rain` starts it wet);
+/// a dry race has no look to tune.
+fn weather(ui: &mut Ui, v: &mut View, track: Option<(u32, motor_sim::Weather, Option<crate::weather::WeatherLook>)>, saved: &mut Option<(u32, crate::weather::WeatherLook)>, set: &mut Option<motor_sim::Weather>) {
+    use motor_sim::Weather;
+    let r = &mut v.remaster;
+    let Some((n, now, own)) = track else {
+        return;
+    };
+    // the race's weather: switches the running race without a restart (--weather starts it so)
+    let sel = [Weather::Dry, Weather::LightRain, Weather::Rain].iter().position(|&w| w == now).unwrap_or(0);
+    let opts = [glass_ui::SegOpt { icon: "", text: "Dry" }, glass_ui::SegOpt { icon: "", text: "Light" }, glass_ui::SegOpt { icon: "", text: "Heavy" }];
+    if let Some(i) = glass_ui::seg(ui, &opts, sel, None).filter(|&i| i != sel) {
+        *set = Some([Weather::Dry, Weather::LightRain, Weather::Rain][i]);
+        r.weather_tune = None;
+    }
+    // first: the beads are tuned most (they show in any weather the race is in, wet paint only in the rain)
+    car_beads(ui);
+    let Some(own) = own else {
+        glass_ui::caption(ui, "this race is dry: switch the rain on to tune it");
+        return;
+    };
+    let light = now == Weather::LightRain;
+    if light {
+        glass_ui::caption(ui, "light rain: the track's rain thinned out by the Constants > Graphics/Rain LIGHT_* values; save is for heavy rain");
+    }
+    let mut over = r.weather_tune.is_some();
+    if ui.checkbox(&mut over, "override this track's rain").changed() {
+        r.weather_tune = over.then_some(own);
+    }
+    let mut shown = r.weather_tune.unwrap_or(own);
+    let mut ch = false;
+    ui.add_enabled_ui(over, |ui| {
+        glass_ui::caption(ui, "the roll (Random weather; RedRock never rains)");
+        ch |= glass_ui::slider_row(ui, "chance", &mut shown.chance, 0.0..=1.0);
+        glass_ui::caption(ui, "light (HDRI and Classic skies: the sun's share; every sky: the ambient's grey)");
+        ch |= glass_ui::slider_row(ui, "overcast", &mut shown.overcast, 0.0..=1.0);
+        glass_ui::caption(ui, "Dynamic sky clouds");
+        ch |= glass_ui::slider_row(ui, "cloud cover", &mut shown.cloud_cover, 0.0..=1.0);
+        ch |= glass_ui::slider_row(ui, "cloud darkness", &mut shown.cloud_darkness, 0.0..=1.0);
+        ch |= glass_ui::slider_row(ui, "cloud density x", &mut shown.cloud_density, 0.0..=2.0);
+        ch |= glass_ui::slider_row(ui, "cloud base x", &mut shown.cloud_base, 0.1..=1.5);
+        ch |= glass_ui::slider_row(ui, "wind x", &mut shown.wind, 0.0..=4.0);
+        glass_ui::caption(ui, "haze (on top of the track's fog)");
+        ch |= glass_ui::slider_row(ui, "density x", &mut shown.fog_density, 0.0..=4.0);
+        ch |= glass_ui::slider_row(ui, "brightness x", &mut shown.fog_brightness, 0.0..=2.0);
+        ch |= glass_ui::slider_row(ui, "grey", &mut shown.fog_grey, 0.0..=1.0);
+        ch |= glass_ui::slider_row(ui, "sky haze +", &mut shown.sky_haze, 0.0..=1.0);
+        glass_ui::caption(ui, "rain and road (the sound, the streaks, the ripples and the wet road; the streak count, fall and drift are F11 Constants > Graphics/Rain)");
+        ch |= glass_ui::slider_row(ui, "intensity", &mut shown.intensity, 0.0..=1.0);
+        ch |= glass_ui::slider_row(ui, "wet", &mut shown.wet, 0.0..=1.0);
+        ch |= glass_ui::slider_row(ui, "puddles", &mut shown.puddles, 0.0..=1.0);
+        glass_ui::caption(ui, "lightning (heavy rain; the flash, bolt and thunder are F11 Constants > Graphics/Rain, Audio/Weather)");
+        ch |= glass_ui::slider_row(ui, "lightning rate x", &mut shown.lightning, 0.0..=4.0);
+        glass_ui::caption(ui, "wheel spray drops (#735; the rear mist is F11 Constants > Graphics/Rain SPRAY_ALPHA)");
+        ch |= glass_ui::slider_row(ui, "drop opacity x", &mut shown.spray_alpha, 0.0..=4.0);
+        ch |= glass_ui::slider_row(ui, "drop brightness x", &mut shown.spray_bright, 0.0..=4.0);
+    });
+    if ch {
+        r.weather_tune = Some(shown);
+    }
+    ui.horizontal(|ui| {
+        if ui.button("reset to track").clicked() {
+            r.weather_tune = None;
+        }
+        if ui.add_enabled(over && !light, egui::Button::new(format!("save for track {n}"))).on_disabled_hover_text("the track's file holds the heavy rain; switch to Heavy to save").clicked() {
+            *saved = Some((n, shown));
+        }
+    });
+}
+
+/// REMASTER rain (#201 phase 5b): the water beads on the wet cars, live (the Constants page, Graphics/Rain, holds the same
+/// `CAR_BEAD_*` values; "Save tune.cfg" there keeps them). The section's reset puts the source defaults back.
+fn car_beads(ui: &mut Ui) {
+    use crate::grime::{CAR_BEAD_AMOUNT, CAR_BEAD_FLOW, CAR_BEAD_SIZE};
+    let row = |ui: &mut Ui, label: &str, tip: &str, t: &motor_tune::Tun<f32>, range: std::ops::RangeInclusive<f32>, unit: Option<&str>| {
+        let mut v = t.get();
+        glass_ui::prow(ui, label, v != t.default_value(), unit, |ui| {
+            ui.spacing_mut().slider_width = 96.0;
+            if crate::gui::wheel_slider(ui, &mut v, range, |s| s).on_hover_text(tip).changed() {
+                t.set(v);
+            }
+        });
+    };
+    let reset = section(ui, ic::WAVES, "Car water beads", true, |ui| {
+        glass_ui::caption(ui, "the beads on a wet car's paint (also F11 Constants > Graphics/Rain, CAR_BEAD_*; Save tune.cfg keeps them)");
+        row(ui, "Size", "the medium bead's cell, small ones 0.6 of it, big ones 1.6: smaller = finer water (CAR_BEAD_SIZE)", &CAR_BEAD_SIZE, 0.005..=0.08, Some("m"));
+        row(ui, "Amount", "the share of the cells holding a bead on fully wet paint (CAR_BEAD_AMOUNT)", &CAR_BEAD_AMOUNT, 0.0..=1.0, None);
+        row(ui, "Speed", "how fast the medium beads run back (small ones about half, big ones about twice), as a share of the car's speed over CAR_BEAD_STICK (CAR_BEAD_FLOW); 0 = they sit still", &CAR_BEAD_FLOW, 0.0..=0.2, None);
+    });
+    if reset {
+        CAR_BEAD_SIZE.set(CAR_BEAD_SIZE.default_value());
+        CAR_BEAD_AMOUNT.set(CAR_BEAD_AMOUNT.default_value());
+        CAR_BEAD_FLOW.set(CAR_BEAD_FLOW.default_value());
+    }
+}
+
 /// The F11 values add to the track's sky.cfg line (`sky::Dome`); saving writes the sum as the new line
 /// and the caller then resets the F11 values, so the picture stays the same.
-fn sky(ui: &mut Ui, v: &mut View, track_sky: Option<(u32, crate::sky::Dome)>, saved: &mut Option<(u32, f32, f32, bool)>) {
+fn sky(ui: &mut Ui, v: &mut View, track_sky: Option<(u32, crate::sky::Dome)>, track_atmos: Option<(u32, Recipe)>, (track_sun, track_darkness): (Option<[f32; 3]>, Option<f32>), saved: &mut Option<(u32, f32, f32, bool)>, atmos_saved: &mut Option<(u32, Recipe)>) {
     let r = &mut v.remaster;
-    ui.checkbox(&mut r.sky_hdri, "HDRI sky (needs remaster/sky/trackNN.exr)");
+    ui.horizontal(|ui| {
+        ui.label("sky");
+        for src in SkySource::ALL {
+            ui.selectable_value(&mut r.sky, src, src.name());
+        }
+    });
+    glass_ui::caption(ui, "HDRI needs remaster/sky/trackNN.exr; Dynamic is the simulated atmosphere (remaster/sky/trackNN.sky)");
     let t = &mut r.sky_tune;
     let reset = section(ui, ic::SUN, "Sky tuning", true, |ui| {
-        glass_ui::slider_row(ui, "exposure (stops)", &mut t.exposure, -6.0..=4.0);
-        glass_ui::slider_row(ui, "turn °", &mut t.yaw, -180.0..=180.0);
+        glass_ui::slider_row(ui, "HDRI exposure (stops)", &mut t.exposure, -6.0..=4.0);
+        glass_ui::slider_row(ui, "HDRI turn °", &mut t.yaw, -180.0..=180.0);
         ui.checkbox(&mut t.sun, "sun of cars and shadows follows the HDRI's sun");
-        ui.checkbox(&mut t.ambient, "ambient light of cars and props from the HDRI (SH)");
+        ui.checkbox(&mut t.ambient, "ambient light of cars and props from the sky (SH; HDRI and Dynamic)");
         glass_ui::slider_row(ui, "ambient tint", &mut t.ambient_tint, 0.0..=1.0);
     });
     if reset {
@@ -570,6 +695,148 @@ fn sky(ui: &mut Ui, v: &mut View, track_sky: Option<(u32, crate::sky::Dome)>, sa
         if track_sky.is_none() {
             ui.weak("this track has no HDRI");
         }
+    });
+    atmos(ui, r, track_atmos, track_sun, track_darkness, atmos_saved);
+}
+
+/// REMASTER Dynamic sky (#439): the track's recipe (sky_dyn.rs) until overridden here; saving writes it for the track.
+fn atmos(ui: &mut Ui, r: &mut crate::render::RemasterView, track_atmos: Option<(u32, Recipe)>, track_sun: Option<[f32; 3]>, track_darkness: Option<f32>, saved: &mut Option<(u32, Recipe)>) {
+    section(ui, ic::CLOUD, "Dynamic sky", false, |ui| {
+        let own = track_atmos.map(|t| t.1).unwrap_or_default();
+        let mut over = r.sky_recipe.is_some();
+        if ui.checkbox(&mut over, "override this track's recipe").changed() {
+            r.sky_recipe = over.then_some(own);
+        }
+        let mut shown = r.sky_recipe.unwrap_or(own);
+        let mut ch = false;
+        let rgb = |ui: &mut Ui, label: &str, c: &mut [f32; 3], range: std::ops::RangeInclusive<f32>| {
+            let mut ch = false;
+            for (k, name) in ["R", "G", "B"].iter().enumerate() {
+                ch |= glass_ui::slider_row(ui, &format!("{label} {name}"), &mut c[k], range.clone());
+            }
+            ch
+        };
+        // #444 phase 7: the time of day (the sun on the track's day arc, `sky_dyn::DayArc`; over the recipe's sun)
+        let place = crate::sky_dyn::place(track_atmos.map_or(0, |t| t.0));
+        let arc = crate::sky_dyn::DayArc::of(crate::render::day_anchor(shown.sun_place, track_sun.unwrap_or([0.0, 1.0, 0.0]), track_darkness.unwrap_or(0.0)), place);
+        let own_hour = arc.own_hour;
+        let mut timed = r.time_of_day.is_some();
+        if ui.checkbox(&mut timed, "time of day").on_hover_text("the sun on the track's day arc, its path at the latitude and longitude of the place the loading screen names, turned to pass through the race's sun without a time (the recipe's placed sun, else the track's own) at its own hour, where the race looks as without a time; the scenery's light follows the sun from there. On the night tracks the own hour is an evening twilight: the hours before it are daylight (the sky turns to a day sky, lamps and headlights go out), the hours after it full night").changed() {
+            r.time_of_day = timed.then(|| crate::render::TimeOfDay::at(own_hour));
+        }
+        // `--time own` and the presets (#444 phase 8) become the hour they stand for, so the slider moves them
+        let mut t = r.time_of_day.unwrap_or(crate::render::TimeOfDay::at(own_hour)).resolved(&arc);
+        let mut tch = false;
+        ui.add_enabled_ui(timed, |ui| {
+            // #444 phase 7 stage B: while the day runs the slider shows and sets the hour now
+            let mut now = t.hour_on(&arc);
+            if glass_ui::slider_row(ui, "hour", &mut now, 0.0..=24.0) {
+                t.set_now(now);
+                tch = true;
+            }
+            let mut minutes = t.day_minutes;
+            if glass_ui::slider_row(ui, "day minutes (0 = still)", &mut minutes, 0.0..=60.0) {
+                t.set_day_minutes(minutes, &arc);
+                tch = true;
+            }
+            let clock = |h: f32| {
+                let m = (h * 60.0).round() as u32;
+                format!("{:02}:{:02}", m / 60 % 24, m % 60)
+            };
+            glass_ui::caption(ui, &format!("the race's own sun stands at {}", clock(own_hour)));
+            let lowered = if arc.latitude < place.latitude { format!(", lowered from {:.1}° for that sun", place.latitude) } else { String::new() };
+            glass_ui::caption(ui, &format!("solar noon {} at {:.1}° N{lowered}", clock(arc.noon), arc.latitude));
+        });
+        if timed && tch {
+            r.time_of_day = Some(t);
+        }
+        ui.add_enabled_ui(over, |ui| {
+            glass_ui::caption(ui, "air (Rayleigh; per Mm, km)");
+            ch |= rgb(ui, "scattering", &mut shown.rayleigh, 0.0..=80.0);
+            ch |= glass_ui::slider_row(ui, "height km", &mut shown.rayleigh_height, 1.0..=20.0);
+            glass_ui::caption(ui, "haze (Mie; per Mm, km)");
+            ch |= glass_ui::slider_row(ui, "scattering", &mut shown.mie, 0.0..=100.0);
+            ch |= rgb(ui, "absorption", &mut shown.mie_absorb, 0.0..=40.0);
+            ch |= glass_ui::slider_row(ui, "height km", &mut shown.mie_height, 0.2..=10.0);
+            ch |= glass_ui::slider_row(ui, "sun glow (HG g)", &mut shown.mie_g, 0.0..=0.95);
+            glass_ui::caption(ui, "sun, ground and grade");
+            ch |= glass_ui::slider_row(ui, "ozone ×", &mut shown.ozone, 0.0..=4.0);
+            ch |= glass_ui::slider_row(ui, "sun", &mut shown.sun, 0.0..=80.0);
+            ch |= glass_ui::slider_row(ui, "sun disc ° (0 = none)", &mut shown.sun_size, 0.0..=5.0);
+            // #635: where the sun is (cars, props, clouds and shadows follow; the pre-lit world its brightness and colour, #444 phase 7)
+            let own_place = crate::sky_dyn::sun_place(track_sun.unwrap_or([0.0, 1.0, 0.0]));
+            let mut placed = shown.sun_place.is_some();
+            if ui.checkbox(&mut placed, "place the sun by hand").on_hover_text("off: the track's own sun. The pre-lit world takes the placed sun's brightness and colour, its light keeps the baked direction (the world's sun shadows follow); below the horizon the track turns to night (#444)").changed() {
+                shown.sun_place = placed.then_some(own_place);
+                ch = true;
+            }
+            let mut p = shown.sun_place.unwrap_or(own_place);
+            ui.add_enabled_ui(placed, |ui| {
+                ch |= glass_ui::slider_row(ui, "sun azimuth °", &mut p[0], 0.0..=360.0);
+                ch |= glass_ui::slider_row(ui, "sun elevation °", &mut p[1], -30.0..=90.0);
+            });
+            if placed {
+                shown.sun_place = Some(p);
+            }
+            ch |= glass_ui::slider_row(ui, "exposure (stops)", &mut shown.exposure, -6.0..=4.0);
+            ui.horizontal(|ui| {
+                ui.label("ground albedo");
+                ch |= ui.color_edit_button_rgb(&mut shown.albedo).changed();
+                ui.label("tint");
+                ch |= ui.color_edit_button_rgb(&mut shown.tint).changed();
+                if ui.small_button("white").clicked() {
+                    shown.tint = [1.0; 3];
+                    ch = true;
+                }
+            });
+            // #439 phase 2 (cumulus.rs): the march's own values are on the Constants page (Graphics/Sky)
+            glass_ui::caption(ui, "clouds and wind");
+            ch |= glass_ui::slider_row(ui, "cloud cover", &mut shown.cloud_cover, 0.0..=1.0);
+            ch |= glass_ui::slider_row(ui, "cloud base m", &mut shown.cloud_base, 500.0..=5000.0);
+            ch |= glass_ui::slider_row(ui, "cloud thickness m", &mut shown.cloud_thickness, 300.0..=5000.0);
+            ch |= glass_ui::slider_row(ui, "cloud density ×", &mut shown.cloud_density, 0.1..=4.0);
+            ch |= glass_ui::slider_row(ui, "wind to °", &mut shown.wind_heading, 0.0..=360.0);
+            ch |= glass_ui::slider_row(ui, "wind m/s", &mut shown.wind_speed, 0.0..=60.0);
+            // #439 phase 3: the thin high layer (its look and the shadow strengths are on the Constants page too)
+            ch |= glass_ui::slider_row(ui, "cirrus cover", &mut shown.cirrus_cover, 0.0..=1.0);
+            ch |= glass_ui::slider_row(ui, "cirrus height m", &mut shown.cirrus_height, 5000.0..=12000.0);
+            // #439 phase 4: the street lights' glow on the cloud bases (dark tracks)
+            ch |= rgb(ui, "city glow on clouds", &mut shown.city_glow, 0.0..=2.0);
+            // #630: the moon (shader `moon_disc`; its look's constants are on the Constants page)
+            glass_ui::caption(ui, "moon (0 = none)");
+            ch |= glass_ui::slider_row(ui, "moon size °", &mut shown.moon_size, 0.0..=12.0);
+            ch |= glass_ui::slider_row(ui, "moon azimuth °", &mut shown.moon_azimuth, 0.0..=360.0);
+            ch |= glass_ui::slider_row(ui, "moon elevation °", &mut shown.moon_elevation, -10.0..=89.0);
+            ch |= glass_ui::slider_row(ui, "moon phase (lit part)", &mut shown.moon_phase, 0.0..=1.0);
+            ch |= glass_ui::slider_row(ui, "moon bright limb °", &mut shown.moon_limb, 0.0..=360.0);
+            ch |= glass_ui::slider_row(ui, "moon brightness", &mut shown.moon_gain, 0.0..=24.0);
+            ch |= glass_ui::slider_row(ui, "moon relief (0 = smooth)", &mut shown.moon_relief, 0.0..=6.0);
+            // #630 phase 3: the stars (shader `star_field`; extinction, point size, the sky's fade and colour are on the
+            // Constants page)
+            glass_ui::caption(ui, "stars (0 = none)");
+            ch |= glass_ui::slider_row(ui, "star brightness", &mut shown.star_gain, 0.0..=40.0);
+            ch |= glass_ui::slider_row(ui, "faintest star (mag)", &mut shown.star_limit, 0.0..=7.0);
+            ch |= glass_ui::slider_row(ui, "star twinkle", &mut shown.star_twinkle, 0.0..=1.0);
+            ch |= glass_ui::slider_row(ui, "star twinkle speed Hz", &mut shown.star_twinkle_speed, 0.0..=10.0);
+            ch |= glass_ui::slider_row(ui, "moon dims stars (mag)", &mut shown.star_moon_dim, 0.0..=6.0);
+            ch |= glass_ui::slider_row(ui, "moon dims stars within °", &mut shown.star_moon_reach, 1.0..=90.0);
+            ch |= glass_ui::slider_row(ui, "star sky: north at °", &mut shown.star_north, 0.0..=360.0);
+            ch |= glass_ui::slider_row(ui, "star sky: turn (sidereal) °", &mut shown.star_turn, 0.0..=360.0);
+            ch |= glass_ui::slider_row(ui, "star sky: latitude °", &mut shown.star_latitude, -90.0..=90.0);
+        });
+        if ch {
+            r.sky_recipe = Some(shown);
+        }
+        ui.horizontal(|ui| {
+            if ui.button("reset to track").clicked() {
+                r.sky_recipe = None;
+            }
+            if let Some((n, _)) = track_atmos {
+                if ui.add_enabled(over, egui::Button::new(format!("save for track {n}"))).on_hover_text("write these values to remaster/sky/trackNN.sky").clicked() {
+                    *saved = Some((n, shown));
+                }
+            }
+        });
     });
 }
 

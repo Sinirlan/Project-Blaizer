@@ -8,12 +8,16 @@ pub enum Cheat {
     Casper,
     /// all cars are scaled down to 20 %
     Gulliver,
+    /// heavy rain in the running race (and the races after it)
+    MakeItRain,
+    /// every car hovers: wheels folded flat under it, a little less grip (#712)
+    GreatScott,
 }
 
 /// The codes, lower case.
-pub const CODES: [(&str, Cheat); 2] = [("casper", Cheat::Casper), ("gulliver", Cheat::Gulliver)];
+pub const CODES: [(&str, Cheat); 4] = [("casper", Cheat::Casper), ("gulliver", Cheat::Gulliver), ("makeitrain", Cheat::MakeItRain), ("greatscott", Cheat::GreatScott)];
 
-/// Letters kept from the typing (the longest code is 7).
+/// Letters kept from the typing (the longest code is 10).
 const KEPT: usize = 16;
 
 /// The original's driver/team name cheats (motor-sim `cheats`): a separate state from the pause-menu
@@ -28,14 +32,21 @@ pub use motor_sim::session::{GULLIVER_FEEL, GULLIVER_SCALE};
 pub struct Cheats {
     pub casper: bool,
     pub gulliver: bool,
+    pub rain: bool,
+    pub hover: bool,
     typed: String,
 }
+
+/// Every cheat off: what a multiplayer race uses, whatever was typed before (#7).
+pub static OFF: Cheats = Cheats { casper: false, gulliver: false, rain: false, hover: false, typed: String::new() };
 
 impl Cheats {
     fn flag(&mut self, c: Cheat) -> &mut bool {
         match c {
             Cheat::Casper => &mut self.casper,
             Cheat::Gulliver => &mut self.gulliver,
+            Cheat::MakeItRain => &mut self.rain,
+            Cheat::GreatScott => &mut self.hover,
         }
     }
 
@@ -62,6 +73,11 @@ impl Cheats {
     /// Size and handling feel of every car for `Race::set_car_scale`: (1.0, 1.0) off.
     pub fn car_size(&self) -> (f32, f32) {
         if self.gulliver { (GULLIVER_SCALE.get(), GULLIVER_FEEL.get()) } else { (1.0, 1.0) }
+    }
+
+    /// The weather `makeitrain` asks for: heavy rain while it is on.
+    pub fn weather(&self) -> Option<motor_sim::Weather> {
+        self.rain.then_some(motor_sim::Weather::Rain)
     }
 
     /// Turn the cheats named in a comma separated list on (`--cheat`); the unknown names.
@@ -122,6 +138,29 @@ mod tests {
         assert_eq!(c.type_text("caspe"), None);
         assert_eq!(c.type_text("1 2"), None);
         assert!(!c.casper);
+    }
+
+    #[test]
+    fn makeitrain_toggles_the_weather() {
+        let mut c = Cheats::default();
+        assert_eq!(c.weather(), None);
+        assert_eq!(c.type_text("make"), None);
+        assert!(c.mid_code());
+        assert_eq!(c.type_text("itrain"), Some((Cheat::MakeItRain, true)));
+        assert_eq!(c.weather(), Some(motor_sim::Weather::Rain));
+        assert_eq!(c.type_text("MakeItRain"), Some((Cheat::MakeItRain, false)));
+        assert_eq!(c.weather(), None);
+    }
+
+    #[test]
+    fn greatscott_toggles_the_hover_and_its_e_is_no_tab_key() {
+        let mut c = Cheats::default();
+        assert_eq!(c.type_text("gr"), None);
+        assert!(c.mid_code(), "the E after \"gr\" belongs to the code");
+        assert_eq!(c.type_text("eatscott"), Some((Cheat::GreatScott, true)));
+        assert!(c.hover && !c.casper && !c.gulliver && !c.rain);
+        assert_eq!(c.type_text("GreatScott"), Some((Cheat::GreatScott, false)));
+        assert!(!c.hover);
     }
 
     #[test]

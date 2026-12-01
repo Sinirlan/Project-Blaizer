@@ -38,7 +38,7 @@ motor_tune::tunable! {
     DAMP_GROUND_ANG: f32 = 0.3;
     /// Push-out overshoot of the world collide 0x47f5e8 (`0x4d7f16`) [O].
     /// range: 1..1.5
-    PUSH_OUT: f32 = 1.03;
+    pub PUSH_OUT: f32 = 1.03;
     /// Push of the car's resting pass 0x47eda0 per (1 - t) (`0x4d7ef6`) [O].
     /// range: 0..200
     POST_PUSH: f32 = 50.0;
@@ -47,7 +47,7 @@ motor_tune::tunable! {
     POST_Y: f32 = 0.2;
     /// Body-vs-body impulse factor: -restitution x closing speed (`0x4d7f3e`, -2) [O].
     /// range: 0..4
-    BUMP_RESTITUTION: f32 = 2.0;
+    pub BUMP_RESTITUTION: f32 = 2.0;
     /// Body-vs-body impulse factor: the share of the impulse that turns into spin (`0x4d7f46`) [O].
     /// range: 0..1
     BUMP_SPIN: f32 = 0.1;
@@ -101,6 +101,49 @@ impl Hull {
             }
         }
         best
+    }
+
+    /// REMASTER (#674, `solids`): a point swept `q0 -> q1` (hull frame) against the hull grown by `inflate` (each face
+    /// moved out by it). When the point enters through a face during the sweep, or ends inside, the result is how deep
+    /// `q1` lies behind that face and its normal (outward): a point that went right through still answers at its entry
+    /// face, so a thin post cannot tunnel. A point that started inside answers at the shallowest face `keep` accepts.
+    /// None when the sweep stays outside or leaves the hull again before `q1`.
+    pub(crate) fn sweep_in(&self, q0: Vec3, q1: Vec3, inflate: f32, keep: impl Fn(Vec3) -> bool) -> Option<(f32, Vec3)> {
+        if self.planes.is_empty() {
+            return None;
+        }
+        let (mut t_in, mut t_out) = (0.0f32, 1.0f32);
+        let mut face: Option<(Vec3, f32)> = None;
+        for &(n, d) in &self.planes {
+            let d = d - inflate;
+            let (s0, s1) = (n.dot(q0) + d, n.dot(q1) + d);
+            if s0 > 0.0 && s1 > 0.0 {
+                return None;
+            }
+            if s0 > 0.0 {
+                let t = s0 / (s0 - s1);
+                if face.is_none() || t > t_in {
+                    t_in = t;
+                    face = Some((n, d));
+                }
+            } else if s1 > 0.0 {
+                t_out = t_out.min(s0 / (s0 - s1));
+            }
+            if t_in > t_out {
+                return None;
+            }
+        }
+        match face {
+            Some((n, d)) => Some((-(n.dot(q1) + d), n)),
+            // started inside: still inside at q1 (t_out 1), the shallowest kept face
+            None if t_out >= 1.0 => self
+                .planes
+                .iter()
+                .filter(|p| keep(p.0))
+                .map(|&(n, d)| (-(n.dot(q1) + d - inflate), n))
+                .fold(None, |best: Option<(f32, Vec3)>, c| if best.is_none_or(|b| c.0 < b.0) { Some(c) } else { best }),
+            None => None,
+        }
     }
 }
 
@@ -310,7 +353,7 @@ fn trade(a: Mover, b: Mover, r: Vec3, r_a: Vec3, n: Vec3) -> f32 {
 /// rb+0x08 := 1, rb+0x0c := the other body's id, rb+0x734 := max(.., `impact`) (0x480400 step 6).
 /// The id follows the latest hit, the strength the strongest [O: 0x480892 keeps the max; which
 /// id wins when two bodies are hit in one frame is [U]].
-fn note_bump(car: &mut Car, id: u16, impact: f32) {
+pub(crate) fn note_bump(car: &mut Car, id: u16, impact: f32) {
     let prev = car.bump.map_or(0.0, |b| b.impact);
     car.bump = Some(Bump { id, impact: prev.max(impact) });
 }
@@ -482,6 +525,37 @@ pub(crate) fn world_collide(rb: &CollideBody, vel: &mut Vec3, ang: &mut Vec3, po
         nudge(vel, pose, dv * h, dw * h);
     }
     Some(WorldImpact { point: k, impulse, closing, metric: n.x.abs() * vel.z, hit })
+}
+
+/// REMASTER (#674, `solids`): the impulse of `world_collide` for a contact found outside it: `r` the contact point
+/// from the body's origin and `n` the normal (both in the body frame), `ny` the normal's world y. The same formula
+/// and car rules as 0x47f5e8 (inelastic, the car's extra inertia, the ny^2 scaling), but only while the point closes
+/// in [design choice: a solid that holds a car apart would otherwise glue it on]. Returns the closing speed.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn wall_impulse(rb: &CollideBody, vel: &mut Vec3, ang: &mut Vec3, pose: &mut Pose, r: Vec3, n: Vec3, ny: f32, h: f32) -> f32 {
+    let r = r - rb.com;
+    let closing = (*vel + ang.cross(r)).dot(n);
+    if closing >= 0.0 {
+        return closing;
+    }
+    let inertia = if rb.car { rb.inertia + car_inertia_add() * rb.scale } else { rb.inertia };
+    let acc = r.cross(n) / inertia;
+    let impulse = -closing / (1.0 / rb.mass + acc.cross(r).dot(n));
+    let mut dv = n * (impulse / rb.mass);
+    let mut dw = acc * impulse;
+    if rb.car {
+        let k2 = ny * ny;
+        dv.y *= k2;
+        dw.x *= k2;
+        dw.z *= k2;
+        if dv.y > 0.0 {
+            dv.y = dv.y.sqrt();
+        }
+    }
+    *vel += dv;
+    *ang += dw;
+    nudge(vel, pose, dv * h, dw * h);
+    closing
 }
 
 /// Move along the body's own axes by `lin`, then turn about them by `rot` (x, y, z) and

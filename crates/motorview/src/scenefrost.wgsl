@@ -6,6 +6,8 @@
 struct Frost {
     // centre.xy, half extents.zw of each card; the last entry is (count, corner radius, 0, 0)
     rects: array<vec4<f32>, 13>,
+    // card k's fade (0..1) at [k / 4][k % 4]
+    fade: array<vec4<f32>, 3>,
 }
 
 @group(0) @binding(0) var sharp: texture_2d<f32>;
@@ -39,7 +41,7 @@ fn fs_frost(i: Out) -> @location(0) vec4<f32> {
     let n = u32(frost.rects[12].x);
     var m = 0.0;
     for (var k = 0u; k < n; k = k + 1u) {
-        m = max(m, card(i.pos.xy, frost.rects[k].xy, frost.rects[k].zw, frost.rects[12].y));
+        m = max(m, card(i.pos.xy, frost.rects[k].xy, frost.rects[k].zw, frost.rects[12].y) * frost.fade[k / 4u][k % 4u]);
     }
     let s = textureLoad(sharp, vec2<i32>(i.pos.xy), 0).rgb;
     let b = textureSampleLevel(blurred, samp, i.uv, 0.0).rgb;

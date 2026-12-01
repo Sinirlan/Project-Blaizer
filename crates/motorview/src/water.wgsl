@@ -5,10 +5,11 @@
 // texture_depth_multisampled_2d (MSAA) at load. `g.water` holds 7 vec4 per body:
 //   0: deep rgb, clarity   1: shallow rgb, wave height   2: wave length, speed, direction (rad), chop
 //   3: style (1 = ocean), foam, reflect, shore foam   4: shore rgb, visibility
-//   5: extinction, refraction, tiling, normals   6: foam height, caustics
-// The ocean is four Gerstner swells (heights and horizontal chop in the vertex stage, so crests
-// peak), calmed towards the shore; still water is flat. Everything is a function of the world
-// position and time, so shared vertices move together. The rest follows tuxalin/water-shader (MIT):
+//   5: extinction, refraction, tiling, normals   6: foam height, caustics, 1 / FFT tile (render.rs), 0
+// The ocean's waves are a Tessendorf FFT ocean (#682, ocean_fft.rs / ocean_fft.wgsl): heights and horizontal
+// chop in the vertex stage (so crests peak), slopes per pixel, calmed towards the shore; still water is flat.
+// Everything is a function of the undisplaced world position and the water clock, so shared vertices move
+// together. The rest follows tuxalin/water-shader (MIT):
 // the colour under the surface (water/depth.cginc, after Wojciech Toman's "Rendering Water as a
 // Post-process Effect": the scene behind the water, a copy taken after the opaque pass, seen through
 // a colour that goes shore -> shallow -> deep with the water's depth from the depth buffer), the
@@ -25,6 +26,13 @@
 // the volumetric fog volume (volfog.rs): (in-scatter, transmittance) up to the far side of each slice;
 // only read in a volumetric view (flag 2048), where `g.fog3.w` is its far distance
 @group(3) @binding(5) var w_fog: texture_3d<f32>;
+// REMASTER FFT waves (#682, ocean_fft.rs): per body b, layer 2b = (chop x, height, chop z), layer 2b + 1 = the slopes
+// (x, z) of the waves the mesh carries, then of all waves; a repeating sampler (vertex and fragment stage)
+@group(3) @binding(13) var w_waves: texture_2d_array<f32>;
+@group(3) @binding(14) var w_repeat: sampler;
+// distance (metres) over which the per-pixel slopes go from all waves to the mesh's band (the fine waves would only
+// shimmer far away) [design choice]
+const WATER_FFT_FADE: f32 = 80.0;
 // volfog.rs NEAR and SLICES
 const VOL_NEAR: f32 = 1.0;
 const VOL_SLICES: f32 = 64.0;
@@ -38,45 +46,36 @@ fn water_row(b: u32, r: u32) -> vec4<f32> {
 }
 
 struct WaterSample {
-    // height, slope in x and z, horizontal chop displacement
+    // height, slope in x and z (the mesh's band), horizontal chop displacement, slope of all waves
     h: f32,
     dx: f32,
     dz: f32,
     chop: vec2<f32>,
+    full: vec2<f32>,
 }
 
 fn water_body(env: f32) -> u32 {
     return u32(clamp(env - 15.5, 0.0, 3.0));
 }
 
-// The ocean's swells at `p`; still water is flat (its detail is the normal maps). `calm` scales
-// them: 0 at the shore, 1 out at sea (the vertex's `color.x`, procgen/water.rs `calm_distance`),
-// so no crest rises over a rim.
-fn water_eval(p: vec2<f32>, b: u32, t: f32, calm: f32) -> WaterSample {
-    let w1 = water_row(b, 1u);
-    let w2 = water_row(b, 2u);
+// The ocean's waves at the undisplaced point `p` (the FFT output of the body's slot, #682); still water is flat
+// (its detail is the normal maps). `calm` scales them: 0 at the shore, 1 out at sea (the vertex's `color.x`,
+// procgen/water.rs `calm_distance`), so no crest rises over a rim.
+fn water_eval(p: vec2<f32>, b: u32, calm: f32) -> WaterSample {
     var s: WaterSample;
-    s.h = 0.0; s.dx = 0.0; s.dz = 0.0; s.chop = vec2<f32>(0.0);
+    s.h = 0.0; s.dx = 0.0; s.dz = 0.0; s.chop = vec2<f32>(0.0); s.full = vec2<f32>(0.0);
     if (water_row(b, 3u).x < 0.5) {
         return s;
     }
-    let height = w1.w;
-    let len = max(w2.x, 0.05);
-    // four swells fanned round the wind direction, shorter ones weaker and slower
-    for (var i = 0u; i < 4u; i++) {
-        let fi = f32(i);
-        let ang = w2.z + (fi - 1.0) * 0.55 + sin(fi * 2.3) * 0.2;
-        let d = vec2<f32>(cos(ang), sin(ang));
-        let l = len * pow(0.55, fi);
-        let a = 0.5 * height * pow(0.6, fi) * calm;
-        let k = 6.2831853 / l;
-        let ph = k * (dot(d, p) - w2.y * pow(0.55, fi * 0.5) * t);
-        s.h += a * sin(ph);
-        let sl = a * k * cos(ph);
-        s.dx += sl * d.x;
-        s.dz += sl * d.y;
-        s.chop += d * (w2.w * a * cos(ph));
-    }
+    // (+ half a texel: texel i holds the point i x tile / N)
+    let uv = p * water_row(b, 6u).z + vec2<f32>(0.5 / 256.0);
+    let d = textureSampleLevel(w_waves, w_repeat, uv, i32(b * 2u), 0.0);
+    let sl = textureSampleLevel(w_waves, w_repeat, uv, i32(b * 2u + 1u), 0.0);
+    s.h = d.y * calm;
+    s.chop = d.xz * calm;
+    s.dx = sl.x * calm;
+    s.dz = sl.y * calm;
+    s.full = sl.zw * calm;
     return s;
 }
 
@@ -90,15 +89,16 @@ fn vs_water(v: VsIn) -> VsOut {
     let b = water_body(v.env);
     var p = v.pos;
     if (water_row(b, 3u).x > 0.5) {
-        let s = water_eval(p.xz, b, g.water_t.x, water_calm(v.color.x));
+        let s = water_eval(p.xz, b, water_calm(v.color.x));
         p = p + vec3<f32>(s.chop.x, s.h, s.chop.y);
     }
     o.clip = g.view_proj * vec4<f32>(p, 1.0);
     o.uv = v.uv;
     o.color = v.color;
     o.layer = -1.0;
-    o.fog = 0.0;
-    o.env_uv = vec2<f32>(0.0);
+    o.rel.w = 0.0;
+    // (the undisplaced xz: `fs_water` samples the waves where the vertex came from, #682)
+    o.env_uv = v.pos.xz;
     o.env = v.env;
     o.wpos = p;
     o.wnormal = vec3<f32>(0.0, 1.0, 0.0);
@@ -377,15 +377,18 @@ fn fs_water(i: VsOut) -> @location(0) vec4<f32> {
     let w6 = water_row(b, 6u);
     let t = g.water_t.x;
     let dist = distance(i.wpos, g.cam_pos.xyz);
-    let s = water_eval(i.wpos.xz, b, t, water_calm(i.color.x));
-    // the swells' normal (slopes along the world axes), then the normal map over it (whiteout
-    // blend), faded out with distance where the map would only shimmer
-    let swell = normalize(vec3<f32>(-s.dx, 1.0, -s.dz));
+    let s = water_eval(i.env_uv, b, water_calm(i.color.x));
+    // the waves' normal (slopes along the world axes: all waves near, the mesh's band far), then the normal map over
+    // it (whiteout blend), faded out with distance where the map would only shimmer
+    let slope = mix(vec2<f32>(s.dx, s.dz), s.full, 1.0 / (1.0 + dist / WATER_FFT_FADE));
+    let swell = normalize(vec3<f32>(-slope.x, 1.0, -slope.y));
     let detail = mix(vec3<f32>(0.0, 1.0, 0.0), water_map_normal(i.wpos.xz, b, t), w5.w / (1.0 + dist / 120.0));
     let n = normalize(vec3<f32>(swell.x + detail.x, swell.y * detail.y, swell.z + detail.z));
     let v = normalize(g.cam_pos.xyz - i.wpos);
     let sun = normalize(g.sun_dir.xyz);
     let r = reflect(-v, n);
+    // REMASTER ray tracing (#741): the pixel's ray cone after the mirror (`rt_env`), here in uniform control flow
+    let rt_cone = vec2<f32>(length(fwidth(i.wpos)), length(fwidth(r)));
     // the sky mirrored in the surface: the track's sky gradient, or the HDRI dome (REMASTER sky)
     var sky = mix(g.sky_bottom.rgb, g.sky_top.rgb, smoothstep(0.0, 0.7, max(r.y, 0.0)));
     if (g.fog3.z > 0.0) {
@@ -397,11 +400,22 @@ fn fs_water(i: VsOut) -> @location(0) vec4<f32> {
     // REMASTER the scene mirrored over the sky where the ray finds it in the copy. APPROX: the copy
     // is fogged by the hit's distance from the camera, not by the reflected path; the water does
     // not mirror itself (the copy is taken before it)
-    if (g.water_t.y > 1.5) {
+    // REMASTER ray tracing (#741): the traced scene instead, off-screen and hidden things too, and the lamps on the way
+    // (`rt_env`; only in the water module's traced flavour, `Gpu::rt_water_pipes`: the stub's `rt_available` is false).
+    // The ray kept above the plane as `water_ssr`'s. APPROX: the water (and the wet road's decal) is not in the
+    // acceleration structure, so it does not mirror itself
+    if (flag(RT_REFL_FLAG) && rt_available()) {
+        sky = rt_env(i.wpos, vec3<f32>(0.0, 1.0, 0.0), normalize(vec3<f32>(r.x, max(r.y, 0.01), r.z)), rt_cone, sky);
+    } else if (g.water_t.y > 1.5) {
         let m = water_ssr(i.wpos, r, dist);
         sky = mix(sky, m.rgb, m.a);
     }
-    let light = clamp(g.ambient.rgb + g.sun.rgb * max(dot(n, sun), 0.0), vec3<f32>(0.15), vec3<f32>(1.0));
+    // REMASTER Dynamic sky (#439 phase 3): the sun as the clouds let it through (the glint, the caustics, the light)
+    var sun_rgb = g.sun.rgb;
+    if (cloud_on()) {
+        sun_rgb = g.sun.rgb * cloud_lit(i.wpos);
+    }
+    let light = clamp(g.ambient.rgb + sun_rgb * max(dot(n, sun), 0.0), vec3<f32>(0.15), vec3<f32>(1.0));
     // the bottom through the water: the scene copy, bent by the surface's slope where the water is
     // deep enough (not where something stands in front of the water: then straight through)
     var refr = w0.rgb * light;
@@ -432,9 +446,9 @@ fn fs_water(i: VsOut) -> @location(0) vec4<f32> {
                 let sin_t = sqrt(max(1.0 - sun_up.y * sun_up.y, 0.0)) / 1.33;
                 let tan_t = sin_t / sqrt(1.0 - sin_t * sin_t);
                 let entry = bottom.xz + normalize(sun_up.xz + vec2<f32>(1e-5, 0.0)) * (depth_h * tan_t);
-                let lit = smoothstep(0.0, 0.1, sun_up.y) * (0.4 + 0.6 * clamp(dot(g.sun.rgb, vec3<f32>(0.33)), 0.0, 1.0));
+                let lit = smoothstep(0.0, 0.1, sun_up.y) * (0.4 + 0.6 * clamp(dot(sun_rgb, vec3<f32>(0.33)), 0.0, 1.0));
                 let k = water_caustics(entry, depth_h, dist, t, w6.y) * lit;
-                refr = refr * (1.0 + 4.0 * k) + g.sun.rgb * 0.2 * k;
+                refr = refr * (1.0 + 4.0 * k) + sun_rgb * 0.2 * k;
             }
         }
     }
@@ -443,9 +457,9 @@ fn fs_water(i: VsOut) -> @location(0) vec4<f32> {
     // tuxalin water.fx `frag`: Fresnel sky over the depth colour, ambient + diffuse, the sun's
     // specular or the foam, and towards the shore a fade to the plain refraction
     let fresnel = water_fresnel(n, v, w3.z);
-    let spec = water_specular(n, v, sun, g.sun.rgb, fresnel);
+    let spec = water_specular(n, v, sun, sun_rgb, fresnel);
     let foam = water_foam(i.wpos.xz, v, b, t, depth_h, s.h);
-    let ambient = g.ambient.rgb * 0.15 + clamp(dot(n, sun), 0.0, 1.0) * 0.1 * g.sun.rgb;
+    let ambient = g.ambient.rgb * 0.15 + clamp(dot(n, sun), 0.0, 1.0) * 0.1 * sun_rgb;
     var col = cap(ambient + mix(water, sky, fresnel) + max(spec, vec3<f32>(foam) * light));
     let fade = clamp(depth_h * 0.3, 0.0, 1.0);
     let foam_range = max(w3.w, 0.05);

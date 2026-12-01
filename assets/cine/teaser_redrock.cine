@@ -1,0 +1,46 @@
+# Motorhead cine v1
+# Teaser #455, RedRock: cuts of the build flurry (scripts/teaser.sh segments fl_nose, fl_roof, fl_face), the tracking shot of
+# Serpent (redrock_track) and two cuts of the cockpit flurry (ck_swheel, ck_tface); each its own window.
+# Titan (10) on pole, Serpent (4) beside it.
+Race Track 1 Cars 10 4 5 1 3 2 6 7 Difficulty medium Laps 3 Catchup on Start go
+Output Size 1920 1080 Fps 60 Letterbox 2.39
+Audio on Doppler on
+
+# fl_roof, race 12.4..14.25 (Remaster): over Titan's rear deck, looking ahead along its roof, through the blue-lit stretch to
+# the OLYMPOS gantry, a car ahead in the distance.
+Camera roof mounted Target car 0 Offset 0 1.3 -2.4 Angles 5 0 0 Zoom 1
+# fl_nose, race 25.1..27.9 (Remaster): Titan's nose (body hidden), through the long red truss bridge.
+Camera nose mounted Target car 0 Offset 0 0.55 2.1 Angles 0 0 0 Zoom 1 Hide on
+# fl_face, race 32.0..32.917 (Classic): 4.2 m ahead of Titan looking back at its face, the orange sky behind and the
+# chasing pack's headlights over its left shoulder.
+Camera face mounted Target car 0 Offset 0 0.7 4.2 Angles 6 180 0 Zoom 1
+
+# Cockpit flurry (Remaster): ck_swheel race 36.5..36.9667, low on Serpent's right flank past a lit sign; ck_tface race
+# 42.4..43.3333, face again: Titan's face through the orange chevrons and into the dark.
+Camera swheel mounted Target car 1 Offset 1.85 0.25 -0.7 Angles 1 -10 0 Zoom 1
+
+# redrock_track, race 52.25..59.65 (Remaster): Serpent alone (lap 1, 150 m ahead of Titan) down the 476 m straight (AI nodes
+# 3400..3872, heading -90, the line at z -212) at up to 311 km/h. Path camera paced by Serpent's lap arc (`progress s` probed at
+# Fps 60), on the road 0.7 m inside its right edge (z -206.8, 1.8 m up; at 8 m off the lens is over the barrier, and the line
+# drifts 2.5 m towards that side after node 3750). Serpent arrives head-on from 12 m behind the lens, draws level (a wider lens
+# as the line closes in: Fov 48 -> 66), then pulls away into the left-hander under the red truss bridge. No Lag / Lead.
+Camera track path Drive car 1 Target car 1 Lag 0 Lead 0
+Key track 3369 Eye 462.2 -27.35 -206.8
+Key track 3420 Eye 417.6 -27.35 -206.8
+Key track 3494 Eye 347.8 -27.35 -206.8
+Key track 3573 Eye 269.9 -27.35 -206.8
+Key track 3656 Eye 187.5 -27.35 -206.8
+Key track 3741 Eye 103.6 -27.35 -206.8
+Key track 3827 Eye 20.0 -27.35 -206.8
+Key track 3911 Eye -59.5 -27.35 -206.8
+Key track 3950 Eye -93.3 -27.35 -206.8
+Key track 3369 Fov 48
+Key track 3573 Fov 58
+Key track 3827 Fov 66
+
+Shot 0  roof Mode remaster
+Shot 20 nose Mode remaster
+Shot 29 face Mode classic
+Shot 36 swheel Mode remaster
+Shot 42 face Mode remaster
+Shot 50 track Mode remaster

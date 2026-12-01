@@ -147,6 +147,7 @@ impl Game {
             row_w: TABLE_INNER - 20.0,
             cols: if fin { COLS_FINAL } else { COLS },
             zone: zone_mark,
+            style: self.settings.ai_style,
         };
         Self::standings(b, d, &s);
         // the legend under the table, and in the Final the trophy block under its rows
@@ -191,7 +192,7 @@ impl Game {
         txt(b, d, HudFont::Glass, 20.0, 0.5, hex(0xffffff, 1.0), head, cx - hw * 0.5, head_top, Some(24.0));
         let codes = self.track_codes();
         let runs: Vec<(String, bool)> = if mine {
-            let rival = l.division(0).iter().find(|p| !p.human).map_or(String::new(), |p| p.p.nick.to_uppercase());
+            let rival = l.division(0).iter().find(|p| !p.human).map_or(String::new(), |p| p.shown_nick(self.settings.ai_style).to_uppercase());
             let (track, laps) = l.next_track(&codes).map_or((String::new(), 0), |t| (self.tracks[t].name.to_uppercase(), self.tracks[t].laps));
             vec![
                 ("One race against".into(), false),

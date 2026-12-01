@@ -65,6 +65,37 @@ fn sectors(line: &Centreline, p: &Progress, lap: u32, start: u32, end: u32) -> O
     Some([t1 - start, t2 - t1, end - t2])
 }
 
+/// REMASTER (#553): the lap end times the server reported for a car of a network race (`LapDone` /
+/// `CarFinished`, 0 = the lap start). The other players' cars of a network race are proxies here with no laps
+/// of their own, so their sheet comes from these.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LapEnds {
+    /// race time (ms) at the end of lap 1, 2, ...
+    pub ends: Vec<u32>,
+    pub finished_ms: Option<u32>,
+}
+
+impl LapEnds {
+    /// The server's `LapDone`: taken only as the next lap (they come in order, once).
+    pub fn lap_done(&mut self, lap: u8, ms: u32) {
+        if usize::from(lap) == self.ends.len() + 1 {
+            self.ends.push(ms);
+        }
+    }
+
+    /// The server's `CarFinished`: a finish the server booked without its last `LapDone` (`session.rs`
+    /// `finished`) is that last lap's end.
+    pub fn finished(&mut self, laps: u8, ms: u32) {
+        if self.ends.len() + 1 == usize::from(laps) {
+            self.ends.push(ms);
+        }
+        self.finished_ms = Some(ms);
+    }
+}
+
+/// A car's sheet before the places are worked out, with the race time at the end of each of its laps.
+type Part = (CarSheet, Vec<u32>);
+
 impl RaceSheet {
     pub fn build(race: &Race) -> RaceSheet {
         let progress: Vec<&Progress> = race.racers.iter().map(|r| &r.progress).collect();
@@ -73,28 +104,69 @@ impl RaceSheet {
 
     /// `progress[slot]`; `order` = the finishing order of the slots.
     pub fn from_progress(line: &Centreline, laps: u32, progress: &[&Progress], order: Vec<usize>) -> RaceSheet {
-        let mut cars: Vec<CarSheet> = progress
+        let parts = progress.iter().enumerate().map(|(slot, p)| Self::part_of_progress(line, laps, slot, p)).collect();
+        RaceSheet::assemble(laps, order, parts)
+    }
+
+    /// REMASTER (#553): the sheet of a network race. The own car (`own`) and any slot without server laps come
+    /// from the local `Progress` (with sector times); the others from the server's `net[slot]` laps, whose
+    /// sectors are unknown. `order` = the server's finishing order.
+    pub fn with_net_laps(race: &Race, order: Vec<usize>, net: &[LapEnds], own: Option<usize>) -> RaceSheet {
+        let parts = race
+            .racers
             .iter()
             .enumerate()
-            .map(|(slot, p)| {
-                let mut c = CarSheet { grid: slot as u8 + 1, race_ms: p.finished_ms, out_lap: p.eliminated_ms.map(|_| p.lap), ..CarSheet::default() };
-                let mut start = 0;
-                for lap in 1..=laps {
-                    let Some(end) = lap_end(p, lap).filter(|&e| e >= start) else { break };
-                    c.lap_ms.push(end - start);
-                    c.sector_ms.push(sectors(line, p, lap, start, end));
-                    start = end;
-                }
-                c.best_lap = c.lap_ms.iter().copied().min();
-                c
+            .map(|(slot, r)| match net.get(slot) {
+                Some(n) if Some(slot) != own => Self::part_of_ends(race.laps, slot, n),
+                _ => Self::part_of_progress(&race.line, race.laps, slot, &r.progress),
             })
             .collect();
+        RaceSheet::assemble(race.laps, order, parts)
+    }
+
+    fn part_of_progress(line: &Centreline, laps: u32, slot: usize, p: &Progress) -> Part {
+        let mut c = CarSheet { grid: slot as u8 + 1, race_ms: p.finished_ms, out_lap: p.eliminated_ms.map(|_| p.lap), ..CarSheet::default() };
+        let mut ends = Vec::new();
+        let mut start = 0;
+        for lap in 1..=laps {
+            let Some(end) = lap_end(p, lap).filter(|&e| e >= start) else { break };
+            c.lap_ms.push(end - start);
+            c.sector_ms.push(sectors(line, p, lap, start, end));
+            ends.push(end);
+            start = end;
+        }
+        (c, ends)
+    }
+
+    fn part_of_ends(laps: u32, slot: usize, n: &LapEnds) -> Part {
+        let mut c = CarSheet { grid: slot as u8 + 1, race_ms: n.finished_ms, ..CarSheet::default() };
+        let mut ends = Vec::new();
+        let mut start = 0;
+        for &end in n.ends.iter().take(laps as usize) {
+            if end < start {
+                break;
+            }
+            c.lap_ms.push(end - start);
+            c.sector_ms.push(None);
+            ends.push(end);
+            start = end;
+        }
+        (c, ends)
+    }
+
+    /// Best laps, the place at the end of each lap, laps led and the fastest lap from the cars' lap end times.
+    fn assemble(laps: u32, order: Vec<usize>, parts: Vec<Part>) -> RaceSheet {
+        let (mut cars, ends): (Vec<CarSheet>, Vec<Vec<u32>>) = parts.into_iter().unzip();
+        let end_of = |slot: usize, lap: u32| ends[slot].get(lap as usize - 1).copied();
+        for c in &mut cars {
+            c.best_lap = c.lap_ms.iter().copied().min();
+        }
         // positions: the order the line was crossed in at the end of each lap
         for slot in 0..cars.len() {
             cars[slot].pos_at.push(slot as u8 + 1);
             for lap in 1..=cars[slot].lap_ms.len() as u32 {
-                let mine = lap_end(progress[slot], lap).unwrap_or(u32::MAX);
-                let ahead = (0..cars.len()).filter(|&j| j != slot && lap_end(progress[j], lap).is_some_and(|t| t < mine || t == mine && j < slot)).count();
+                let mine = end_of(slot, lap).unwrap_or(u32::MAX);
+                let ahead = (0..cars.len()).filter(|&j| j != slot && end_of(j, lap).is_some_and(|t| t < mine || t == mine && j < slot)).count();
                 cars[slot].pos_at.push(ahead as u8 + 1);
             }
             cars[slot].led = cars[slot].pos_at[1..].iter().filter(|&&p| p == 1).count() as u8;
@@ -104,7 +176,7 @@ impl RaceSheet {
             .filter_map(|slot| {
                 let best = cars[slot].best_lap?;
                 let lap = cars[slot].lap_ms.iter().position(|&l| l == best)? as u32 + 1;
-                Some((best, lap_end(progress[slot], lap)?, slot))
+                Some((best, end_of(slot, lap)?, slot))
             })
             .min();
         if let Some((_, _, slot)) = fastest {
@@ -212,5 +284,30 @@ mod tests {
         assert_eq!((c.lap_ms.len(), c.sector_ms.len(), c.pos_at.clone()), (2, 2, vec![2, 2, 2]));
         assert_eq!((c.out_lap, c.race_ms, c.led), (Some(3), None, 0));
         assert_eq!(s.cars[0].pos_at, vec![1, 1, 1, 1]);
+    }
+
+    /// REMASTER (#553): a car from the server's lap ends sits in the same places as one from `Progress`, without sectors.
+    #[test]
+    fn net_laps_give_the_same_places_without_sectors() {
+        let line = with_checkpoints();
+        let base = drive(&line, 3, false, false);
+        let slow = scaled(&base, 12, 10);
+        let ends: Vec<u32> = (1..=3).map(|l| lap_end(&slow, l).unwrap()).collect();
+        let net = LapEnds { ends: ends.clone(), finished_ms: slow.finished_ms };
+        let full = RaceSheet::from_progress(&line, 3, &[&base, &slow], vec![0, 1]);
+        let parts = vec![RaceSheet::part_of_progress(&line, 3, 0, &base), RaceSheet::part_of_ends(3, 1, &net)];
+        let s = RaceSheet::assemble(3, vec![0, 1], parts);
+        assert_eq!(s.cars[0], full.cars[0]);
+        let (a, b) = (&s.cars[1], &full.cars[1]);
+        assert_eq!((&a.lap_ms, &a.pos_at, a.led, a.best_lap, a.fastest, a.race_ms), (&b.lap_ms, &b.pos_at, b.led, b.best_lap, b.fastest, b.race_ms));
+        assert_eq!(a.sector_ms, vec![None; 3]);
+        // the laps come in order, once; a finish without its last lap is that lap
+        let mut n = LapEnds::default();
+        for (lap, ms) in [(1, 10), (1, 11), (3, 30), (2, 20)] {
+            n.lap_done(lap, ms);
+        }
+        assert_eq!(n.ends, vec![10, 20]);
+        n.finished(3, 31);
+        assert_eq!((n.ends, n.finished_ms), (vec![10, 20, 31], Some(31)));
     }
 }

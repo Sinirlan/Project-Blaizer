@@ -8,10 +8,12 @@ use std::sync::{Arc, Mutex};
 pub mod music;
 pub mod noise;
 pub mod resample;
+pub mod reverb;
 pub mod tone;
 pub mod wav;
 
 pub use music::{MusicStream, PcmFeed};
+pub use reverb::Env;
 pub use tone::Tone;
 
 /// How the mixer reads a clip between its samples.
@@ -78,12 +80,18 @@ struct Voice {
     /// REMASTER: the voice's tone (`set_tone`); None = not filtered (CLASSIC)
     tone: Option<Tone>,
     eq: tone::Shelves,
+    /// REMASTER (#752): how much of the voice goes to the reverb (`set_send`; 0 = none, every CLASSIC voice)
+    send: f32,
+    /// the send the last block ended on (a change ramps across the next block)
+    send_was: f32,
 }
 
 /// Software mixer. `render` fills interleaved output frames.
 pub struct Mixer {
     voices: Vec<Voice>,
     pub out_rate: u32,
+    /// the output's channel count (#637: the log reports it; `render` gets it from the stream)
+    pub out_channels: u16,
     pub master: f32,
     /// tape speed (#426): every voice's step is multiplied by it (1 = off; the music stream is not affected)
     pub rate: f32,
@@ -92,16 +100,20 @@ pub struct Mixer {
     /// Headless rendering (#490): the music waits for its decoder thread instead of playing silence while it is behind,
     /// so a recording does not depend on thread timing. Off for a sound device, which must never block.
     pub offline: bool,
+    /// REMASTER (#752): the send/return reverb; off (no `Env`) unless `set_env` turns it on
+    reverb: reverb::Reverb,
+    /// the voices' mono send of one block
+    send_buf: Vec<f32>,
 }
 
 impl Mixer {
     pub fn new(out_rate: u32) -> Mixer {
-        Mixer { voices: Vec::new(), out_rate, master: 1.0, rate: 1.0, generations: 0, music: None, offline: false }
+        Mixer { voices: Vec::new(), out_rate, out_channels: 2, master: 1.0, rate: 1.0, generations: 0, music: None, offline: false, reverb: reverb::Reverb::default(), send_buf: Vec::new() }
     }
 
     pub fn play(&mut self, clip: &Clip, p: Params) -> VoiceId {
         self.generations = self.generations.wrapping_add(1);
-        let v = Voice { clip: clip.clone(), pos: 0.0, p, generation: self.generations, alive: true, sm: None, tone: None, eq: tone::Shelves::default() };
+        let v = Voice { clip: clip.clone(), pos: 0.0, p, generation: self.generations, alive: true, sm: None, tone: None, eq: tone::Shelves::default(), send: 0.0, send_was: 0.0 };
         let slot = match self.voices.iter().position(|v| !v.alive) {
             Some(i) => {
                 self.voices[i] = v;
@@ -139,8 +151,29 @@ impl Mixer {
     /// a change while it plays crossfades from the old filter, so it does not click.
     pub fn set_tone(&mut self, id: VoiceId, tone: Option<Tone>) {
         if let Some(v) = self.get(id) {
+            // a filter that was off has run no samples: it starts clean, not from its state of the last time (#648)
+            if v.tone.is_none() && tone.is_some() {
+                v.eq = tone::Shelves::default();
+            }
             v.tone = tone;
         }
+    }
+
+    /// REMASTER (#752): how much of a voice feeds the reverb bus (0 = none, the default). Ramps across the next block.
+    pub fn set_send(&mut self, id: VoiceId, send: f32) {
+        if let Some(v) = self.get(id) {
+            v.send = if send.is_finite() { send.max(0.0) } else { 0.0 };
+        }
+    }
+
+    /// REMASTER (#752): the space the reverb bus plays (None = off: sends are ignored, a playing tail fades out over
+    /// the next block). The parameters ramp across the next block.
+    pub fn set_env(&mut self, env: Option<Env>) {
+        self.reverb.set_env(env);
+    }
+
+    pub fn env(&self) -> Option<Env> {
+        self.reverb.env()
     }
 
     /// Replace the music stream (None stops it).
@@ -172,7 +205,17 @@ impl Mixer {
         out.iter_mut().for_each(|s| *s = 0.0);
         let channels = channels.max(1);
         let frames = out.len() / channels;
+        // REMASTER (#752): with an `Env`, voices with a send add to `send_buf`; without one this costs one branch per voice
+        let wet = self.reverb.accepts();
+        if wet {
+            self.send_buf.clear();
+            self.send_buf.resize(frames, 0.0);
+        }
         for v in self.voices.iter_mut().filter(|v| v.alive) {
+            let (s0, s1) = if wet { (v.send_was, v.send) } else { (0.0, 0.0) };
+            v.send_was = v.send;
+            let sending = s0 > 0.0 || s1 > 0.0;
+            let (mut send, ds) = (s0, (s1 - s0) / frames.max(1) as f32);
             let data = &v.clip.data;
             if data.is_empty() {
                 v.alive = false;
@@ -227,6 +270,10 @@ impl Mixer {
                 };
                 // REMASTER tone after the resampling
                 let s = if v.tone.is_some() { v.eq.process(s) } else { s };
+                if sending {
+                    send += ds;
+                    self.send_buf[f] += s * (gl + gr) * 0.5 * send;
+                }
                 if channels == 1 {
                     out[f] += s * (gl + gr) * std::f32::consts::FRAC_1_SQRT_2;
                 } else {
@@ -238,6 +285,10 @@ impl Mixer {
             if k < 1.0 {
                 v.sm = Some((gl, gr, step));
             }
+        }
+        // the return, ahead of the music (which stays dry); does nothing while no tail plays and nothing was sent
+        if wet || self.reverb.running() {
+            self.reverb.process(wet.then_some(&self.send_buf[..]), out, channels, self.out_rate);
         }
         if let Some(m) = &mut self.music {
             m.mix(out, channels, self.out_rate, self.master, self.offline);
@@ -280,15 +331,16 @@ impl Audio {
         match output::start(device, &self.mixer) {
             Ok(s) => self._stream = Some(s),
             Err(e) => {
-                if let Some(id) = device {
-                    eprintln!("audio: output {id}: {e} (using the system default)");
+                if device.is_some() {
+                    // the output is named by its id, which can be its product name: not logged (#637)
+                    log::warn!(target: "audio", "the output picked on the Sound screen did not start: {e} (using the system default)");
                     self.fallback = Some(e);
                     match output::start(None, &self.mixer) {
                         Ok(s) => self._stream = Some(s),
-                        Err(e) => eprintln!("audio: {e} (continuing without sound)"),
+                        Err(e) => log::error!(target: "audio", "{e} (continuing without sound)"),
                     }
                 } else {
-                    eprintln!("audio: {e} (continuing without sound)");
+                    log::error!(target: "audio", "{e} (continuing without sound)");
                 }
             }
         }
@@ -302,6 +354,11 @@ impl Audio {
     /// A sound device is playing (the mixer's clock runs).
     pub fn has_device(&self) -> bool {
         self._stream.is_some()
+    }
+
+    /// The playing output's sample rate and channel count (#637, the log's header); None without a device.
+    pub fn output_format(&self) -> Option<(u32, u16)> {
+        self.has_device().then(|| self.with(|m| (m.out_rate, m.out_channels)))
     }
 
     /// A mixer with no device (tests, headless screenshots).
@@ -331,6 +388,12 @@ impl Audio {
     pub fn set_tone(&self, id: VoiceId, tone: Option<Tone>) {
         self.with(|m| m.set_tone(id, tone))
     }
+    pub fn set_send(&self, id: VoiceId, send: f32) {
+        self.with(|m| m.set_send(id, send))
+    }
+    pub fn set_env(&self, env: Option<Env>) {
+        self.with(|m| m.set_env(env))
+    }
 }
 
 mod output;
@@ -340,6 +403,122 @@ pub use output::{default_output_name, output_devices, OutputDevice};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #752: a few voices of every kind (linear, sinc, glided, toned, panned, one that ends) on `m`; their ids
+    fn busy_mix(m: &mut Mixer) -> Vec<VoiceId> {
+        let mut seed = 3u32;
+        let data: Vec<f32> = (0..30000)
+            .map(|i| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                0.4 * (i as f32 * 0.071).sin() + 0.1 * ((seed >> 8) as f32 / (1 << 24) as f32 - 0.5)
+            })
+            .collect();
+        let c = |interp, glide| Clip { rate: 22050, data: Arc::new(data.clone()), loop_points: Some((100, 29000)), interp, glide };
+        let mut ids = vec![
+            m.play(&c(Interp::Linear, 0.0), Params { volume: 0.8, pitch: 1.3, pan: -0.4, looping: true }),
+            m.play(&c(Interp::Sinc, 0.02), Params { volume: 0.6, pitch: 0.7, pan: 0.5, looping: true }),
+            m.play(&c(Interp::Linear, 0.0), Params { volume: 1.0, pitch: 2.0, pan: 0.0, looping: false }),
+        ];
+        m.set_tone(ids[1], Some(Tone { low_hz: 250.0, low_db: 3.0, high_hz: 3000.0, high_db: -4.0, low_pass: 2000.0, high_pass: 60.0 }));
+        ids.push(m.play(&clip(5000), Params { volume: 0.3, pan: 1.0, ..Default::default() }));
+        ids
+    }
+
+    /// render `blocks` blocks of 300 frames, changing the voices on the way as a game would
+    fn busy_render(m: &mut Mixer, ids: &[VoiceId], channels: usize, blocks: usize) -> Vec<f32> {
+        let mut all = Vec::new();
+        for b in 0..blocks {
+            m.set(ids[0], Params { volume: 0.8, pitch: 1.3 + b as f32 * 0.01, pan: -0.4, looping: true });
+            m.set(ids[1], Params { volume: 0.6 - b as f32 * 0.02, pitch: 0.7, pan: 0.5, looping: true });
+            let mut out = vec![0.0; 300 * channels];
+            m.render(&mut out, channels);
+            all.extend(out);
+        }
+        all
+    }
+
+    /// #752: no `Env` (whatever the sends), or an `Env` with nothing sent, is the old mixer bit for bit
+    #[test]
+    fn reverb_off_or_unsent_is_bit_identical() {
+        for channels in [1, 2] {
+            let mut dry = Mixer::new(44100);
+            let ids = busy_mix(&mut dry);
+            let want: Vec<u32> = busy_render(&mut dry, &ids, channels, 30).iter().map(|s| s.to_bits()).collect();
+            // sends, no env
+            let mut a = Mixer::new(44100);
+            let ids = busy_mix(&mut a);
+            ids.iter().for_each(|&id| a.set_send(id, 0.7));
+            a.set_env(None);
+            // an env, no sends
+            let mut b = Mixer::new(44100);
+            let ids_b = busy_mix(&mut b);
+            b.set_env(Some(Env { wet: 1.0, late: 1.0, rt60: 2.0, predelay: 0.01, damp_hz: 5000.0, taps: [(0.01, 0.5, 0.5); reverb::TAPS] }));
+            ids_b.iter().for_each(|&id| b.set_send(id, 0.0));
+            for (m, ids, what) in [(&mut a, &ids, "sends without an env"), (&mut b, &ids_b, "an env without sends")] {
+                let got: Vec<u32> = busy_render(m, ids, channels, 30).iter().map(|s| s.to_bits()).collect();
+                assert!(got == want, "{what}, {channels} channel(s): differs");
+            }
+            assert!(!b.reverb.running());
+        }
+    }
+
+    /// #752: a send adds a wet return; turning the env off fades it out, and the mix is dry again bit for bit
+    #[test]
+    fn reverb_send_adds_a_tail_that_goes_with_the_env() {
+        let (mut dry, mut wet) = (Mixer::new(44100), Mixer::new(44100));
+        let (ids, ids_w) = (busy_mix(&mut dry), busy_mix(&mut wet));
+        wet.set_env(Some(Env { wet: 0.5, rt60: 1.0, ..Env::default() }));
+        wet.set_send(ids_w[0], 1.0);
+        let (d, w) = (busy_render(&mut dry, &ids, 2, 20), busy_render(&mut wet, &ids_w, 2, 20));
+        let diff: f32 = d.iter().zip(&w).map(|(a, b)| (a - b).abs()).sum();
+        assert!(diff > 1.0, "the send is heard: {diff}");
+        assert!(wet.reverb.running());
+        wet.set_env(None);
+        busy_render(&mut dry, &ids, 2, 1);
+        busy_render(&mut wet, &ids_w, 2, 1);
+        assert!(!wet.reverb.running());
+        let (d, w) = (busy_render(&mut dry, &ids, 2, 10), busy_render(&mut wet, &ids_w, 2, 10));
+        assert!(d.iter().zip(&w).all(|(a, b)| a.to_bits() == b.to_bits()), "dry again");
+    }
+
+    /// #752: the output's rate changes under a playing reverb (a device switch): it starts over at the new rate
+    #[test]
+    fn reverb_follows_a_rate_change() {
+        let mut m = Mixer::new(44100);
+        let ids = busy_mix(&mut m);
+        m.set_env(Some(Env { wet: 1.0, rt60: 3.0, ..Env::default() }));
+        ids.iter().for_each(|&id| m.set_send(id, 1.0));
+        for rate in [44100, 48000, 96000, 22050] {
+            m.out_rate = rate;
+            let out = busy_render(&mut m, &ids, 2, 10);
+            assert!(out.iter().all(|s| s.is_finite() && s.abs() <= 1.0), "{rate}");
+            assert!(m.reverb.running(), "{rate}");
+        }
+    }
+
+    /// #752: a tone with nothing set passes the voice bit for bit, switched on and kept (the occlusion's clear car)
+    #[test]
+    fn a_flat_tone_is_bit_identical() {
+        let (mut plain, mut flat) = (Mixer::new(44100), Mixer::new(44100));
+        let (ids, ids_f) = (busy_mix(&mut plain), busy_mix(&mut flat));
+        flat.set_tone(ids_f[0], Some(Tone::default()));
+        flat.set_tone(ids_f[2], Some(Tone::default()));
+        let (a, b) = (busy_render(&mut plain, &ids, 2, 20), busy_render(&mut flat, &ids_f, 2, 20));
+        assert!(a.iter().zip(&b).all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
+
+    /// #648: a tone that goes off and on again starts its filter clean (no state of the last time)
+    #[test]
+    fn a_tone_switched_on_again_starts_clean() {
+        let mut m = Mixer::new(100);
+        let id = m.play(&clip(100), Params { looping: true, ..Default::default() });
+        let t = Tone { low_pass: 20.0, ..Default::default() };
+        m.set_tone(id, Some(t));
+        m.render(&mut [0.0; 20], 2);
+        m.set_tone(id, None);
+        m.set_tone(id, Some(t));
+        assert_eq!(format!("{:?}", m.get(id).expect("voice").eq), format!("{:?}", tone::Shelves::default()), "a fresh filter, tuned at its first sample");
+    }
 
     fn clip(n: usize) -> Clip {
         Clip { rate: 100, data: Arc::new((0..n).map(|i| i as f32 / n as f32).collect()), loop_points: None, interp: Interp::Linear, glide: 0.0 }

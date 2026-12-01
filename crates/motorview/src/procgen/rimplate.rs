@@ -224,7 +224,7 @@ const MM: f32 = 1000.0;
 
 /// Fill closed loops even-odd with lyon: (positions, triangles); the loops' own points come
 /// back bit for bit, so the top meets the walls exactly. `None` if lyon fails.
-fn fill(loops: &[&[Vec2]]) -> Option<(Vec<Vec2>, Vec<[u32; 3]>)> {
+pub(crate) fn fill(loops: &[&[Vec2]]) -> Option<(Vec<Vec2>, Vec<[u32; 3]>)> {
     struct Ctor<'a>(&'a [Vec2], &'a [usize]);
     impl FillVertexConstructor<Vec2> for Ctor<'_> {
         fn new_vertex(&mut self, v: FillVertex) -> Vec2 {

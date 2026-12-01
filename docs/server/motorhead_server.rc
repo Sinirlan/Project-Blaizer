@@ -1,0 +1,51 @@
+#!/bin/sh
+#
+# motorhead_server.rc: runs the Motorhead multiplayer server as a system service (FreeBSD, rc.d).
+#
+# Install (the guide, "FreeBSD with rc.d", has the whole list):
+#   program   /usr/local/sbin/motorhead-server
+#   settings  /usr/local/etc/motorhead-server/motorhead-server.cfg
+#   this file /usr/local/etc/rc.d/motorhead_server   (mode 755, without the .rc)
+# then: sysrc motorhead_server_enable=YES && service motorhead_server start
+#
+# The ban list is kept in /var/db/motorhead-server/bans.txt, the one folder the user may write to; the flag on the
+# command line puts it there whatever BanFile says in the settings; the web page's accounts (WebUsers) likewise, in
+# /var/db/motorhead-server/users.txt. The log goes to syslog (/var/log/messages,
+# tag "motorhead-server") and into a file per UTC day, zipped after midnight (#715), in /var/db/motorhead-server/logs. The race archive (RecordDir, off by default) needs a folder the user may write to as well:
+# "RecordDir /var/db/motorhead-server/races" in the settings, or motorhead_server_flags="--record-dir ...".
+
+# PROVIDE: motorhead_server
+# REQUIRE: NETWORKING
+# KEYWORD: shutdown
+
+. /etc/rc.subr
+
+name="motorhead_server"
+rcvar="motorhead_server_enable"
+
+load_rc_config $name
+
+: ${motorhead_server_enable:="NO"}
+: ${motorhead_server_user:="motorhead"}
+: ${motorhead_server_config:="/usr/local/etc/motorhead-server/motorhead-server.cfg"}
+: ${motorhead_server_bans:="/var/db/motorhead-server/bans.txt"}
+: ${motorhead_server_users:="/var/db/motorhead-server/users.txt"}
+: ${motorhead_server_logs:="/var/db/motorhead-server/logs"}
+: ${motorhead_server_flags:=""}
+
+pidfile="/var/run/${name}.pid"
+procname="/usr/local/sbin/motorhead-server"
+command="/usr/sbin/daemon"
+# -r -R 5: a crash starts it again after five seconds (a settings error, exit status 2, would do the same every five
+# seconds: read the log). -P: the pid of the supervisor, which passes the SIGTERM of `service stop` on to the server,
+# and the server tells every player that it is closing. -S -T: stdout and stderr to syslog.
+command_args="-r -R 5 -P ${pidfile} -u ${motorhead_server_user} -S -T motorhead-server ${procname} --config ${motorhead_server_config} --ban-file ${motorhead_server_bans} --web-users ${motorhead_server_users} --log-dir ${motorhead_server_logs} ${motorhead_server_flags}"
+
+start_precmd="motorhead_server_prestart"
+
+motorhead_server_prestart()
+{
+    install -d -o "${motorhead_server_user}" -m 0700 "$(dirname "${motorhead_server_bans}")" "$(dirname "${motorhead_server_users}")"
+}
+
+run_rc_command "$1"

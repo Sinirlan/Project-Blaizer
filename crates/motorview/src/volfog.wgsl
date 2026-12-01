@@ -41,8 +41,10 @@ struct U {
     // x: lamps in use, y, z: cosine of the lamp cone's inner and outer half angle, w: scatter gain
     lamp_n: vec4<f32>,
     // street lamps: (position, range), (rgb, shadow layer)
-    lamps: array<vec4<f32>, 32>,
-    // x: headlights in use, w: scatter gain
+    lamps: array<vec4<f32>, 64>,
+    // each lamp's cone (axis x, axis z, cos inner, cos outer), shader.wgsl `Globals.lamp_aim` (#687)
+    lamp_aim: array<vec4<f32>, 32>,
+    // x: headlights in use, y: 1 = they are traced (#743, volfog_rt.wgsl), z: 1 = the lamps are traced, w: scatter gain
     spot_n: vec4<f32>,
     // car headlights: (position, range), (rgb, 0), (beam axis, 0), (up, 0)
     spots: array<vec4<f32>, 128>,
@@ -57,8 +59,23 @@ struct U {
     // REMASTER clouds (#470): shader.wgsl `Globals.clouds` / `cloud_n`
     clouds: array<vec4<f32>, 64>,
     cloud_n: vec4<f32>,
+    // REMASTER Dynamic sky light (#439 phase 3): shader.wgsl `Globals.sky_shade` (the cloud shadow map's place)
+    sky_shade: array<vec4<f32>, 2>,
 }
 @group(0) @binding(0) var<uniform> u: U;
+// the cloud shadow map (render.rs `Gpu::cloud_shade`): the inject pass samples it with binding 12, the apply pass
+// with binding 3
+@group(0) @binding(11) var cloud_shade: texture_2d<f32>;
+
+// shader.wgsl `cloud_sun` over `u`: what the clouds let through of the sun at `p`, 1 outside the map
+fn cloud_vis(p: vec3<f32>, sm: sampler) -> f32 {
+    let q = p.xz + u.sky_shade[1].xy * (p.y - u.sky_shade[0].w);
+    let uv = (q - u.sky_shade[0].xy) * u.sky_shade[0].z;
+    if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))) {
+        return 1.0;
+    }
+    return textureSampleLevel(cloud_shade, sm, uv, 0.0).r;
+}
 
 const GAMMA: f32 = 2.2;
 
@@ -144,10 +161,24 @@ fn headlight(x: f32, y: f32) -> f32 {
     return (0.5 * pool + 0.8 * hot) * cut;
 }
 
+// REMASTER fog-only beam core (#755) [design choice]: a narrow round shaft per headlight on top of the surfaces' wide flat
+// cookie (`headlight`), so two distinct straight beams show in the fog. volfog_rt.wgsl `fl_beam_core` is its copy.
+const FOG_BEAM_GAIN: f32 = 3.0;
+const FOG_BEAM_W: f32 = 0.02;
+const FOG_BEAM_TILT: f32 = -0.02;
+fn beam_core(x: f32, y: f32) -> f32 {
+    let yc = y - FOG_BEAM_TILT;
+    return FOG_BEAM_GAIN * exp(-(x * x + yc * yc) / (2.0 * FOG_BEAM_W * FOG_BEAM_W));
+}
+
 // ---- inject ----------------------------------------------------------------------------------
 @group(0) @binding(5) var out_scatter: texture_storage_3d<rgba16float, write>;
 @group(0) @binding(9) var shaft_map: texture_depth_2d;
 @group(0) @binding(10) var shaft_samp: sampler_comparison;
+@group(0) @binding(12) var cloud_samp: sampler;
+// REMASTER traced fog lights (#743): the lamps' and the headlights' in-scatter with their shadows (volfog_rt.wgsl
+// `cs_fog_lights`), read in the place of the loops below that `spot_n.y` / `spot_n.z` switch off
+@group(0) @binding(13) var fog_lights: texture_3d<f32>;
 
 // how much of the sun reaches `p` (1 = all): one bilinear compare tap of the fog shadow map (the temporal filter
 // smooths the rest), lit outside the map and fading in over its edge
@@ -176,26 +207,35 @@ fn cs_inject(@builtin(global_invocation_id) id: vec3<u32>) {
     let zm = slice_z(f32(id.z) + u.jit.z);
     let p = u.cam.xyz + dir * zm * per_z;
     let rho = u.fog2.x * exp(clamp(-(p.y - u.fog2.y) * u.fog2.z, -20.0, 4.0));
-    // the street lamps' downward cones, unshadowed (the lamp atlas holds the cars only)
+    // the street lamps' downward cones, unshadowed (the lamp atlas holds the cars only; traced: volfog_rt.wgsl, #743)
     var scatter = fog_colour(dir);
     if (u.shaft.x > 0.5) {
         // sun shafts: in the sun's shadow the haze loses the glow and `shaft.z` of its own light
         let vis = shaft_vis(p);
         scatter = u.fog4.rgb * (1.0 - u.shaft.z * (1.0 - vis)) + (scatter - u.fog4.rgb) * vis;
     }
-    let lamp_count = u32(u.lamp_n.x + 0.5);
+    if (u.sky_shade[0].z > 0.0) {
+        // REMASTER Dynamic sky (#439 phase 3): the clouds' shadow, as the sun shafts' (lit fog under the gaps)
+        let cv = cloud_vis(p, cloud_samp);
+        scatter = u.fog4.rgb * (1.0 - u.shaft.z * (1.0 - cv)) + (scatter - u.fog4.rgb) * cv;
+    }
+    // (none when they are traced, #743)
+    let lamp_count = select(u32(u.lamp_n.x + 0.5), 0u, u.spot_n.z > 0.5);
     for (var i = 0u; i < lamp_count; i++) {
         let a = u.lamps[2u * i];
         let d = p - a.xyz;
         let dist = length(d);
         if (dist < a.w && dist > 1e-3) {
-            let cone = smoothstep(u.lamp_n.z, u.lamp_n.y, -d.y / dist);
+            // the lamp's own cone (#687): the axis rebuilt as shader.wgsl `lamp_axis`
+            let b = u.lamp_aim[i];
+            let axis = vec3<f32>(b.x, -sqrt(max(1.0 - b.x * b.x - b.y * b.y, 0.0)), b.y);
+            let cone = smoothstep(b.w, b.z, dot(d / dist, axis));
             let f = 1.0 - dist / a.w;
             scatter += lin3(u.lamps[2u * i + 1u].rgb) * cone * f * f * u.lamp_n.w;
         }
     }
-    // the car headlights: the surfaces' low-beam cookie, unshadowed like the lamp cones [APPROX]
-    let head_count = u32(u.spot_n.x + 0.5);
+    // the car headlights: the surfaces' low-beam cookie, unshadowed like the lamp cones [APPROX] (traced with RT shadows, #743)
+    let head_count = select(u32(u.spot_n.x + 0.5), 0u, u.spot_n.y > 0.5);
     for (var i = 0u; i < head_count; i++) {
         let a = u.spots[4u * i];
         let d = p - a.xyz;
@@ -209,9 +249,12 @@ fn cs_inject(@builtin(global_invocation_id) id: vec3<u32>) {
                 let x = dot(l, cross(axis, up)) / z;
                 let y = dot(l, up) / z;
                 let f = 1.0 - dist / a.w;
-                scatter += lin3(u.spots[4u * i + 1u].rgb) * headlight(x, y) * f * f * u.spot_n.w;
+                scatter += lin3(u.spots[4u * i + 1u].rgb) * (headlight(x, y) + beam_core(x, y)) * f * f * u.spot_n.w;
             }
         }
+    }
+    if (u.spot_n.y > 0.5 || u.spot_n.z > 0.5) {
+        scatter += textureLoad(fog_lights, id, 0).rgb;
     }
     textureStore(out_scatter, id, vec4<f32>(scatter, rho * per_z));
 }
@@ -294,7 +337,7 @@ fn fs_apply(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     if (d >= 1.0) {
         // the sky: fogged by direction (shader.wgsl fog_sky skips it in a volumetric view)
         let f = with_clouds(fog_sky_amount(dir), dir, 1e7);
-        return vec4<f32>(fog_colour(dir) * f, 1.0 - f);
+        return vec4<f32>(apply_colour(dir) * f, 1.0 - f);
     }
     let z = u.proj.z * u.proj.w / (u.proj.w - d * (u.proj.w - u.proj.z));
     let dist = length(vec3<f32>((ndc.x - u.scr.z) * z / u.proj.x, (ndc.y - u.scr.w) * z / u.proj.y, z));
@@ -306,5 +349,14 @@ fn fs_apply(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     let v = mix(near, tex, clamp(w, 0.0, 1.0));
     // the distance ramp (and the clip guard) behind the volume: scene * T * (1 - f) + S * (1 - f) + colour * f
     let f = with_clouds(fog_dist(dist), dir, dist);
-    return vec4<f32>(v.rgb * (1.0 - f) + fog_colour(dir) * f, v.a * (1.0 - f));
+    return vec4<f32>(v.rgb * (1.0 - f) + apply_colour(dir) * f, v.a * (1.0 - f));
+}
+
+// the fog colour behind the volume: its sun glow as dim as the clouds make the sun at the camera (#439 phase 3)
+fn apply_colour(dir: vec3<f32>) -> vec3<f32> {
+    let c = fog_colour(dir);
+    if (u.sky_shade[0].z > 0.0) {
+        return u.fog4.rgb + (c - u.fog4.rgb) * cloud_vis(u.cam.xyz, samp);
+    }
+    return c;
 }

@@ -24,11 +24,12 @@ pub fn pose(s: &CarState, ms: f64, roll: f32, ride: f32) -> GhostPose {
 /// The pack side (`0x40b9d0`): a live car as a car block. `brake` is this frame's brake input.
 /// The spark slots A / B (`P+0x168/0x16c` SparkAnimID bit, `P+0x178/0x17c` strength, `P+0x188/0x18c`
 /// hull point) come from `Car::world_hits`, bit 9 is the overrun, bit 10 the pedal above 0 (0x40bd8c..0x40bdb0)
-/// [O]. Stay 0: bit 1 (the horn key, we have no horn) and the front tyre effects (the original has no slot) [O].
+/// [O]; bit 1 is the horn key (`P+0xb4`, `Car::horn`, #560). Stay 0: the front tyre effects (the original has no slot) [O].
 pub fn car_state(car: &Car, brake: f32, materials: &[Material]) -> CarState {
     let ride = car.p.ride_height();
     let at = |i: usize| car.wheel_contact[i];
     let flags = (brake > 0.15) as u16
+        | (car.horn as u16) << 1
         | (car.sliding as u16) << 2
         | (car.wheelspin as u16) << 3
         | (car.brake_locked as u16) << 4
@@ -85,17 +86,34 @@ pub fn spark_hits(s: &CarState, materials: &[Material]) -> [Option<WorldHit>; 2]
 pub fn drive_remote(r: &mut Racer, s: &CarState, dt: f32, materials: &[Material]) {
     let ride = r.car.p.ride_height();
     let p = pose(s, 0.0, 0.0, ride);
+    let step = p.pos - r.car.pos;
+    let vel = if dt > 1e-4 && step.length() < 5.0 { p.rot.transpose() * (step / dt) } else { Vec3::ZERO };
+    apply_remote(r, s, p.pos, p.rot, vel, materials);
+}
+
+/// Pose a network car (#7) from `NetCar::pose_at`: the pose is extrapolated and blended, so the speed is the sample's,
+/// not the pose delta's. The angular velocity is set too (`body::car_pair` trades impulses with it), and the hull points
+/// follow the owner's wheel contacts (the roof points), as its own step would set them.
+pub fn drive_net(r: &mut Racer, p: &crate::netcar::NetPose, materials: &[Material]) {
+    let to_body = p.rot.transpose();
+    apply_remote(r, &p.state, p.pos, p.rot, to_body * p.vel, materials);
+    r.car.ang = to_body * p.ang;
+    r.car.refresh_hull();
+}
+
+/// The shared part of `drive_remote` / `drive_net`: pose, body-frame speed and the block's state.
+fn apply_remote(r: &mut Racer, s: &CarState, pos: Vec3, rot: Mat3, vel: Vec3, materials: &[Material]) {
     let car = &mut r.car;
-    let step = p.pos - car.pos;
-    car.vel = if dt > 1e-4 && step.length() < 5.0 { p.rot.transpose() * (step / dt) } else { Vec3::ZERO };
-    car.pos = p.pos;
-    car.rot = p.rot;
+    car.vel = vel;
+    car.pos = pos;
+    car.rot = rot;
     car.wheel_ext = s.spring;
     car.steer_smooth = s.steer;
     car.rpm = s.rpm;
     car.gear = s.gear as usize;
     car.slide = s.slide;
     car.wheel_spin = s.aux;
+    car.horn = s.flags & 2 != 0;
     car.sliding = s.flags & 4 != 0;
     car.wheelspin = s.flags & 8 != 0;
     car.brake_locked = s.flags & 16 != 0;
@@ -184,6 +202,73 @@ impl DemoRecorder {
     }
 }
 
+/// A recorded network race as an `.MDE` (#412, design choice): the cars' own states, which arrive on their owners'
+/// clocks, put onto the recorder's 62.5 ms clock. `cars[k]` holds the samples of the k-th active header entry, in the
+/// order of their clocks (`NetSample::clock_ms`, -6000 at the "3"). `.MDE` ms = `GO_MS` + the sample clock.
+///
+/// Between the two samples around a record: position, springs, steering, wheel spin, rpm, slide and the tyre-effect
+/// strengths are lerped (`CarState::lerp`), the rotation is slerped; gear, flags, surfaces, spark bits and hull points
+/// come from the earlier sample (as the original's playback takes them, 0x41cd18). A respawn, or a step that its
+/// velocities do not explain by `SNAP_M` or more, is not interpolated: the earlier sample holds until the later one.
+/// Before a car's first sample it stands on that one, after its last (a player who left) on the last. The records run
+/// to the last sample of any car.
+pub fn mde_from_net(header: Header, cars: &[Vec<crate::netcar::NetSample>]) -> Mde {
+    let mut mde = Mde::new(header);
+    let slots = mde.header.active_slots();
+    let mask = slots.iter().fold(0u32, |m, &s| m | 1 << s);
+    let end = cars.iter().filter_map(|c| c.last()).map(|s| s.clock_ms).fold(f64::NEG_INFINITY, f64::max);
+    if cars.len() != slots.len() || !end.is_finite() {
+        return mde;
+    }
+    let t0 = -GO_MS;
+    // per car, the index of the sample at or before the record's time
+    let mut at = vec![0usize; cars.len()];
+    let mut k = 0u32;
+    loop {
+        let ms = f64::from(k) * RECORD_MS;
+        let t = t0 + ms;
+        if t > end {
+            break;
+        }
+        let states = cars.iter().zip(&mut at).map(|(c, i)| net_state(c, i, t)).collect();
+        mde.records.push(Record { mask, ms: (ms.round() as u32).max(1), cars: states });
+        k += 1;
+    }
+    mde
+}
+
+/// One car's block at the sample clock `t`; `i` is where the search for the sample before `t` goes on (`t` only grows).
+fn net_state(c: &[crate::netcar::NetSample], i: &mut usize, t: f64) -> CarState {
+    let Some(first) = c.first() else { return CarState::default() };
+    while *i + 1 < c.len() && c[*i + 1].clock_ms <= t {
+        *i += 1;
+    }
+    let a = &c[*i];
+    let Some(b) = c.get(*i + 1).filter(|_| t >= first.clock_ms) else { return a.state };
+    let span = b.clock_ms - a.clock_ms;
+    // the step not explained by the motion (mean velocity over the span) is a teleport
+    let miss = (Vec3::from(b.state.pos) - Vec3::from(a.state.pos) - (a.vel + b.vel) * 0.5 * (span / 1000.0) as f32).length();
+    if a.respawns != b.respawns || miss >= crate::netcar::SNAP_M || span <= 0.0 {
+        return a.state;
+    }
+    let f = ((t - a.clock_ms) / span).clamp(0.0, 1.0) as f32;
+    let mut s = a.state.lerp(&b.state, f);
+    s.angles = mde::angles_from_matrix(mat_array(quat_of(&a.state).slerp(quat_of(&b.state), f)));
+    s
+}
+
+fn quat_of(s: &CarState) -> glam::Quat {
+    let m = s.matrix();
+    glam::Quat::from_mat3(&Mat3::from_cols(Vec3::new(m[0], m[1], m[2]), Vec3::new(m[3], m[4], m[5]), Vec3::new(m[6], m[7], m[8]))).normalize()
+}
+
+/// A rotation in the layout of `CarState::matrix`.
+fn mat_array(q: glam::Quat) -> [f32; 9] {
+    let m = Mat3::from_quat(q);
+    let cols = [m.x_axis, m.y_axis, m.z_axis];
+    std::array::from_fn(|i| cols[i / 3][i % 3])
+}
+
 /// Distance each car block rolled up to every record (m, along the body's forward axis): the wheels'
 /// turn at record `i` is `roll[k][i] / radius`. One vector per car block.
 pub fn rolls(mde: &Mde) -> Vec<Vec<f32>> {
@@ -249,6 +334,88 @@ mod tests {
         assert_eq!(h[1], None, "a clear bit leaves the slot empty");
         // no material throws sparks: nothing to show
         assert_eq!(spark_hits(&s, &[Material::default()]), [None, None]);
+    }
+
+    fn net_header(n: usize) -> Header {
+        let mut cars: [mde::CarInfo; mde::CAR_ENTRIES] = Default::default();
+        for c in cars.iter_mut().take(n) {
+            c.active = true;
+        }
+        Header::new("T", 1, false, 0, cars)
+    }
+
+    /// A sample at clock `t` (ms): x moves at `vx` m/s, yaw as given.
+    fn ns(t: f64, x: f32, vx: f32, yaw: f32) -> crate::netcar::NetSample {
+        let state = CarState { pos: [x, 0.0, 0.0], angles: [0.0, yaw.rem_euclid(std::f32::consts::TAU), 0.0], steer: t as f32 / 1000.0, gear: 2, ..Default::default() };
+        crate::netcar::NetSample { state, vel: Vec3::new(vx, 0.0, 0.0), clock_ms: t, ..Default::default() }
+    }
+
+    /// A straight run at 10 m/s sampled every 66 ms: every record is on the line, the clock maps to `.MDE` ms.
+    #[test]
+    fn net_straight_run() {
+        let car: Vec<_> = (0..=100).map(|i| ns(-6000.0 + 66.0 * i as f64, 10.0 * 0.066 * i as f32, 10.0, 0.0)).collect();
+        let mde = mde_from_net(net_header(1), &[car]);
+        assert_eq!(mde.records[0].ms, 1);
+        assert_eq!(mde.records[1].ms, 63);
+        assert_eq!(mde.records[2].ms, 125);
+        let last = mde.records.last().unwrap();
+        assert!(f64::from(last.ms) <= 6.6 * 1000.0 && f64::from(last.ms) > 6600.0 - 63.0, "{}", last.ms);
+        for r in &mde.records {
+            let t = f64::from(r.ms);
+            let want = 10.0 * (t / 1000.0) as f32;
+            // the 62.5 ms grid is rounded to whole ms in the file
+            assert!((r.cars[0].pos[0] - want).abs() < 0.02, "{t}: {} vs {want}", r.cars[0].pos[0]);
+            assert_eq!(r.cars[0].gear, 2);
+            assert_eq!(r.mask, 1);
+        }
+    }
+
+    /// A yaw that crosses 0 / 2π is turned the short way round.
+    #[test]
+    fn net_turn_across_pi() {
+        let tau = std::f32::consts::TAU;
+        let car = vec![ns(-6000.0, 0.0, 0.0, tau - 0.2), ns(-5900.0, 0.0, 0.0, 0.2)];
+        let mde = mde_from_net(net_header(1), &[car]);
+        let r = &mde.records[1];
+        // 62.5 of 100 ms: yaw -0.2 + 0.4 * 0.625 = 0.05
+        let yaw = r.cars[0].angles[1];
+        let d = (yaw - 0.05 + std::f32::consts::PI).rem_euclid(tau) - std::f32::consts::PI;
+        assert!(d.abs() < 2e-3, "yaw {yaw}");
+        assert_eq!(r.cars[0].angles[0], 0.0);
+    }
+
+    /// A respawn is a jump: the earlier sample holds until the later one, which is not blended in.
+    #[test]
+    fn net_respawn_holds() {
+        let mut b = ns(-5850.0, 500.0, 0.0, 0.0);
+        b.respawns = 1;
+        let car = vec![ns(-6000.0, 0.0, 0.0, 0.0), b];
+        let mde = mde_from_net(net_header(1), &[car]);
+        // records at -6000, -5937.5, -5875: all before the later sample
+        assert!(mde.records.iter().all(|r| r.cars[0].pos[0] == 0.0 || r.cars[0].pos[0] == 500.0), "{:?}", mde.records.iter().map(|r| r.cars[0].pos[0]).collect::<Vec<_>>());
+        assert_eq!(mde.records[2].cars[0].pos[0], 0.0);
+        // a jump with no respawn, which the velocities do not explain, is the same
+        let car = vec![ns(-6000.0, 0.0, 10.0, 0.0), ns(-5850.0, 500.0, 10.0, 0.0)];
+        assert_eq!(mde_from_net(net_header(1), &[car]).records[1].cars[0].pos[0], 0.0);
+        // a fast car (100 m/s) over a 66 ms gap is not one
+        let car = vec![ns(-6000.0, 0.0, 100.0, 0.0), ns(-5934.0, 6.6, 100.0, 0.0)];
+        assert!(mde_from_net(net_header(1), &[car]).records[1].cars[0].pos[0] > 6.0);
+    }
+
+    /// A car whose player left stands on its last state; the records run to the longest car.
+    #[test]
+    fn net_car_leaves_early() {
+        let short: Vec<_> = (0..=10).map(|i| ns(-6000.0 + 100.0 * i as f64, i as f32, 10.0, 0.0)).collect();
+        let long: Vec<_> = (0..=40).map(|i| ns(-6000.0 + 100.0 * i as f64, i as f32, 10.0, 0.0)).collect();
+        let mde = mde_from_net(net_header(2), &[short, long]);
+        let last = mde.records.last().unwrap();
+        assert!(last.ms > 3900, "{}", last.ms);
+        assert_eq!(last.cars[0].pos[0], 10.0);
+        assert!(last.cars[1].pos[0] > 39.0);
+        assert_eq!(mde.records[0].mask, 3);
+        // and the file holds it
+        let back = Mde::parse(&mde.to_bytes()).unwrap();
+        assert_eq!((back.records.len(), back.header.count), (mde.records.len(), 2));
     }
 
     #[test]

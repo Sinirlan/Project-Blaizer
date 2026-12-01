@@ -33,9 +33,9 @@ pub fn load_overrides() {
             l.unknown.push(format!("{f}::{n} {v}"));
         }
     }
-    println!("tune: {} tuning override(s) active from {}", l.applied, p.display());
+    log::info!(target: "data", "tune: {} tuning override(s) active from {}", l.applied, p.display());
     for u in l.unknown {
-        println!("tune: not applied (no such tunable here, or a bad value): {u}");
+        log::warn!(target: "data", "tune: not applied (no such tunable here, or a bad value): {u}");
     }
 }
 

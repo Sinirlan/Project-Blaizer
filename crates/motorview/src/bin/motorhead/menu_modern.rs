@@ -15,6 +15,7 @@ use motorview::race_audio::EngineSound;
 use motorview::ui::FontStyle;
 use motorview::ui_font::{self, HudFont};
 use motorview::ui_vector::{self as vec, Ends, Mesh};
+use ui_runs::RunKey;
 use std::f32::consts::{FRAC_PI_2, TAU};
 
 #[path = "menu_modern/car.rs"]
@@ -24,12 +25,45 @@ mod loading;
 pub(crate) use loading::LoadFacts;
 #[path = "menu_modern/pause_settings.rs"]
 mod pause_settings;
+// REMASTER point-and-click in the Glass menus (#557)
+#[path = "menu_modern/menu_hits.rs"]
+pub(crate) mod menu_hits;
+// REMASTER #571 phase 4: cached vertex runs of the Glass helpers that read no clock
+#[path = "menu_modern/ui_runs.rs"]
+pub(crate) mod ui_runs;
 // REMASTER HUD layout editor (#542)
 #[path = "menu_modern/hud_edit.rs"]
 mod hud_edit;
 pub(crate) use hud_edit::HudEdit;
 #[path = "menu_modern/personal.rs"]
 mod personal;
+// REMASTER Multi page (#7 phase 5): the lobby's entry page
+#[path = "menu_modern/multi.rs"]
+mod multi;
+#[path = "menu_modern/multi_draw.rs"]
+mod multi_draw;
+// #621 its saved servers (the Classic address book as the INTERNET tab's SERVERS card)
+#[path = "menu_modern/multi_servers.rs"]
+mod multi_servers;
+#[path = "menu_modern/multi_servers_draw.rs"]
+mod multi_servers_draw;
+// its room (part b)
+#[path = "menu_modern/multi_room.rs"]
+mod multi_room;
+#[path = "menu_modern/multi_room_draw.rs"]
+mod multi_room_draw;
+// #578 the weekly challenge's card and room (phase 6b)
+#[path = "menu_modern/weekly.rs"]
+mod weekly;
+#[path = "menu_modern/weekly_draw.rs"]
+mod weekly_draw;
+// CLASSIC Multi page (#7 phase 8): the original's own lobby states, drawn from MENU.SPR; here beside the Remaster
+// page whose connection logic it shares
+#[path = "menu_modern/multi_classic.rs"]
+mod multi_classic;
+pub(crate) use multi::{is_password, FieldKind, MultiUi, EDIT_FIRST, EDIT_LAST};
+pub(crate) use multi_classic::classic_owns;
+pub(crate) use multi_room::{digit_of, ChatLine};
 pub(crate) use personal::PaintPick;
 #[path = "menu_modern/requester.rs"]
 mod requester;
@@ -41,6 +75,8 @@ mod results_laps;
 mod results_league;
 #[path = "menu_modern/results_records.rs"]
 mod results_records;
+#[path = "menu_modern/results_weekly.rs"]
+mod results_weekly;
 #[path = "menu_modern/league_load.rs"]
 mod league_load;
 #[path = "menu_modern/league_table.rs"]
@@ -62,7 +98,7 @@ mod sound_songs;
 #[path = "menu_modern/table.rs"]
 mod table;
 pub(crate) use rankings::RankSlot;
-pub(crate) use requester::Ask;
+pub(crate) use requester::{Ask, LeaveAs};
 
 const ORANGE_HI: [f32; 4] = [1.0, 0.52, 0.12, 1.0];
 const LABEL_SEL: [f32; 4] = [0.78, 0.95, 1.0, 1.0];
@@ -184,11 +220,6 @@ impl Game {
         let canvas = Canvas::hud(size);
         let px = 1.0 / canvas.transform(size).0;
         let d = Glass::new(&canvas, px);
-        // Options' fifth item is the difficulty, shown with its value (Enter cycles it)
-        let difficulty = format!(
-            "DIFFICULTY: {}",
-            difficulty_name(self.settings.difficulty).to_uppercase()
-        );
         // title, header line, the plate's screen name, the strip's tag, the items, the summary
         let (title, header, name, tag, labels, info) = match self.screen {
             Screen::Single => (
@@ -208,7 +239,7 @@ impl Game {
                 "OPTIONS // SYSTEM DIAL 3C",
                 "OPTIONS",
                 "",
-                dial_labels(["PERSONAL", "GRAPHICS", "CONTROLS", "SOUND", &difficulty]),
+                dial_labels(["PERSONAL", "GRAPHICS", "CONTROLS", "SOUND", "DIFFICULTY"]),
                 None,
             ),
             Screen::League => (
@@ -260,28 +291,41 @@ impl Game {
         out
     }
 
-    /// The selected car as a slowly swaying hologram behind the dial (the garage scene's
-    /// meshes, `Frame::hologram`); none until the scene is loaded.
+    /// The selected car as a hologram behind the dial: driving its lap, or parked and slowly swaying (the menu
+    /// scene's meshes, `Frame::hologram`); none until the scene is loaded.
     fn hologram(&self, size: (u32, u32), panel: Option<(f32, f32, f32, f32)>, cards: &[(f32, f32, f32, f32, f32)]) -> Vec<Layer> {
         self.hologram_dial(size, panel, cards, None)
     }
 
     /// `hologram` with the Glass dial's face (canvas px: centre, radius) frosted next to the cards.
     fn hologram_dial(&self, size: (u32, u32), panel: Option<(f32, f32, f32, f32)>, cards: &[(f32, f32, f32, f32, f32)], dial: Option<([f32; 2], f32)>) -> Vec<Layer> {
-        // the planar tracking camera round the driving car, or the parked garage car (fallback)
-        let (spot, dir, cars, road, a, height) = match (&self.menu_drive, self.loaded) {
-            (Some(d), Loaded::MenuDrive) => {
+        // the planar tracking camera round the driving car; the parked car behind the Car and Personal screens' cards
+        // (by the screen, not by what is loaded: #571), and everywhere when there is no drive (no NeoCity)
+        let parked = matches!(self.screen, Screen::Car | Screen::Personal);
+        // #571 the menu scene holds every car; nothing until it is up (the GPU may still hold a race's scene). #666 the
+        // first scene holds the selected car alone: enough for a hologram screen drawing that car
+        let drawn = match &self.menu_drive {
+            Some(d) if !parked => d.car,
+            _ => self.settings.car,
+        };
+        if !(self.loaded == Loaded::Menu || (self.loaded == Loaded::MenuFirst(drawn) && !parked)) {
+            return Vec::new();
+        }
+        let (spot, dir, cars, road, a, height) = match &self.menu_drive {
+            Some(d) if !parked => {
+                // the drive's one racer is car `d.car` of the scene
+                let cars = d.sess.models().into_iter().map(|(mesh, m)| (mesh + d.car * CAR_MESHES, m)).collect();
                 // the angle off the car's nose drifts round it (one turn per HOLO_ORBIT_PERIOD)
-                (d.pos, d.dir, d.sess.models(), HOLO_ROAD_FADE, HOLO_ANGLE + TAU * self.clock / HOLO_ORBIT_PERIOD, HOLO_DRIVE_HEIGHT)
+                (d.pos, d.dir, cars, HOLO_ROAD_FADE, HOLO_ANGLE + TAU * self.clock / HOLO_ORBIT_PERIOD, HOLO_DRIVE_HEIGHT)
             }
-            (_, Loaded::Garage) => {
+            _ if parked || self.drive_failed => {
                 let (spot, dir) = self.spot;
                 let k = self.settings.car;
                 // car meshes face +z in game space, i.e. -z in view space
                 let yaw_car = (-dir.x).atan2(-dir.z);
                 let model = Mat4::from_translation(spot) * Mat4::from_mat3(Mat3::from_rotation_y(yaw_car));
                 let mut cars = vec![(k * CAR_MESHES, model)];
-                if let Some((hubs, _)) = self.garage_wheels.get(k) {
+                if let Some(((hubs, _), _)) = self.car_wheels(k) {
                     cars.extend(hubs.iter().enumerate().map(|(w, h)| (k * CAR_MESHES + 1 + w, model * Mat4::from_translation(*h))));
                 }
                 (spot, dir, cars, 0.0, HOLO_ANGLE + 0.08 * (self.clock * 0.3).sin(), HOLO_HEIGHT)
@@ -477,6 +521,13 @@ impl Game {
             (Device::Keyboard, hud_edit::KIND_SNAP) => ('\u{FF27}', CYAN_G),
             (Device::Xbox, 17) => ('\u{21D1}', YELLOW),
             (Device::PlayStation, 17) => ('\u{21E1}', [0.4, 0.85, 0.6, 1.0]),
+            // kind 25: the layout editor's OPTIONS: the O cap (keyboard only; a pad's View button is named in words)
+            (Device::Keyboard, hud_edit::KIND_OPTIONS) => ('\u{FF2F}', CYAN_G),
+            // kinds 20..22: the T, 0 and 9 caps of the room's chat hints (#7)
+            (Device::Keyboard, multi_room_draw::KIND_T) => ('\u{FF34}', CYAN_G),
+            (Device::Keyboard, multi_room_draw::KIND_0) => ('\u{FF10}', CYAN_G),
+            (Device::Keyboard, multi_room_draw::KIND_9) => ('\u{FF19}', CYAN_G),
+            (Device::Keyboard, multi_room_draw::KIND_K) => ('\u{FF2B}', CYAN_G),
             (Device::Keyboard, _) => ('\u{FF32}', CYAN_G),
             (Device::Xbox, 0) => ('\u{227A}', CYAN_G),
             (Device::Xbox, 1) => ('\u{227C}', CYAN_G),
@@ -550,8 +601,8 @@ impl Game {
     }
 
     /// REMASTER Graphics screen in the Glass HUD (#304 phase 1): the pause tab's rows card and info
-    /// card (`pause_settings`) under the screen's title and plate, Display / Detail as page tabs
-    /// over the list, the hologram blurred behind the cards.
+    /// card (`pause_settings`) under the screen's title and plate, the sub-page bar in the rows card (#717), the
+    /// hologram blurred behind the cards.
     pub(super) fn graphics_modern(&self, size: (u32, u32)) -> Vec<Layer> {
         let canvas = Canvas::hud(size);
         let px = 1.0 / canvas.transform(size).0;
@@ -561,8 +612,6 @@ impl Game {
         let front = self.ui_in(Batch::sharp_text(&self.assets, canvas, 1.0), |g, b| {
             let pulse = 0.5 - 0.5 * (g.t * TAU / 1.1).cos();
             Self::glass_options_frame(b, d, g.t, "graphics", "OPTIONS // GRAPHICS", "88-137:62", "GRAPHICSCREEN", "187-C-62");
-            let names: Vec<&str> = MODERN_GFX_PAGES.iter().map(|p| p.0).collect();
-            g.glass_page_tabs(b, d, &names, g.gfx.map_or(0, |e| e.page));
             g.settings_screen_body(b, d, pulse);
         });
         let mut out = vec![back];
@@ -587,36 +636,6 @@ impl Game {
         Self::glass_title(b, d, title, code);
         Self::glass_plate(b, d, (d.r(1021.0), d.t(GLASS_PLATE_TOP), d.d(234.0), d.d(119.0)), plate_code, plate_name);
         Self::glass_version(b, d);
-    }
-
-    /// The page tabs over a settings list (concept A's `.subtab`): the shoulder keys at the ends, the
-    /// names between, the current one white with a glowing orange underline [design choice: the
-    /// pause mockup has no pages inside a tab].
-    fn glass_page_tabs(&self, b: &mut Batch, d: Glass, names: &[&str], page: usize) {
-        let mid = d.y(192.0);
-        let mut x = d.x(62.0);
-        let mut m = Mesh::default();
-        let mut runs = Vec::new();
-        x += d.d(26.0 + 16.0);
-        for (i, name) in names.iter().enumerate() {
-            let on = i == page;
-            let st = d.font(HudFont::Glass, 18.0, 1.0, hex(if on { 0xffffff } else { G_DIM }, 1.0));
-            let name = name.to_uppercase();
-            let w = b.font_width(HudFont::Glass, &name, &st) - st.tracking;
-            if on {
-                let line = vec::rounded_rect(x, mid + d.d(14.0), w, d.d(2.0), d.d(1.0));
-                m.halo(&line, d.d(8.0), hex(G_ORANGE, 0.5));
-                m.fill(&line, hex(G_ORANGE, 1.0), d.px);
-            }
-            runs.push((name, x, st));
-            x += w + d.d(28.0);
-        }
-        b.mesh(&m);
-        for (name, x, st) in &runs {
-            b.font_text(HudFont::Glass, name, *x, d.cap_top(HudFont::Glass, 18.0, mid - d.d(14.0), Some(28.0)), st);
-        }
-        self.glass_shoulder(b, d, [d.x(62.0 + 13.0), mid], "Q", 4);
-        self.glass_shoulder(b, d, [x - d.d(28.0) + d.d(16.0 + 13.0), mid], "E", 5);
     }
 
     /// A shoulder key at `c`: the Q / E cap on the keyboard, the pad's LB / RB glyph (`kind` 4 / 5) otherwise.
@@ -705,7 +724,7 @@ impl Game {
     }
 
     /// The Sound items in the modern Sound screen's order, each with its help text: the three
-    /// volumes (dials there, sliders in the pause tab), CD music, CD loop, menu CD track, engine sound (#494).
+    /// volumes (dials there, sliders in the pause tab), CD music, CD loop, menu CD track, engine sound (#494), acoustics (#752).
     /// The Remaster menus only: the Classic mode always plays the Classic engine.
     fn sound_items(&self) -> Vec<(OptRow, &'static str)> {
         let row = |label: &str, val, help| (OptRow { label: label.into(), val, dim: 1.0 }, help);
@@ -724,6 +743,7 @@ impl Game {
                 RowValue::Choices(EngineSound::ALL.iter().map(|e| e.label().to_string()).collect(), EngineSound::ALL.iter().position(|&e| e == s.engine_sound).unwrap_or(0)),
                 "Classic is the game's engine. Enhanced is the same recordings, cleaner and smoother, with a voice of its own for each car.",
             ),
+            row("Acoustics", sw(s.acoustics), "Reverb from the space around the camera: tunnels, bridges, halls and street walls. The Classic mode plays without it."),
         ]
     }
 
@@ -737,7 +757,7 @@ impl Game {
     }
 
     /// REMASTER Sound in the Glass HUD (#304 phase 2, #259): under the screen's title and plate a tab bar
-    /// with Volume = the seven rows of `sound_items` in the settings body (item `i` is row `i`) and Songs =
+    /// with Volume = the eight rows of `sound_items` in the settings body (item `i` is row `i`) and Songs =
     /// the song-to-track table (`songs_body`).
     pub(super) fn sound_modern(&self, size: (u32, u32)) -> Vec<Layer> {
         let canvas = Canvas::hud(size);
@@ -766,6 +786,12 @@ impl Game {
     /// key and pad caps, the keyboard layout, the pad's sliders).
     pub(super) fn controls_modern(&self, size: (u32, u32)) -> Vec<Layer> {
         self.settings_screen(size, "controls", "CONTROLS", "88-137:65", "CONTROLSCREEN", "187-C-65")
+    }
+
+    /// REMASTER AI page (#601, Options > DIFFICULTY): difficulty, AI style and catch-up as one list like Controls, the info
+    /// card explaining the selected row. The rows are `ai_rows`, shared with the Classic page.
+    pub(super) fn ai_modern(&self, size: (u32, u32)) -> Vec<Layer> {
+        self.settings_screen(size, "difficulty", "DIFFICULTY", "88-137:66", "DIFFICULTYSCREEN", "187-D-66")
     }
 
     /// A main menu settings screen without pages: the Glass frame and the settings body.
@@ -840,7 +866,7 @@ impl Game {
         let (s, ox, oy) = canvas.transform(size);
         let d = Glass::new(&canvas, 1.0 / s);
         let cards = cards(d);
-        let mut fr = motorview::render::SceneFrost { rects: Default::default(), n: cards.len().min(motorview::render::SCENE_FROST_RECTS), radius: d.d(12.0) * s, blur: 12.0 * size.1 as f32 / 720.0 };
+        let mut fr = motorview::render::SceneFrost { rects: Default::default(), n: cards.len().min(motorview::render::SCENE_FROST_RECTS), radius: d.d(12.0) * s, blur: 12.0 * size.1 as f32 / 720.0, fade: [1.0; motorview::render::SCENE_FROST_RECTS] };
         for (slot, &(x, y, w, h)) in fr.rects.iter_mut().zip(&cards) {
             *slot = ([ox + (x + w * 0.5) * s, oy + (y + h * 0.5) * s], [w * 0.5 * s, h * 0.5 * s]);
         }
@@ -913,6 +939,13 @@ impl Game {
     fn glass_tabbar_with(&self, b: &mut Batch, d: Glass, tabs: &[(&str, Option<char>, bool)], tab: usize) {
         let (bx, by, bw, bh) = (d.x(62.0), d.y(160.0), d.d(1156.0), d.d(52.0));
         let (x0, cell) = (d.x(62.0 + 56.0), d.d(1044.0 / tabs.len() as f32));
+        // REMASTER (#557): each tab takes a click, the shoulder caps' ends step like their keys
+        for i in 0..tabs.len() {
+            menu_hits::hit(menu_hits::MenuAct::Tab(i), menu_hits::tab_cell(d, tabs.len(), i));
+        }
+        let x1 = x0 + cell * tabs.len() as f32;
+        menu_hits::hit(menu_hits::MenuAct::Key(KeyCode::PageUp), [bx, by, x0 - bx, bh]);
+        menu_hits::hit(menu_hits::MenuAct::Key(KeyCode::PageDown), [x1, by, bx + bw - x1, bh]);
         let mut m = Mesh::default();
         glass_card(&mut m, d, (bx, by, bw, bh), d.d(12.0), (0.13, 0.04), 0.36, (10.0, 26.0, 0.45), 0.35, None);
         for i in 1..tabs.len() {
@@ -963,11 +996,22 @@ impl Game {
             Device::PlayStation => "Cross",
         };
         // ---- the actions; Restart and Exit fill while Enter is held
-        let acts = [("RESUME", ui_font::icon::PLAY, "Back to the race".to_string(), 228.0), ("RESTART RACE", ui_font::icon::RESTART, "From the grid · times are lost".to_string(), 304.0), ("EXIT TO MENU", ui_font::icon::LOG_OUT, "The race is not saved".to_string(), 536.0)];
+        // a network race (#7, design choice): the race runs on behind the menu, Restart is greyed and skipped
+        let multi = self.multi();
+        let acts = if multi {
+            [("RESUME", ui_font::icon::PLAY, "The race keeps running".to_string(), 228.0), ("RESTART RACE", ui_font::icon::RESTART, "Not in multiplayer".to_string(), 304.0), ("EXIT TO MENU", ui_font::icon::LOG_OUT, "Leaves the race · not finished".to_string(), 536.0)]
+        } else {
+            [("RESUME", ui_font::icon::PLAY, "Back to the race".to_string(), 228.0), ("RESTART RACE", ui_font::icon::RESTART, "From the grid · times are lost".to_string(), 304.0), ("EXIT TO MENU", ui_font::icon::LOG_OUT, "The race is not saved".to_string(), 536.0)]
+        };
         for (k, (label, icon, sub, top)) in acts.iter().enumerate() {
             let sel = self.sel == k;
+            let off = multi && k == 1;
             let hold = if sel && k > 0 { self.pause_hold.v.clamp(0.0, 1.0) } else { 0.0 };
             let (x, y, w, h) = (d.x(62.0), d.y(*top), d.d(270.0), d.d(64.0));
+            // REMASTER (#557): a click is Enter on it (Restart / Exit then fill while the button is held)
+            if !off {
+                menu_hits::hit(menu_hits::MenuAct::Row { i: k, act: menu_hits::RowAct::Enter }, [x, y, w, h]);
+            }
             let mut m = Mesh::default();
             glass_card(&mut m, d, (x, y, w, h), d.d(12.0), (0.13, 0.04), 0.36, (10.0, 26.0, 0.45), 0.35, sel.then_some(0.3 + 0.2 * pulse));
             if hold > 0.0 {
@@ -981,8 +1025,9 @@ impl Game {
                 }
             }
             b.mesh(&m);
-            Self::glass_icon(b, *icon, x + d.d(16.0), y + d.d(19.0), d.d(26.0), hex(if sel { G_ORANGE } else { G_DIM }, 1.0));
-            b.font_text(HudFont::Glass, label, x + d.d(56.0), d.cap_top(HudFont::Glass, 22.0, y + d.d(9.0), None), &d.font(HudFont::Glass, 22.0, 1.0, hex(if sel { G_ORANGE } else { G_TEXT }, 1.0)));
+            let fade = if off { 0.4 } else { 1.0 };
+            Self::glass_icon(b, *icon, x + d.d(16.0), y + d.d(19.0), d.d(26.0), hex(if sel { G_ORANGE } else { G_DIM }, fade));
+            b.font_text(HudFont::Glass, label, x + d.d(56.0), d.cap_top(HudFont::Glass, 22.0, y + d.d(9.0), None), &d.font(HudFont::Glass, 22.0, 1.0, hex(if sel { G_ORANGE } else if off { G_DIM } else { G_TEXT }, fade)));
             let sub = if hold > 0.0 { format!("Hold {key} to {} · {}%", if k == 1 { "restart" } else { "leave the race" }, (hold * 100.0).round() as u32) } else { sub.clone() };
             b.font_text(e, &sub, x + d.d(56.0), d.cap_top(e, 12.0, y + d.d(37.0), None), &d.font(e, 12.0, 0.5, hex(G_DIM, 1.0)));
         }
@@ -1042,7 +1087,7 @@ impl Game {
             let st = d.font(HudFont::Glass, 20.0, 0.0, WHITE);
             let pw = b.font_width(HudFont::Glass, &pos, &st) - st.tracking;
             b.font_text(HudFont::Glass, &pos, rx + d.d(1.0 + 20.0) - pw * 0.5, cy(20.0), &st);
-            let nick = rc.driver.nick.to_uppercase();
+            let nick = race.shown_nick(slot).to_uppercase();
             let nst = d.font(HudFont::Glass, 18.0, 0.5, hex(if rc.human { 0xffffff } else { G_TEXT }, 1.0));
             let nx = rx + d.d(1.0 + 40.0 + 4.0 + 12.0);
             let nw = b.font_width(HudFont::Glass, &nick, &nst) - nst.tracking;
@@ -1108,7 +1153,19 @@ impl Game {
     }
 
     /// `glass_hints_at` with the items in `off` dimmed to .35 (the mockup's `.hint.off`: an action that does nothing now).
-    fn glass_hints_off(b: &mut Batch, d: Glass, device: Device, items: &[(&[usize], &str)], (centre, top): (f32, f32), (scale, gap): (f32, f32), off: &[usize]) {
+    fn glass_hints_off(b: &mut Batch, d: Glass, device: Device, items: &[(&[usize], &str)], at: (f32, f32), size: (f32, f32), off: &[usize]) {
+        Self::glass_hints_lit(b, d, device, items, at, size, off, None);
+    }
+
+    /// REMASTER (#717) `glass_hints` with item `lit.0` pulsing (`.hint.pulse`: a change waits for this key): an orange
+    /// rim round it, its fill and halo following `lit.1` (0..1, the selected row's rhythm), its text and glyphs orange.
+    /// The other hints stay where they are.
+    fn glass_hints_pulse(b: &mut Batch, d: Glass, device: Device, items: &[(&[usize], &str)], top: f32, lit: Option<(usize, f32)>) {
+        Self::glass_hints_lit(b, d, device, items, (640.0, top), (1.0, 28.0), &[], lit);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn glass_hints_lit(b: &mut Batch, d: Glass, device: Device, items: &[(&[usize], &str)], (centre, top): (f32, f32), (scale, gap): (f32, f32), off: &[usize], lit: Option<(usize, f32)>) {
         let st = d.font(HudFont::Glass, 23.0 * scale, 1.0 * scale, hex(0xa9d3e6, 1.0));
         let ty = d.cap_top(HudFont::Glass, 23.0 * scale, d.y(top), None);
         let glyph = |kind: usize| {
@@ -1124,19 +1181,46 @@ impl Game {
             .collect();
         let total = widths.iter().sum::<f32>() + d.d(gap) * (items.len() - 1) as f32;
         let mut x = d.x(centre) - total * 0.5;
+        // REMASTER (#557): the click rows of the hints, the glyph's height and a little more
+        let (hy, hh) = (ty + st.size * 0.5 - d.d(14.0 * scale), d.d(28.0 * scale));
         for (i, ((kinds, label), w)) in items.iter().zip(widths).enumerate() {
             let x0 = x;
             let a = if off.contains(&i) { 0.35 } else { 1.0 };
+            // `.hint.pulse`: 4 / 10 px padding and a 1 px border round the hint's line, drawn over its negative margin
+            let lit = lit.filter(|l| l.0 == i).map(|l| l.1);
+            if let Some(p) = lit {
+                let rr = vec::rounded_rect(x0 - d.d(11.0 * scale), hy + hh * 0.5 - d.d(19.0 * scale), w + d.d(22.0 * scale), d.d(38.0 * scale), d.d(10.0 * scale));
+                let mut m = Mesh::default();
+                m.halo(&rr, d.d((8.0 + 12.0 * p) * scale), hex(G_ORANGE, 0.25 + 0.55 * p));
+                m.fill(&rr, hex(G_ORANGE, 0.06 + 0.22 * p), d.px);
+                m.stroke(&rr, true, d.w(1.0), Ends::Round, hex(G_ORANGE, 1.0), d.px);
+                b.mesh(&m);
+            }
+            // a hint of one key is clicked anywhere on it; one of several keys (MOVE, TABS) on each glyph
+            let single = kinds.len() == 1 && !off.contains(&i);
+            if let (true, Some(k)) = (single, menu_hits::hint_key(kinds[0])) {
+                menu_hits::hit(menu_hits::MenuAct::Key(k), [x0, hy, w, hh]);
+            }
             for (n, &k) in kinds.iter().enumerate() {
                 let (c, mut gs) = glyph(k);
                 gs.color[3] *= a;
+                if lit.is_some() {
+                    gs.color = hex(G_ORANGE, 1.0);
+                }
                 if n > 0 {
                     x += d.d(3.0 * scale);
                 }
-                x += b.font_text(HudFont::Glyphs, &c, x, ty + st.size * 0.5 - gs.size * 0.5, &gs);
+                let gw = b.font_text(HudFont::Glyphs, &c, x, ty + st.size * 0.5 - gs.size * 0.5, &gs);
+                if let (false, false, Some(key)) = (single, off.contains(&i), menu_hits::hint_key(k)) {
+                    menu_hits::hit(menu_hits::MenuAct::Key(key), [x - d.d(1.5 * scale), hy, gw + d.d(3.0 * scale), hh]);
+                }
+                x += gw;
             }
             let mut ls = st;
             ls.color[3] *= a;
+            if lit.is_some() {
+                ls.color = hex(G_ORANGE, 1.0);
+            }
             b.font_text(HudFont::Glass, label, x + d.d(7.0 * scale), ty, &ls);
             x = x0 + w + d.d(gap);
         }
@@ -1400,6 +1484,9 @@ pub(crate) fn key_glyph(k: KeyCode) -> Option<char> {
 /// the design's size
 const GLASS_W: f32 = 1280.0;
 const GLASS_H: f32 = 720.0;
+/// #703: the widest band side-anchored Glass content spreads over (`Glass::band`) on the 480-tall canvas: 12:5, the
+/// widest of the 21:9 sizes (2560x1080, 3440x1440, 3840x1600 all fit), so only 32:9 gathers in.
+pub(crate) const GLASS_BAND_W: f32 = 480.0 * 12.0 / 5.0;
 /// the SCREEN card's top: 28 in the mockup, lifted so its bottom clears the map's blue arc
 const GLASS_PLATE_TOP: f32 = 14.0;
 /// the ELEVATION card and the sector legend sit this much lower than in the mockup (design px), clear of the map ring
@@ -1424,6 +1511,9 @@ pub(crate) const G_S2: u32 = 0xff9a3c;
 pub(crate) const G_S3: u32 = 0xe6f6ff;
 const G_PLATE: u32 = 0xaab4c2;
 pub(crate) const G_DARK: u32 = 0x04070d;
+/// #578 the weekly challenge's reputation tiers (`motor_net::daily::reputation::Tier::ALL`): Rookie grey, Club green, Pro
+/// blue, Ace violet, Legend gold (re-notes/19 19.2)
+pub(crate) const TIER_COLOURS: [u32; 5] = [0x9fb4c4, 0x7cf0a8, 0x5ad1ff, 0xc79bff, 0xffd27a];
 /// the "track" title's gradient: the mockup's stops with the three highlights at half brightness
 const G_TITLE: [(f32, u32); 5] = [(0.0, 0x806d58), (0.30, 0x805027), (0.60, 0xc4601a), (0.80, 0x804d25), (1.0, 0x8a3a0c)];
 /// the metal bezels' conic gradient (CSS `from 210deg`)
@@ -1577,17 +1667,25 @@ pub(crate) struct Glass {
     pub(crate) s: f32,
     pub(crate) cw: f32,
     pub(crate) px: f32,
+    /// #703: how far the edge items (`l`, `r`) sit in from the canvas edges (`band`; 0 = at the edges)
+    pub(crate) ox: f32,
 }
 
 impl Glass {
     pub(crate) fn new(canvas: &Canvas, px: f32) -> Glass {
         let k = (canvas.w / (GLASS_W * 480.0 / GLASS_H)).min(1.0);
-        Glass { s: 480.0 / GLASS_H * k, cw: canvas.w, px }
+        Glass { s: 480.0 / GLASS_H * k, cw: canvas.w, px, ox: 0.0 }
     }
     /// REMASTER Race line HUD (#323): the mockup's design px on the HUD canvas (480 tall, so 2/3 canvas px
     /// per design px); the HUD's own Scale setting does the sizing after that.
     pub(crate) fn hud(canvas_w: f32, px: f32) -> Glass {
-        Glass { s: 480.0 / GLASS_H, cw: canvas_w, px }
+        Glass { s: 480.0 / GLASS_H, cw: canvas_w, px, ox: 0.0 }
+    }
+    /// #703 (design choice): the edge items kept within a centred band `max_w` canvas px wide, so content anchored to
+    /// the sides (the Loading screen's cards and bar) stays near the middle of a 32:9 screen; the frame (corner
+    /// brackets, rulers, title, plate) keeps the true edges. A canvas no wider than the band is unchanged.
+    pub(crate) fn band(self, max_w: f32) -> Glass {
+        Glass { ox: ((self.cw - max_w) * 0.5).max(0.0), ..self }
     }
     pub(crate) fn x(self, v: f32) -> f32 {
         self.cw * 0.5 + (v - GLASS_W * 0.5) * self.s
@@ -1596,10 +1694,10 @@ impl Glass {
         240.0 + (v - GLASS_H * 0.5) * self.s
     }
     pub(crate) fn l(self, v: f32) -> f32 {
-        v * self.s
+        self.ox + v * self.s
     }
     pub(crate) fn r(self, v: f32) -> f32 {
-        self.cw - (GLASS_W - v) * self.s
+        self.cw - self.ox - (GLASS_W - v) * self.s
     }
     pub(crate) fn t(self, v: f32) -> f32 {
         v * self.s
@@ -1679,6 +1777,7 @@ impl Game {
         let d = Glass::new(&canvas, px);
         // the glass cards (canvas px) in the mockup's places: the hologram is blurred behind them
         let plate = (d.r(1021.0), d.t(GLASS_PLATE_TOP), d.d(234.0), d.d(119.0));
+        // #601: the AI style (#577's fourth card here) moved to the Options > Difficulty page
         let cards = [(d.x(115.0), d.y(231.0), d.d(204.0), d.d(45.0)), (d.x(115.0), d.y(321.0), d.d(204.0), d.d(45.0)), (d.x(115.0), d.y(396.0), d.d(204.0), d.d(58.0)), (d.x(913.0), d.y(432.0 + GLASS_ELEV_DROP), d.d(200.0), d.d(72.0))];
         let settings = (d.x(327.0), d.y(615.0), d.d(660.0), d.d(82.0));
         let blur: Vec<(f32, f32, f32, f32, f32)> = cards.iter().chain([&plate, &settings]).map(|&(x, y, w, h)| (x, y, w, h, d.d(12.0))).collect();
@@ -1696,6 +1795,13 @@ impl Game {
                 // browsed but not unlocked: the disc shaded under a blinking tag, SELECT dimmed
                 g.glass_blocked(b, d, px, 170.0, 0.6, "NOT YET AVAILABLE");
             }
+            // REMASTER (#557): the laps card selects, its two ends step like Left / Right; the catch-up card is a switch (Left / Right
+            // toggle it: Enter on this screen goes on to the cars)
+            let (lx, ly, lw, lh) = cards[0];
+            menu_hits::hit(menu_hits::MenuAct::Row { i: 1, act: menu_hits::RowAct::Select }, [lx, ly, lw, lh]);
+            menu_hits::hit(menu_hits::MenuAct::Row { i: 1, act: menu_hits::RowAct::Key(KeyCode::ArrowLeft) }, [lx, ly, d.d(44.0), lh]);
+            menu_hits::hit(menu_hits::MenuAct::Row { i: 1, act: menu_hits::RowAct::Key(KeyCode::ArrowRight) }, [lx + lw - d.d(44.0), ly, d.d(44.0), lh]);
+            menu_hits::hit(menu_hits::MenuAct::Row { i: 2, act: menu_hits::RowAct::Key(KeyCode::ArrowRight) }, [cards[1].0, cards[1].1, cards[1].2, cards[1].3]);
             // the cards on the left: laps, catch-up (selection items 1 and 2), best lap
             let mut m = Mesh::default();
             let accent = |i: usize| (g.sel == i).then_some(0.3 + 0.2 * pulse);
@@ -1770,29 +1876,31 @@ impl Game {
     /// Under the hologram: our navy backdrop with its light pools, the mockup's halftone dots in
     /// the top-left corner and its two blueprint grids (32 and 160 px).
     fn glass_backdrop(b: &mut Batch, d: Glass) {
-        let (w, h) = (b.canvas.w, b.canvas.h);
-        let mut m = Mesh::default();
-        let top = [0.02, 0.03, 0.05, 1.0];
-        let bot = [0.015, 0.04, 0.08, 1.0];
-        m.quad(0.0, 0.0, w, h, [top, top, bot, bot]);
-        let centre = [d.x(622.0), d.y(360.0)];
-        m.disc([centre[0] - 150.0, centre[1] + 150.0], 330.0, [0.03, 0.2, 0.55, 0.40], [0.03, 0.2, 0.55, 0.0], 96);
-        m.disc([centre[0] + 60.0, centre[1] - 30.0], 380.0, [0.05, 0.14, 0.25, 0.30], [0.05, 0.14, 0.25, 0.0], 96);
-        for (step, a) in [(32.0, 0.05), (160.0, 0.09)] {
-            let col = hex(0x8fd0ff, a);
-            let mut x = 0.0;
-            while x < w {
-                m.stroke(&[[x, 0.0], [x, h]], false, d.w(1.0), Ends::Butt, col, d.px);
-                x += d.d(step);
+        ui_runs::cached(b, RunKey::new("glass_backdrop").glass(d), |b| {
+            let (w, h) = (b.canvas.w, b.canvas.h);
+            let mut m = Mesh::default();
+            let top = [0.02, 0.03, 0.05, 1.0];
+            let bot = [0.015, 0.04, 0.08, 1.0];
+            m.quad(0.0, 0.0, w, h, [top, top, bot, bot]);
+            let centre = [d.x(622.0), d.y(360.0)];
+            m.disc([centre[0] - 150.0, centre[1] + 150.0], 330.0, [0.03, 0.2, 0.55, 0.40], [0.03, 0.2, 0.55, 0.0], 96);
+            m.disc([centre[0] + 60.0, centre[1] - 30.0], 380.0, [0.05, 0.14, 0.25, 0.30], [0.05, 0.14, 0.25, 0.0], 96);
+            for (step, a) in [(32.0, 0.05), (160.0, 0.09)] {
+                let col = hex(0x8fd0ff, a);
+                let mut x = 0.0;
+                while x < w {
+                    m.stroke(&[[x, 0.0], [x, h]], false, d.w(1.0), Ends::Butt, col, d.px);
+                    x += d.d(step);
+                }
+                let mut y = 0.0;
+                while y < h {
+                    m.stroke(&[[0.0, y], [w, y]], false, d.w(1.0), Ends::Butt, col, d.px);
+                    y += d.d(step);
+                }
             }
-            let mut y = 0.0;
-            while y < h {
-                m.stroke(&[[0.0, y], [w, y]], false, d.w(1.0), Ends::Butt, col, d.px);
-                y += d.d(step);
-            }
-        }
-        Self::glass_dots(&mut m, d);
-        b.mesh(&m);
+            Self::glass_dots(&mut m, d);
+            b.mesh(&m);
+        });
     }
 
     /// The halftone in the top-left corner: 26 px cells of 14 px dots over 300 x 220, masked out by
@@ -1822,21 +1930,23 @@ impl Game {
     /// Over the hologram, under everything else: the vignette, the orange wash from the left,
     /// the orange glow behind the title and the four blurred colour orbs.
     fn glass_overlays(b: &mut Batch, d: Glass) {
-        let mut m = Mesh::default();
-        let (x, y, w, h) = (d.x(0.0), d.y(188.0), d.d(1195.0), d.d(528.0));
-        let (cx, cy, rx, ry) = (x + w * 0.5, y + h * 0.45, w * 0.5 * 2f32.sqrt(), h * 0.55 * 2f32.sqrt());
-        m.shade_rect(x, y, w, h, 40, 20, &|q| {
-            let k = (((q[0] - cx) / rx).powi(2) + ((q[1] - cy) / ry).powi(2)).sqrt();
-            [0.0, 0.0, 0.0, 0.55 * ((k - 0.58) / 0.42).clamp(0.0, 1.0)]
+        ui_runs::cached(b, RunKey::new("glass_overlays").glass(d), |b| {
+            let mut m = Mesh::default();
+            let (x, y, w, h) = (d.x(0.0), d.y(188.0), d.d(1195.0), d.d(528.0));
+            let (cx, cy, rx, ry) = (x + w * 0.5, y + h * 0.45, w * 0.5 * 2f32.sqrt(), h * 0.55 * 2f32.sqrt());
+            m.shade_rect(x, y, w, h, 40, 20, &|q| {
+                let k = (((q[0] - cx) / rx).powi(2) + ((q[1] - cy) / ry).powi(2)).sqrt();
+                [0.0, 0.0, 0.0, 0.55 * ((k - 0.58) / 0.42).clamp(0.0, 1.0)]
+            });
+            let cw = b.canvas.w;
+            m.shade_rect(0.0, 0.0, cw, 480.0, 16, 1, &|q| hex(0xff7828, 0.18 * (1.0 - q[0] / (0.24 * cw)).max(0.0)));
+            Self::glass_title_wash(&mut m, d);
+            for (x, y, size, col, a) in [(60.0, 70.0, 100.0, 0xff963c, 0.2), (1130.0, 270.0, 130.0, 0x50aaff, 0.16), (20.0, 560.0, 80.0, 0x50aaff, 0.16), (1100.0, 580.0, 70.0, 0xff963c, 0.16)] {
+                let c = [d.x(x + size * 0.5), d.y(y + size * 0.5)];
+                m.disc(c, d.d(size * 0.5), hex(col, a), hex(col, 0.0), 48);
+            }
+            b.mesh(&m);
         });
-        let cw = b.canvas.w;
-        m.shade_rect(0.0, 0.0, cw, 480.0, 16, 1, &|q| hex(0xff7828, 0.18 * (1.0 - q[0] / (0.24 * cw)).max(0.0)));
-        Self::glass_title_wash(&mut m, d);
-        for (x, y, size, col, a) in [(60.0, 70.0, 100.0, 0xff963c, 0.2), (1130.0, 270.0, 130.0, 0x50aaff, 0.16), (20.0, 560.0, 80.0, 0x50aaff, 0.16), (1100.0, 580.0, 70.0, 0xff963c, 0.16)] {
-            let c = [d.x(x + size * 0.5), d.y(y + size * 0.5)];
-            m.disc(c, d.d(size * 0.5), hex(col, a), hex(col, 0.0), 48);
-        }
-        b.mesh(&m);
     }
 
     /// The HUD furniture: the dashed rules (`rules`), the top and left rulers, the corner brackets, the
@@ -1992,40 +2102,54 @@ impl Game {
     fn glass_disc_back(b: &mut Batch, d: Glass, turn: f32) {
         let c = [d.x(622.0), d.y(288.0)];
         let (rb, ri) = (d.d(186.0), d.d(176.0));
+        // #571 phase 4: three consecutive pieces of one mesh, the still ones cached (the arcs turn with the Car
+        // screen's car)
+        ui_runs::cached(b, RunKey::new("glass_disc_ticks").glass(d), |b| {
+            let mut m = Mesh::default();
+            m.ticks(c, d.d(192.0), 60, d.d(8.0), d.w(1.5), hex(G_TEXT, 0.55), -FRAC_PI_2, d.px);
+            m.ticks(c, d.d(189.0), 10, d.d(14.0), d.w(2.5), hex(0xf4fbff, 0.9), -FRAC_PI_2, d.px);
+            b.mesh(&m);
+        });
         let mut m = Mesh::default();
-        m.ticks(c, d.d(192.0), 60, d.d(8.0), d.w(1.5), hex(G_TEXT, 0.55), -FRAC_PI_2, d.px);
-        m.ticks(c, d.d(189.0), 10, d.d(14.0), d.w(2.5), hex(0xf4fbff, 0.9), -FRAC_PI_2, d.px);
         for (a0, a1) in [(30.0, 70.0), (250.0, 290.0)] {
             let arc = vec::arc(c, d.d(208.0), Self::clock(a0) + turn, Self::clock(a1) + turn, 24);
             m.glow(&arc, false, d.d(3.0), d.d(5.0), hex(G_ORANGE, 0.6), 3);
             m.stroke(&arc, false, d.w(3.0), Ends::Round, hex(G_ORANGE, 1.0), d.px);
         }
-        let bez = circle(c, rb);
-        m.shadow(&bez, 0.0, d.d(24.0), d.d(54.0), [0.0, 0.0, 0.0, 0.65]);
-        m.halo(&bez, d.d(70.0), hex(0x50aaff, 0.28));
-        m.ring(c, ri, rb, 180, &Self::bezel, d.px);
-        m.disc(c, ri, hex(G_DARK, 1.0), hex(G_DARK, 1.0), 96);
         b.mesh(&m);
+        ui_runs::cached(b, RunKey::new("glass_disc_bezel").glass(d), |b| {
+            let mut m = Mesh::default();
+            let bez = circle(c, rb);
+            m.shadow(&bez, 0.0, d.d(24.0), d.d(54.0), [0.0, 0.0, 0.0, 0.65]);
+            m.halo(&bez, d.d(70.0), hex(0x50aaff, 0.28));
+            m.ring(c, ri, rb, 180, &Self::bezel, d.px);
+            m.disc(c, ri, hex(G_DARK, 1.0), hex(G_DARK, 1.0), 96);
+            b.mesh(&m);
+        });
     }
 
     /// The big disc's overlays over its face: the grid (`grid` colour, step, none at alpha 0), the gloss (alpha `gloss`),
     /// the vignette (black `vig` at the corner radius; Track's .45), the inset shadow and the dark gap to the bezel.
     fn glass_disc_front(b: &mut Batch, d: Glass, (grid_col, grid_step, gloss, vig): ([f32; 4], f32, f32, f32)) {
-        let c = [d.x(622.0), d.y(288.0)];
-        let (ri, rp) = (d.d(176.0), d.d(170.0));
-        let mut m = Mesh::default();
-        Self::disc_overlays(&mut m, d, c, rp, grid_step, grid_col, (gloss, 0.36), (vig, 0.62), (36.0, 0.7));
-        Self::gap_ring(&mut m, d, c, rp, ri);
-        b.mesh(&m);
+        ui_runs::cached(b, RunKey::new("glass_disc_front").glass(d).rgba(grid_col).f(grid_step).f(gloss).f(vig), |b| {
+            let c = [d.x(622.0), d.y(288.0)];
+            let (ri, rp) = (d.d(176.0), d.d(170.0));
+            let mut m = Mesh::default();
+            Self::disc_overlays(&mut m, d, c, rp, grid_step, grid_col, (gloss, 0.36), (vig, 0.62), (36.0, 0.7));
+            Self::gap_ring(&mut m, d, c, rp, ri);
+            b.mesh(&m);
+        });
     }
 
     /// The bearing labels 000 / 090 / 270 round the big disc.
     fn glass_disc_labels(b: &mut Batch, d: Glass) {
-        let st = d.font(HudFont::Glass, 10.0, 1.5, hex(G_TEXT, 1.0));
-        let (w0, w2) = (b.font_width(HudFont::Glass, "000", &st) - st.tracking, b.font_width(HudFont::Glass, "270", &st) - st.tracking);
-        b.font_text(HudFont::Glass, "000", d.x(622.0) - w0 * 0.5, d.cap_above(HudFont::Glass, 10.0, d.y(82.0)), &st);
-        b.font_text(HudFont::Glass, "090", d.x(832.0), d.cap_above(HudFont::Glass, 10.0, d.y(291.0)), &st);
-        b.font_text(HudFont::Glass, "270", d.x(412.0) - w2, d.cap_above(HudFont::Glass, 10.0, d.y(291.0)), &st);
+        ui_runs::cached(b, RunKey::new("glass_disc_labels").glass(d), |b| {
+            let st = d.font(HudFont::Glass, 10.0, 1.5, hex(G_TEXT, 1.0));
+            let (w0, w2) = (b.font_width(HudFont::Glass, "000", &st) - st.tracking, b.font_width(HudFont::Glass, "270", &st) - st.tracking);
+            b.font_text(HudFont::Glass, "000", d.x(622.0) - w0 * 0.5, d.cap_above(HudFont::Glass, 10.0, d.y(82.0)), &st);
+            b.font_text(HudFont::Glass, "090", d.x(832.0), d.cap_above(HudFont::Glass, 10.0, d.y(291.0)), &st);
+            b.font_text(HudFont::Glass, "270", d.x(412.0) - w2, d.cap_above(HudFont::Glass, 10.0, d.y(291.0)), &st);
+        });
     }
 
     /// The small bezel disc (`.disc-s`, 6 px wide): the shadow 0 / 20 / 44 at .6, the blue glow 50 at .22, the conic
@@ -2043,6 +2167,12 @@ impl Game {
     /// at `dial.c`, a 270 degree arc from 7:30 o'clock filled to `fill` (a fill past 1 draws full), eleven ticks,
     /// a dim tick for the car shown before, the value and unit in the middle and the caption at the bottom.
     fn glass_stat_dial(b: &mut Batch, d: Glass, dial: &StatDial) {
+        // #571 phase 4: a car's dial reads no clock
+        let key = RunKey::new("glass_stat_dial").glass(d).f(dial.c.0).f(dial.c.1).f(dial.size).f(dial.fill).b(dial.prev.is_some()).f(dial.prev.unwrap_or(0.0));
+        ui_runs::cached(b, key.s(&dial.value).s(dial.unit).s(dial.caption), |b| Self::glass_stat_dial_draw(b, d, dial));
+    }
+
+    fn glass_stat_dial_draw(b: &mut Batch, d: Glass, dial: &StatDial) {
         let c = [d.x(dial.c.0), d.y(dial.c.1)];
         let rb = d.d(dial.size * 0.5);
         let (ri, rf) = (rb - d.d(6.0), rb - d.d(12.0));
@@ -2111,7 +2241,8 @@ impl Game {
         LapFit { map_info: tr.map_info, mid, k: r / half, c }
     }
 
-    fn glass_map(b: &mut Batch, d: Glass, tr: &TrackInfo, disc: &MapDisc, cars: &[MapCar]) {
+    /// `glass_map`'s still part: the disc (ticks, bezel, face), the arc, the lap and its start tick.
+    fn glass_map_lap(b: &mut Batch, d: Glass, tr: &TrackInfo, disc: &MapDisc) {
         let c = [d.x(disc.c.0), d.y(disc.c.1)];
         let (rb, ri, rf) = (d.d(disc.bezel), d.d(disc.bezel - 6.0), d.d(disc.bezel - 12.0));
         let mut m = Mesh::default();
@@ -2158,6 +2289,20 @@ impl Game {
             start_tick(&mut m, &line, d.d(8.0), d.w(2.0), d.px);
             b.mesh(&m);
         }
+    }
+
+    fn glass_map(b: &mut Batch, d: Glass, tr: &TrackInfo, disc: &MapDisc, cars: &[MapCar]) {
+        let (c, rf) = ([d.x(disc.c.0), d.y(disc.c.1)], d.d(disc.bezel - 12.0));
+        // #571 phase 4: the disc, its arc, the lap and the start tick read no clock; the car dots and the turns stay live
+        let key = RunKey::new("glass_map").glass(d).u(tr.n as usize).u(tr.profile.as_ref().map_or(usize::MAX, |p| p.outline.len()));
+        let key = key.f(disc.c.0).f(disc.c.1).f(disc.bezel).b(disc.ticks).b(disc.sectors);
+        let key = match disc.arc {
+            Some((r, from, to)) => key.b(true).f(r).f(from).f(to),
+            None => key.b(false),
+        };
+        ui_runs::cached(b, key, |b| Self::glass_map_lap(b, d, tr, disc));
+        let Some(p) = &tr.profile else { return };
+        let fit = Self::fit_lap(tr, p, c, 0.84 * rf);
         // the cars (the pause screen): the rivals first, the focus car ringed on top
         let mut m = Mesh::default();
         for car in cars.iter().filter(|c| !c.me).chain(cars.iter().filter(|c| c.me)) {
@@ -2254,7 +2399,13 @@ impl Game {
         let (col, glow) = if sel { (hex(G_ORANGE, 1.0), hex(G_ORANGE, 0.55 + 0.3 * pulse)) } else { (hex(0xd8f2ff, 1.0), hex(0x6fcbff, 0.6)) };
         // a name wider than the mockup's pushes the arrows out (12 px clear of the run)
         let push = (nw * 0.5 + d.d(12.0) - (d.x(622.0) - d.x(498.0))).max(0.0);
+        // REMASTER (#557): the name is item 0's card (the first click selects, a click on it opens: Track -> Car, Car -> race)
+        menu_hits::hit(menu_hits::MenuAct::Row { i: 0, act: menu_hits::RowAct::Open }, [x - d.d(8.0), y, nw + d.d(16.0), st.size]);
         for (ox, sg, pts, end) in [(474.0, -1.0, [[24.0, 3.0], [5.0, 15.0], [24.0, 27.0]], ends.0), (742.0, 1.0, [[4.0, 3.0], [23.0, 15.0], [4.0, 27.0]], ends.1)] {
+            // each arrow steps the list like its key (a 44 px square round the glass triangle; the end ones answer with the end sound)
+            let key = if sg < 0.0 { KeyCode::ArrowLeft } else { KeyCode::ArrowRight };
+            let (hx, hy) = (d.x(ox + 14.0) + sg * push, d.y(516.0));
+            menu_hits::hit(menu_hits::MenuAct::Row { i: 0, act: menu_hits::RowAct::Key(key) }, [hx - d.d(22.0), hy - d.d(22.0), d.d(44.0), d.d(44.0)]);
             let k = if end { 0.2 } else { 1.0 };
             let tri: Vec<[f32; 2]> = pts.iter().map(|p| [d.x(ox + p[0]) + sg * push, d.y(501.0 + p[1])]).collect();
             if !end {
@@ -2296,7 +2447,11 @@ impl Game {
             let mut st = st;
             st.color[3] *= a;
             let gw = b.font_text(HudFont::Glyphs, &c.to_string(), d.x(x), ty + st.size * 0.5 - gs.size * 0.5, &gs);
-            b.font_text(HudFont::Glass, label, d.x(x) + gw + d.d(7.0), ty, &st);
+            let lw = b.font_text(HudFont::Glass, label, d.x(x) + gw + d.d(7.0), ty, &st);
+            // REMASTER (#557): the whole hint (glyph and label) takes a click as its key, unless it does nothing now
+            if let (None, Some(k)) = (off.filter(|&o| o == i), menu_hits::hint_key(kind)) {
+                menu_hits::hit(menu_hits::MenuAct::Key(k), [d.x(x), ty + st.size * 0.5 - d.d(14.0), gw + d.d(7.0) + lw, d.d(28.0)]);
+            }
         }
     }
 
@@ -2367,51 +2522,54 @@ impl Game {
         let ring = Self::dial_outline(c, rf + gap, CHORD * rf + gap);
         let outer = Self::dial_outline(c, r_out, CHORD * rf + gap + bz);
         let chord_y = c[1] + CHORD * rf;
-        let mut m = Mesh::default();
-        m.shadow(&outer, 0.0, d.d(24.0), d.d(54.0), [0.0, 0.0, 0.0, 0.65]);
-        m.halo(&outer, d.d(70.0), hex(0x50aaff, 0.28));
-        m.fill_with(&face, &|q| [1.0, 1.0, 1.0, 0.10 - 0.07 * ((q[1] - (c[1] - rf)) / (chord_y - c[1] + rf)).clamp(0.0, 1.0)], d.px);
-        // the 44 px grid, cut at the rim and the chord
-        let (step, grid) = (d.d(44.0), hex(G_LINE, 0.08));
-        for i in -((rf / step) as i32)..=((rf / step) as i32) {
-            let off = i as f32 * step;
-            let half = (rf * rf - off * off).max(0.0).sqrt();
-            m.stroke(&[[c[0] + off, c[1] - half], [c[0] + off, (c[1] + half).min(chord_y)]], false, d.w(1.0), Ends::Butt, grid, d.px);
-            if c[1] + off <= chord_y {
-                m.stroke(&[[c[0] - half, c[1] + off], [c[0] + half, c[1] + off]], false, d.w(1.0), Ends::Butt, grid, d.px);
+        // #571 phase 4: the face, the bezel and the scale read no clock (the items and the needle do)
+        ui_runs::cached(b, RunKey::new("glass_dial").glass(d).p(c).u(items.len()), |b| {
+            let mut m = Mesh::default();
+            m.shadow(&outer, 0.0, d.d(24.0), d.d(54.0), [0.0, 0.0, 0.0, 0.65]);
+            m.halo(&outer, d.d(70.0), hex(0x50aaff, 0.28));
+            m.fill_with(&face, &|q| [1.0, 1.0, 1.0, 0.10 - 0.07 * ((q[1] - (c[1] - rf)) / (chord_y - c[1] + rf)).clamp(0.0, 1.0)], d.px);
+            // the 44 px grid, cut at the rim and the chord
+            let (step, grid) = (d.d(44.0), hex(G_LINE, 0.08));
+            for i in -((rf / step) as i32)..=((rf / step) as i32) {
+                let off = i as f32 * step;
+                let half = (rf * rf - off * off).max(0.0).sqrt();
+                m.stroke(&[[c[0] + off, c[1] - half], [c[0] + off, (c[1] + half).min(chord_y)]], false, d.w(1.0), Ends::Butt, grid, d.px);
+                if c[1] + off <= chord_y {
+                    m.stroke(&[[c[0] - half, c[1] + off], [c[0] + half, c[1] + off]], false, d.w(1.0), Ends::Butt, grid, d.px);
+                }
             }
-        }
-        // the gloss: CSS linear-gradient 140deg, white .16 to 0 at 34 % (the face cut by the line it ends on)
-        let dir = [140f32.to_radians().sin(), -140f32.to_radians().cos()];
-        let len = 2.0 * rf * (dir[0].abs() + dir[1].abs());
-        let t_of = |q: [f32; 2]| ((q[0] - c[0]) * dir[0] + (q[1] - c[1]) * dir[1]) / len + 0.5;
-        let gloss = clip_half(&face, &|q| t_of(q) - 0.34);
-        if gloss.len() >= 3 {
-            m.fill_with(&gloss, &|q| [1.0, 1.0, 1.0, 0.16 * (1.0 - t_of(q) / 0.34).max(0.0)], d.px);
-        }
-        m.band(&face, c, (-d.d(24.0), 0.0), &|_| [0.0; 4], &|_| [0.0, 0.0, 0.0, 0.45], 0.0);
-        // the dark gap, the conic bezel, its 1 px inset line
-        let dark = hex(G_DARK, 1.0);
-        m.band(&face, c, (0.0, gap), &|_| dark, &|_| dark, d.px);
-        m.band(&ring, c, (0.0, bz), &|q| Self::bezel((q[1] - c[1]).atan2(q[0] - c[0])), &|q| Self::bezel((q[1] - c[1]).atan2(q[0] - c[0])), d.px);
-        m.stroke(&ring, true, d.w(1.0), Ends::Round, [1.0, 1.0, 1.0, 0.12], d.px);
-        // the scale: majors on every second tick of the needle's sweep, six steps between
-        let n_major = 2 * (items.len() - 1);
-        for i in 0..=(n_major * PER) {
-            let major = i % PER == 0;
-            if major && (i / PER) % 2 == 1 {
-                continue;
+            // the gloss: CSS linear-gradient 140deg, white .16 to 0 at 34 % (the face cut by the line it ends on)
+            let dir = [140f32.to_radians().sin(), -140f32.to_radians().cos()];
+            let len = 2.0 * rf * (dir[0].abs() + dir[1].abs());
+            let t_of = |q: [f32; 2]| ((q[0] - c[0]) * dir[0] + (q[1] - c[1]) * dir[1]) / len + 0.5;
+            let gloss = clip_half(&face, &|q| t_of(q) - 0.34);
+            if gloss.len() >= 3 {
+                m.fill_with(&gloss, &|q| [1.0, 1.0, 1.0, 0.16 * (1.0 - t_of(q) / 0.34).max(0.0)], d.px);
             }
-            let a = TICK_FROM + (TICK_TO - TICK_FROM) * i as f32 / (n_major * PER) as f32;
-            let (r0, r1, w) = if major { (0.80, 0.935, d.d(2.5)) } else { (0.865, 0.935, d.w(1.5)) };
-            let (ca, sa) = (a.cos(), a.sin());
-            let seg = [[c[0] + ca * rf * r0, c[1] + sa * rf * r0], [c[0] + ca * rf * r1, c[1] + sa * rf * r1]];
-            if major {
-                m.glow(&seg, false, w, d.d(4.0), hex(0x6fcbff, 0.4), 3);
+            m.band(&face, c, (-d.d(24.0), 0.0), &|_| [0.0; 4], &|_| [0.0, 0.0, 0.0, 0.45], 0.0);
+            // the dark gap, the conic bezel, its 1 px inset line
+            let dark = hex(G_DARK, 1.0);
+            m.band(&face, c, (0.0, gap), &|_| dark, &|_| dark, d.px);
+            m.band(&ring, c, (0.0, bz), &|q| Self::bezel((q[1] - c[1]).atan2(q[0] - c[0])), &|q| Self::bezel((q[1] - c[1]).atan2(q[0] - c[0])), d.px);
+            m.stroke(&ring, true, d.w(1.0), Ends::Round, [1.0, 1.0, 1.0, 0.12], d.px);
+            // the scale: majors on every second tick of the needle's sweep, six steps between
+            let n_major = 2 * (items.len() - 1);
+            for i in 0..=(n_major * PER) {
+                let major = i % PER == 0;
+                if major && (i / PER) % 2 == 1 {
+                    continue;
+                }
+                let a = TICK_FROM + (TICK_TO - TICK_FROM) * i as f32 / (n_major * PER) as f32;
+                let (r0, r1, w) = if major { (0.80, 0.935, d.d(2.5)) } else { (0.865, 0.935, d.w(1.5)) };
+                let (ca, sa) = (a.cos(), a.sin());
+                let seg = [[c[0] + ca * rf * r0, c[1] + sa * rf * r0], [c[0] + ca * rf * r1, c[1] + sa * rf * r1]];
+                if major {
+                    m.glow(&seg, false, w, d.d(4.0), hex(0x6fcbff, 0.4), 3);
+                }
+                m.stroke(&seg, false, w, Ends::Butt, if major { hex(0xf4fbff, 0.9) } else { hex(G_TEXT, 0.55) }, d.px);
             }
-            m.stroke(&seg, false, w, Ends::Butt, if major { hex(0xf4fbff, 0.9) } else { hex(G_TEXT, 0.55) }, d.px);
-        }
-        b.mesh(&m);
+            b.mesh(&m);
+        });
         // the items: Rajdhani, the selected one orange on an orange glow. Each sits on the ray of
         // its slot from the dial's centre, pushed out until the label is `gap` clear of the
         // bezel's edge (a point set along the outline and the chord): one distance for all
@@ -2443,6 +2601,8 @@ impl Game {
             // inside the canvas, as far as it allows
             let cx = (c[0] + u[0] * hi).clamp(8.0 + hw, (b.canvas.w - 8.0 - hw).max(8.0 + hw));
             let (x, y) = (cx - hw, c[1] + u[1] * hi - st.size * 0.5);
+            // REMASTER (#557): a label is the dial's stop `i`: the first click turns the dial there, a click on the current one opens it
+            menu_hits::hit(menu_hits::MenuAct::Row { i, act: menu_hits::RowAct::Open }, [x - d.d(12.0), y - d.d(4.0), w + d.d(24.0), st.size + d.d(8.0)]);
             if sel {
                 // a glow, not a box: a lattice whose alpha is a gaussian of the distance to the
                 // text's middle line (flat over the cap height, smooth everywhere: no bar, no edge)

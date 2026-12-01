@@ -270,6 +270,13 @@ impl Collision {
     /// then return either one. `t` runs from `a` (0) to `b` (1). A zero-length segment hits nothing.
     // CLASSIC 0x416840
     pub fn raycast(&self, a: [f32; 3], b: [f32; 3]) -> Option<Hit> {
+        self.raycast_skip(a, b, |_| false)
+    }
+
+    /// REMASTER (#687 phase 3): `raycast` with faces taken out where `skip` says so. A crossing `skip` rejects does not
+    /// become the leaf's best and its face counts as tested, so the query goes on as if that face had missed: a nearer
+    /// face of the same leaf or a face of a later voxel answers instead. `skip` never true = `raycast`, bit for bit.
+    pub fn raycast_skip(&self, a: [f32; 3], b: [f32; 3], skip: impl Fn(&Hit) -> bool) -> Option<Hit> {
         // (dy² + dx²) + dz² in f64 (0x416870..0x416899); the zero test sees the unrounded root
         let sq = |k: usize| (b[k] as f64 - a[k] as f64).powi(2);
         let len = (sq(1) + sq(0) + sq(2)).sqrt();
@@ -288,7 +295,7 @@ impl Collision {
                     continue;
                 }
                 tested.push(f);
-                if let Some(h) = self.face_hit(f, a, b, reach, best.map_or(10000.0, |h| h.t)) {
+                if let Some(h) = self.face_hit(f, a, b, reach, best.map_or(10000.0, |h| h.t)).filter(|h| !skip(h)) {
                     best = Some(h);
                 }
             }
@@ -412,6 +419,24 @@ mod tests {
         let face = |material| Face { material, edges: [0; 4], edge5: 0, plane: [0.0, 1.0, 0.0, -0.5] };
         c.faces = vec![face(10), face(20)];
         c
+    }
+
+    /// #687 phase 3: a skipped crossing lets the farther face of the leaf answer; skipping both misses; skipping none is
+    /// `raycast`.
+    #[test]
+    fn a_skipped_face_lets_the_next_one_answer() {
+        let mut c = grid([1, 1, 1]);
+        c.root = vec![0x8000];
+        c.leaf_words = [2u16, 0, 1, 0].iter().flat_map(|w| w.to_le_bytes()).collect();
+        let face = |material, y: f32| Face { material, edges: [0; 4], edge5: 0, plane: [0.0, 1.0, 0.0, -y] };
+        c.faces = vec![face(10, 0.3), face(20, 0.7)];
+        let (a, b) = ([0.5, 0.9, 0.5], [0.5, 0.1, 0.5]);
+        assert_eq!(c.raycast(a, b).map(|h| h.material), Some(20));
+        assert_eq!(c.raycast_skip(a, b, |_| false).map(|h| (h.material, h.t)), c.raycast(a, b).map(|h| (h.material, h.t)));
+        let far = c.raycast_skip(a, b, |h| h.material == 20).expect("the lower face");
+        assert_eq!((far.material, far.face), (10, 0));
+        assert!((far.point[1] - 0.3).abs() < 1e-5);
+        assert!(c.raycast_skip(a, b, |_| true).is_none());
     }
 
     /// 0x416be9: the new t at double precision against the stored f32 best t. On coplanar faces

@@ -41,7 +41,7 @@ pub enum HudFont {
 impl HudFont {
     pub const ALL: [HudFont; 11] = [HudFont::Label, HudFont::Caption, HudFont::Clock, HudFont::Arrow, HudFont::Speed, HudFont::Title, HudFont::Glyphs, HudFont::Glass, HudFont::GlassMed, HudFont::Orbitron, HudFont::Icons];
 
-    fn bytes(self) -> &'static [u8] {
+    pub(crate) fn bytes(self) -> &'static [u8] {
         match self {
             HudFont::Caption => include_bytes!("../../../assets/fonts/Rajdhani-Medium.ttf"),
             HudFont::Clock => include_bytes!("../../../assets/fonts/Audiowide-Regular.ttf"),
@@ -159,7 +159,26 @@ pub mod icon {
     // Lap Analysis (#429 phase 4): BROWSE FILES and the drop overlay, NOT NOW of the keep requester
     pub const FOLDER_OPEN: char = '\u{e247}';
     pub const CIRCLE_X: char = '\u{e084}';
-    pub const ALL: [char; 43] = [FLAG, MONITOR, VOLUME, GAMEPAD, CAMERA, GAUGE, PLAY, RESTART, LOG_OUT, ALERT, X, CHECK, TRASH, SAVE, USER, PAINT_BUCKET, MESSAGE_SQUARE, TROPHY, BAR_CHART, CAR, DELETE, KEYBOARD, TIMER, ROUTE, LIST_ORDERED, TRENDING_UP, TRENDING_DOWN, LOCK_OPEN, FILM, CHEVRON_UP, CHEVRON_DOWN, ACTIVITY, MAP_PIN, GHOST, EYE, LOCK, USERS, DISC, MUSIC, SQUARE, VIDEO, FOLDER_OPEN, CIRCLE_X];
+    // the Remaster Multi page (#7 phase 5): the tabs (Internet, Host on this PC, Direct), Create session, Refresh, the
+    // server, the connecting spinner, no answer, removed
+    pub const GLOBE: char = '\u{e0e8}';
+    pub const PLUG: char = '\u{e37f}';
+    pub const PLUS: char = '\u{e13d}';
+    pub const REFRESH: char = '\u{e145}';
+    pub const SERVER: char = '\u{e153}';
+    pub const LOADER: char = '\u{e109}';
+    pub const WIFI_OFF: char = '\u{e1af}';
+    pub const USER_X: char = '\u{e1a3}';
+    // the room (#7 phase 5 part b): the owner's crown
+    pub const CROWN: char = '\u{e1d6}';
+    // the saved servers (#621): the edit pencil
+    pub const PENCIL: char = '\u{e1f9}';
+    // the room's WEATHER card (#638): dry, light rain, heavy rain, random
+    pub const SUN: char = '\u{e178}';
+    pub const CLOUD_DRIZZLE: char = '\u{e08a}';
+    pub const CLOUD_RAIN: char = '\u{e08e}';
+    pub const SHUFFLE: char = '\u{e15e}';
+    pub const ALL: [char; 57] = [FLAG, MONITOR, VOLUME, GAMEPAD, CAMERA, GAUGE, PLAY, RESTART, LOG_OUT, ALERT, X, CHECK, TRASH, SAVE, USER, PAINT_BUCKET, MESSAGE_SQUARE, TROPHY, BAR_CHART, CAR, DELETE, KEYBOARD, TIMER, ROUTE, LIST_ORDERED, TRENDING_UP, TRENDING_DOWN, LOCK_OPEN, FILM, CHEVRON_UP, CHEVRON_DOWN, ACTIVITY, MAP_PIN, GHOST, EYE, LOCK, USERS, DISC, MUSIC, SQUARE, VIDEO, FOLDER_OPEN, CIRCLE_X, GLOBE, PLUG, PLUS, REFRESH, SERVER, LOADER, WIFI_OFF, USER_X, CROWN, PENCIL, SUN, CLOUD_DRIZZLE, CLOUD_RAIN, SHUFFLE];
 }
 
 /// Chars the fields are built for.
@@ -170,8 +189,8 @@ pub fn charset(font: HudFont) -> Vec<char> {
     if font == HudFont::Glyphs {
         return GLYPHS.to_vec();
     }
-    // ± and the true minus: Lap Analysis's gaps; the ellipsis of BROWSE FILES… (#429)
-    (33u8..=126).map(char::from).chain(['»', '·', '×', '±', '\u{2212}', '\u{2026}']).collect()
+    // ± and the true minus: Lap Analysis's gaps; the ellipsis of BROWSE FILES… (#429); the bullet of a password field (#7)
+    (33u8..=126).map(char::from).chain(['»', '·', '×', '±', '\u{2212}', '\u{2026}', '\u{2022}']).collect()
 }
 
 /// One glyph's metrics, in field source pixels (1/16 em), y down from the baseline.

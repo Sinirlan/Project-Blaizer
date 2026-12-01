@@ -8,7 +8,7 @@ use super::pause_settings::{PauseItem, PauseRow, PauseVal, INFO_CARD};
 use super::*;
 
 /// design px: the row's control (a wider column than the other rows' 210), the list rows in the info card
-const DEVICE_W: f32 = 340.0;
+pub(super) const DEVICE_W: f32 = 340.0;
 const LIST_ROWS: usize = 6;
 const LIST_H: f32 = 26.0;
 const LIST_STEP: f32 = 28.0;
@@ -32,7 +32,7 @@ fn ellipsize(b: &Batch, f: HudFont, st: &FontStyle, text: &str, max: f32) -> Str
 }
 
 impl Game {
-    /// The Volume tab's seventh row.
+    /// The Volume tab's ninth row.
     pub(super) fn device_row(&self) -> PauseItem {
         let v = self.sound_device_view();
         let help = if v.none {
@@ -42,7 +42,7 @@ impl Game {
         } else {
             "The output the game plays on. Left and Right switch at once, and the menu click is heard on the new one. The list is read each time this page opens."
         };
-        PauseItem::Row(PauseRow { label: "Sound device".into(), help: help.into(), val: PauseVal::Device(v), dim: 1.0 })
+        PauseItem::Row(PauseRow { label: "Sound device".into(), help: help.into(), val: PauseVal::Device(v), dim: 1.0, sub: false })
     }
 
     /// `.tag-u` (IN USE) / `.tag-d` (UNAVAILABLE): 10 px text in a 18 design px high chip ending at canvas `right`, centred on
@@ -122,6 +122,8 @@ impl Game {
         for (k, e) in v.entries.iter().skip(first).take(LIST_ROWS).enumerate() {
             let row_top = top + d.d(k as f32 * LIST_STEP);
             let (rh, mid) = (d.d(LIST_H), row_top + d.d(LIST_H) * 0.5);
+            // REMASTER (#557): a click picks the output
+            menu_hits::hit(menu_hits::MenuAct::Chip(first + k), [x, row_top, list_w, rh]);
             let mut m = Mesh::default();
             if e.lit {
                 let r = vec::rounded_rect(x, row_top, list_w, rh, d.d(8.0));

@@ -43,7 +43,8 @@ pub struct CarInfo {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Header {
     pub version: f32,
-    /// bit 0 = CatchUp.
+    /// bit 0 = CatchUp; bit 1 = rain, bit 2 = light rain (#201, ours: the original reads bit 0 alone, `test byte [0x7343ac], 1` at
+    /// 0x41be08 [O], so it plays a wet recording as a dry one).
     pub flags: u32,
     pub track: String,
     pub laps: u32,
@@ -63,6 +64,20 @@ impl Header {
     }
     pub fn catchup(&self) -> bool {
         self.flags & 1 != 0
+    }
+    /// The race was wet (#201; flag bit 1, ours). The original's recordings and every earlier build's are dry.
+    pub fn rain(&self) -> bool {
+        self.flags & 2 != 0
+    }
+    pub fn set_rain(&mut self, on: bool) {
+        self.flags = (self.flags & !2) | (on as u32) << 1;
+    }
+    /// The wet race was light rain (#201 phase 4d; flag bit 2, ours, only with bit 1): an older recording is heavy.
+    pub fn light_rain(&self) -> bool {
+        self.rain() && self.flags & 4 != 0
+    }
+    pub fn set_light_rain(&mut self, on: bool) {
+        self.flags = (self.flags & !4) | (on as u32) << 2;
     }
     /// Slots of the active car entries in order: block k of a record belongs to `active_slots()[k]`.
     pub fn active_slots(&self) -> Vec<usize> {
@@ -409,6 +424,23 @@ mod tests {
     fn sample_path() -> Option<std::path::PathBuf> {
         let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../installed_game/Demos/JeePen.MDE");
         p.exists().then_some(p)
+    }
+
+    /// The rain bit (#201) is bit 1 and leaves CatchUp alone; a header written without it reads dry.
+    #[test]
+    fn rain_is_flag_bit_1() {
+        let mut h = Header::new("NeoCity", 3, true, 0, Default::default());
+        assert!(!h.rain() && h.catchup());
+        h.set_rain(true);
+        assert_eq!(h.flags, 3);
+        assert!(h.rain() && h.catchup());
+        h.set_light_rain(true);
+        assert!(h.light_rain() && h.flags == 7);
+        h.set_light_rain(false);
+        h.set_rain(false);
+        assert_eq!(h.flags, 1);
+        h.set_light_rain(true);
+        assert!(!h.light_rain(), "light needs rain");
     }
 
     #[test]

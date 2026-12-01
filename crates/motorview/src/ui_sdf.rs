@@ -52,6 +52,12 @@ impl SdfAtlas {
     /// Fields for the minimap art and the myfont glyphs found in `atlas`, and
     /// the modern HUD fonts' glyphs.
     pub fn build(atlas: &Atlas, font: Option<&GridFont>, fnt: Option<&FntFont>) -> SdfAtlas {
+        SdfAtlas::from_inputs(SdfAtlas::inputs(atlas, font, fnt))
+    }
+
+    /// What `from_inputs` builds from: the sprites' source pixels, copied out of `atlas` (a few hundred KB) so the build
+    /// can run on a worker thread while the atlas goes on being used (#571).
+    pub fn inputs(atlas: &Atlas, font: Option<&GridFont>, fnt: Option<&FntFont>) -> SdfInputs {
         let mut jobs: Vec<(Key, Rect)> = atlas
             .names()
             // the minimap art (drawn when there is no generated map); the HUD art's fields
@@ -79,9 +85,16 @@ impl SdfAtlas {
                 }
             }
         }
+        SdfInputs(jobs.into_iter().map(|(k, r)| (k, r, pixels(atlas, r))).collect())
+    }
+
+    /// The field atlas of `inputs` (`inputs` and this are `build`; the result is the same whichever thread runs it).
+    pub fn from_inputs(inputs: SdfInputs) -> SdfAtlas {
+        let mut jobs = inputs.0;
+        // the modern HUD fonts' glyphs come from `ui_font`, not from the atlas (their faces load here, off the caller's thread)
         let none = Rect { x: 0, y: 0, w: 0, h: 0 };
         for f in HudFont::ALL {
-            jobs.extend(ui_font::charset(f).into_iter().filter(|&c| ui_font::face(f).glyph(c).is_some()).map(|c| (Key::Font(f, c), none)));
+            jobs.extend(ui_font::charset(f).into_iter().filter(|&c| ui_font::face(f).glyph(c).is_some()).map(|c| (Key::Font(f, c), none, Vec::new())));
         }
         // on all cores; tallest first packs the shelves tighter
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
@@ -92,10 +105,10 @@ impl SdfAtlas {
                 .map(|part| {
                     sc.spawn(move || {
                         part.iter()
-                            .filter_map(|(k, r)| {
+                            .filter_map(|(k, r, px)| {
                                 let f = match k {
                                     Key::Font(font, c) => Field::glyph(*font, *c),
-                                    _ => Field::new(&pixels(atlas, *r), r.w, r.h),
+                                    _ => Field::new(px, r.w, r.h),
                                 };
                                 Some((k.clone(), f?))
                             })
@@ -152,6 +165,9 @@ impl SdfAtlas {
         self.fonts.get(&(font, c))
     }
 }
+
+/// The source pixels of every sprite `SdfAtlas::from_inputs` makes a field of (`SdfAtlas::inputs`).
+pub struct SdfInputs(Vec<(Key, Rect, Vec<u8>)>);
 
 #[derive(Clone)]
 enum Key {
@@ -354,6 +370,25 @@ mod tests {
 
     fn decode(b: u8) -> f32 {
         (b as f32 / 255.0 - 0.5) * 2.0 * RANGE
+    }
+
+    /// #571 the fields built from copied inputs on a worker thread are the ones `build` makes on the caller's
+    #[test]
+    fn worker_build_matches_inline() {
+        let mut atlas = Atlas::default();
+        let mut px = vec![0u8; 24 * 24 * 4];
+        for (i, p) in px.chunks_mut(4).enumerate() {
+            let (x, y) = (i % 24, i / 24);
+            p.copy_from_slice(&if (6..18).contains(&x) && (6..18).contains(&y) { [255, 255, 255, 255] } else { [0, 0, 0, 0] });
+        }
+        atlas.add("map:1", 24, 24, &px).unwrap();
+        let inline = SdfAtlas::build(&atlas, None, None);
+        let inputs = SdfAtlas::inputs(&atlas, None, None);
+        let worker = std::thread::spawn(move || SdfAtlas::from_inputs(inputs)).join().unwrap();
+        assert_eq!((inline.width, inline.height), (worker.width, worker.height));
+        assert!(inline.data == worker.data);
+        assert!(inline.tile("map:1").is_some() && worker.tile("map:1").is_some());
+        assert!(inline.font_glyph(HudFont::ALL[0], 'A').is_some() == worker.font_glyph(HudFont::ALL[0], 'A').is_some());
     }
 
     #[test]

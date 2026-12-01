@@ -1,0 +1,15 @@
+[package]
+name = "motor-net"
+description = "Motorhead multiplayer (#7): protocol, UDP transport, clock sync, relay / referee server and client; the headless motorhead-server."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+motor-version = { path = "../motor-version" }
+# #566: the web interface's accounts. The crate's only outside dependencies (a deliberate exception to "std only"):
+# password hashing must not be home-made, and the start passwords and session keys need the OS's random numbers.
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "password-hash"] }
+getrandom = "0.4"
+# #715: the daily log files are zipped; deflate must not be home-made either. rust_backend = miniz_oxide, no C.
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }

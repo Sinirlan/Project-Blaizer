@@ -109,4 +109,4 @@ Foil from=230,230,230;255,112,0 lo=0,0.99,-1.86 hi=0.75,1.07,-1.49 le=0,1.027,-1
 # phase 2): [O] the bonnet slot 34 meets the nose with one edge against three (199 / 219 / 164,
 # corners at x -0.264 and 0.271; the slot's back edge the same against 37 / 39 / 40); cut evenly
 # each way, the seam paired in stretches and tore in notches along the slot's front edge.
-Refine step=0.04 seams=1
+Refine step=0.04 seams=1 max=0.2 thin=2

@@ -6,6 +6,13 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+# #637: the debug log (target `phys` / `ai`); the facade only, the game installs the sink
+log = "0.4.34"
 motor-tune = { path = "../motor-tune" }
 motor-data = { path = "../motor-data" }
 glam = { version = "0.34.1", features = ["bytemuck"] }
+
+[dev-dependencies]
+# #578: tests/fingerprint_tune.rs checks that the default tuning hash is the protocol's `DEFAULT_TUNE`
+motor-net = { path = "../motor-net" }
+

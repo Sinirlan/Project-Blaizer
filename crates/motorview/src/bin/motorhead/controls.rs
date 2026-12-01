@@ -54,6 +54,8 @@ pub mod task {
     pub const RESPAWN: usize = 9;
     pub const CHANGE_CAMERA: usize = 10;
     pub const INFO: usize = 11;
+    /// Chat mode (T): types a line in a multiplayer race (#7)
+    pub const CHAT_MODE: usize = 12;
     pub const IN_CAR_VIEW: usize = 13;
     pub const OUT_CAR_VIEW: usize = 14;
     pub const CAMERA_VIEW: usize = 15;
@@ -115,7 +117,8 @@ pub const KEYS: &[(&str, KeyCode)] = {
         ("Num8", Numpad8), ("Num9", Numpad9), ("NumSubtract", NumpadSubtract), ("Num4", Numpad4),
         ("Num5", Numpad5), ("Num6", Numpad6), ("NumAdd", NumpadAdd), ("Num1", Numpad1), ("Num2", Numpad2),
         ("Num3", Numpad3), ("Num0", Numpad0), ("NumDecimal", NumpadDecimal), ("Greater", IntlBackslash),
-        ("F11", F11), ("F12", F12), ("F13", F13), ("F14", F14), ("F15", F15), ("Kana", KanaMode),
+        ("F11", F11), ("F12", F12), ("F13", F13), ("F14", F14), ("F15", F15), ("F16", F16), ("F17", F17), ("F18", F18), ("F19", F19), ("F20", F20),
+        ("F21", F21), ("F22", F22), ("F23", F23), ("F24", F24), ("Kana", KanaMode),
         ("Convert", Convert), ("NoConvert", NonConvert), ("Yen", IntlYen), ("NumEquals", NumpadEqual),
         ("NumEnter", NumpadEnter), ("RightControl", ControlRight), ("NumComma", NumpadComma),
         ("NumDivide", NumpadDivide), ("SysRequest", PrintScreen), ("RightAlt", AltRight),
@@ -426,6 +429,9 @@ pub struct Controls {
     mouse_buttons: [bool; 3],
     /// mouse position as a virtual stick, -1..1 per axis
     mouse: (f32, f32),
+    /// F8 active pause: mouse motion drags the camera (right button) instead of steering
+    pub look: bool,
+    look_drag: glam::Vec2,
     /// left stick direction last reported to the menus
     stick_dir: Option<Dir>,
     /// the d-pad or stick arrow being held (repeats in `poll`)
@@ -447,6 +453,9 @@ pub struct Controls {
     ff: Vec<gilrs::ff::Effect>,
     /// the (strong, weak) gains last sent
     ff_gain: (f32, f32),
+    /// push to talk (#569): the pad button that holds the voice chat's key combination (`talk_key.rs`); it does
+    /// nothing else, in the menus or in a race
+    pub talk_button: Option<gilrs::Button>,
 }
 
 /// One frame of the active layout: every task's value (0..1) and the tasks that went down.
@@ -457,6 +466,11 @@ pub struct State {
 }
 
 impl State {
+    /// No control used: a multiplayer race behind the pause menu steps with this (#7).
+    pub fn neutral() -> State {
+        State { value: [0.0; TASKS.len()], analog: [false; TASKS.len()], went_down: [false; TASKS.len()] }
+    }
+
     pub fn held(&self, t: usize) -> bool {
         self.value[t] > 0.5
     }
@@ -466,7 +480,7 @@ impl Controls {
     pub fn new(root: &Path) -> Controls {
         let layouts = load_layouts(root);
         let active = layouts.iter().position(|l| l.name.eq_ignore_ascii_case(DEFAULT_LAYOUT_NAME)).unwrap_or(0);
-        Controls { layouts, active, gilrs: None, mouse_buttons: [false; 3], mouse: (0.0, 0.0), stick_dir: None, nav: None, pressed: None, held: [false; TASKS.len()], last: Device::Keyboard, pad_pressed: None, pad_bind: DEFAULT_PAD_BIND, tune: PadTune::default(), pad_held: HashSet::new(), ff: Vec::new(), ff_gain: (0.0, 0.0) }
+        Controls { layouts, active, gilrs: None, mouse_buttons: [false; 3], mouse: (0.0, 0.0), look: false, look_drag: glam::Vec2::ZERO, stick_dir: None, nav: None, pressed: None, held: [false; TASKS.len()], last: Device::Keyboard, pad_pressed: None, pad_bind: DEFAULT_PAD_BIND, tune: PadTune::default(), pad_held: HashSet::new(), ff: Vec::new(), ff_gain: (0.0, 0.0), talk_button: None }
     }
 
     /// Start reading gamepads, joysticks and wheels (interactive runs only).
@@ -474,13 +488,18 @@ impl Controls {
         match gilrs::Gilrs::new() {
             Ok(g) => {
                 for (_, p) in g.gamepads() {
-                    println!("gamepad: {}", p.name());
+                    log::debug!(target: "input", "gamepad: {}", p.name());
                 }
                 self.gilrs = Some(g);
                 self.rebuild_ff();
             }
-            Err(e) => eprintln!("gamepads: {e}"),
+            Err(e) => log::warn!(target: "input", "gamepads: {e}"),
         }
+    }
+
+    /// The connected pads' product names (#637, the log's header); None while gamepads are not read.
+    pub fn pad_names(&self) -> Option<Vec<String>> {
+        self.gilrs.as_ref().map(|g| g.gamepads().map(|(_, p)| p.name().to_string()).collect())
     }
 
     /// Rumble effects (the strong and the weak motor) on every connected pad that supports force
@@ -501,18 +520,18 @@ impl Controls {
             match built {
                 Ok(e) => {
                     if let Err(e) = e.play() {
-                        eprintln!("rumble: {e}");
+                        log::warn!(target: "input", "rumble: {e}");
                     }
                     self.ff.push(e);
                 }
                 Err(e) => {
-                    eprintln!("rumble: {e}");
+                    log::warn!(target: "input", "rumble: {e}");
                     self.ff.clear();
                     return;
                 }
             }
         }
-        println!("rumble: {} pad(s)", ids.len());
+        log::debug!(target: "input", "rumble: {} pad(s)", ids.len());
     }
 
     /// Set the rumble motors, 0..1 each (0, 0 stops them). Cheap: gilrs hears of a change only
@@ -551,9 +570,22 @@ impl Controls {
     }
 
     pub fn mouse_motion(&mut self, dx: f64, dy: f64) {
+        // F8 active pause: the right button drags the camera round and the mouse "wheel" of the steering keeps still,
+        // so the car does not resume with a turn nobody made
+        if self.look {
+            if self.mouse_down(1) {
+                self.look_drag += glam::Vec2::new(dx as f32, dy as f32);
+            }
+            return;
+        }
         let (sh, sv) = self.layout().mouse_speed;
         self.mouse.0 = (self.mouse.0 + dx as f32 * sh / MOUSE_RANGE).clamp(-1.0, 1.0);
         self.mouse.1 = (self.mouse.1 + dy as f32 * sv / MOUSE_RANGE).clamp(-1.0, 1.0);
+    }
+
+    /// The right-mouse drag since the last call, mouse counts (x right, y down).
+    pub fn take_look_drag(&mut self) -> glam::Vec2 {
+        std::mem::take(&mut self.look_drag)
     }
 
     /// Is mouse button `i` (0 left) held?
@@ -573,6 +605,7 @@ impl Controls {
     /// Centre the mouse "wheel" and forget held tasks (race start).
     pub fn reset(&mut self) {
         self.mouse = (0.0, 0.0);
+        (self.look, self.look_drag) = (false, glam::Vec2::ZERO);
         self.held = [true; TASKS.len()]; // no edges from keys still held from the menu
     }
 
@@ -584,6 +617,11 @@ impl Controls {
     /// The last pad button or left-stick direction pressed, for pad binding capture.
     pub fn take_pad_pressed(&mut self) -> Option<PadIn> {
         self.pad_pressed.take()
+    }
+
+    /// A pad control pressed, as the headless shots' `--keys pad:NAME` does it (#569).
+    pub fn fake_pad_pressed(&mut self, p: PadIn) {
+        self.pad_pressed = Some(p);
     }
 
     /// Whether the pad bindings drive: the layout has no pad codes of its own.
@@ -599,6 +637,11 @@ impl Controls {
     /// A pad button is held down right now (the pause menu's hold to confirm).
     pub fn pad_down(&self, b: gilrs::Button) -> bool {
         self.pad_held.iter().any(|&(_, x)| x == b)
+    }
+
+    /// The push-to-talk button is held down right now (#569).
+    pub fn talk_held(&self) -> bool {
+        self.talk_button.is_some_and(|b| self.button_value(b) > 0.5)
     }
 
     /// A (South) is bound to a driving task, by the layout or a pad binding.
@@ -627,6 +670,11 @@ impl Controls {
                         self.nav = None;
                     }
                 }
+                // the push-to-talk button is no menu key and no task (#569); capture still sees it
+                EventType::ButtonPressed(b, _) if self.talk_button == Some(b) => {
+                    self.last = pad_kind(&g.gamepad(ev.id));
+                    self.pad_pressed = Some(PadIn::Button(b));
+                }
                 EventType::ButtonPressed(b, _) => {
                     self.last = pad_kind(&g.gamepad(ev.id));
                     if b != Button::Unknown {
@@ -654,6 +702,8 @@ impl Controls {
                         Button::RightTrigger => out.push(menu(KeyCode::PageDown)),
                         Button::North => out.push(menu(KeyCode::F5)),
                         Button::West => out.push(menu(KeyCode::F6)),
+                        // the HUD layout editor's options (O); menu only
+                        Button::Select => out.push(menu(KeyCode::F4)),
                         // the modern Rankings' difficulty (Z / C): menu only, in a race the triggers are accelerate / brake
                         Button::LeftTrigger2 => out.push(menu(KeyCode::F7)),
                         Button::RightTrigger2 => out.push(menu(KeyCode::F8)),

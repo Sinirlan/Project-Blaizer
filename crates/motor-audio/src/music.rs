@@ -157,7 +157,7 @@ fn decode_loop(path: &Path, looping: bool, tx: &SyncSender<Chunk>) {
             Ok(true) if looping => continue,
             Ok(_) => return,
             Err(e) => {
-                eprintln!("music {}: {e}", path.display());
+                log::warn!(target: "audio", "music {}: {e}", path.display());
                 return;
             }
         }

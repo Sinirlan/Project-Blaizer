@@ -69,6 +69,8 @@ pub struct RenderOpts {
     pub watch: Option<Watch>,
     /// mix the race's sound (when the sequence's `Audio` is on too); `--no-audio` clears it
     pub audio: bool,
+    /// REMASTER ray tracing (#625): may the render's device be asked for it (`crate::device`; false = `--no-rt` / `RayTracing Off`)
+    pub rt: bool,
 }
 
 /// The sample rate of the rendered sound (the mixer's).
@@ -214,6 +216,10 @@ impl Sound {
         let mixer = motor_audio::Audio::silent();
         mixer.with(|m| m.master = MASTER.get());
         let mut race = RaceAudio::new(root, mixer.share());
+        // #455 `Ambience off`: only the cars are heard
+        if !seq.audio.ambience {
+            race.amb = 0.0;
+        }
         race.start(seq.race.track, &sess.race);
         Sound { mixer, race, doppler: seq.audio.doppler, pcm: Vec::new(), buf: Vec::new(), heard: None, fps }
     }
@@ -286,21 +292,39 @@ pub fn race(root: &Path, r: &mut RaceDef, fps: u32, remaster: bool) -> Result<(s
         r.from_header(&rec.header);
         let mut sess = Session::from_recording(root, &rec, r.start_go).map_err(|e| format!("recording {}: {e}", path.display()))?;
         let gloss: Vec<_> = sess.driver_paints().into_iter().map(|(i, c)| (i, scene::CarPaint::gloss(c))).collect();
-        let s = scene::load(root, r.track, &r.cars, &gloss).map_err(|e| format!("track {}: {e}", r.track))?;
+        let mut s = scene::load(root, r.track, &r.cars, &gloss).map_err(|e| format!("track {}: {e}", r.track))?;
+        // #201: a wet recording renders wet (`for_recording` wet the race)
+        s.set_weather(root, r.track, rec.header.weather, Some(&sess.race.world), Some(&sess.race.line));
         println!("{}", s.stats);
         let secs = sess.timeline.as_ref().map_or(0.0, |t| t.span().2);
         println!("recording {}: {} {} laps, {} cars, {secs:.1} s from time 0", path.display(), rec.header.track_name, rec.header.laps, rec.header.cars.len());
         sess.set_wheels(&s);
         sess.fx.remaster = remaster;
+        if !r.stops.is_empty() {
+            eprintln!("cine: Stop lines are ignored for a Recording (the drive is the recorded one)");
+        }
         return Ok((s, sess));
     }
-    let s = scene::load(root, r.track, &r.cars, &[]).map_err(|e| format!("track {}: {e}", r.track))?;
+    let mut s = scene::load(root, r.track, &r.cars, &[]).map_err(|e| format!("track {}: {e}", r.track))?;
     println!("{}", s.stats);
+    // #577: an authored sequence keeps the original's driver (Classic, the sim's default), so its shots stay as they were
+    // framed; the game's AI style setting does not reach it
     let mut sess = Session::with_options(root, r.track, &r.cars, None, r.difficulty, r.laps, r.catchup)?;
+    // #201: `--weather` wets the race (grip) and the scene (look, wet road), as `main::load` does
+    sess.race.set_weather(r.weather);
+    s.set_weather(root, r.track, r.weather, Some(&sess.race.world), Some(&sess.race.line));
     sess.set_wheels(&s);
     // the director owns the cameras: no start fly-by (time 0 is the "3" of the countdown), no session camera
     sess.skip_intro();
     sess.fx.remaster = remaster;
+    // #609: cars braked to a halt at a point (20-cine "Stop")
+    for st in &r.stops {
+        if st.car < sess.race.racers.len() {
+            sess.race.set_stop(st.car, st.at, st.decel);
+        } else {
+            eprintln!("cine: Stop car {} names no car of the race (skipped)", st.car);
+        }
+    }
     if r.start_go {
         let dt = 1.0 / fps as f32;
         let mut guard = 0;
@@ -394,18 +418,21 @@ pub fn render(root: &Path, o: &RenderOpts, seq: &Sequence, out: Out) -> Result<(
 
     let inst = instance();
     let adapter = pollster::block_on(inst.request_adapter(&Default::default())).map_err(|e| format!("no GPU adapter: {e}"))?;
-    let (dev, queue) = pollster::block_on(device(&adapter));
+    let (dev, queue) = pollster::block_on(device(&adapter, o.rt))?;
     let mut gpu = Gpu::new(&adapter, dev, queue, wgpu::TextureFormat::Rgba8Unorm);
     // REMASTER local light: the whole probe bake before the first frame, as in `--shot` (#83)
     gpu.wait_local_light(true);
     gpu.load(&s);
-    gpu.set_local_source(Some(crate::probes::BakeSource::new(&s, &sess.race.world)));
+    gpu.set_local_source(Some(sess.share_shelter(&s)));
     // its own targets and TAA / blur history
     gpu.select_view(2);
     let view = o.passes.view(&o.view);
     // REMASTER (#427): a shot may switch to Remaster inside a Classic render, so the probes are baked up front for it too
     // (a Remaster render: the same call as before)
-    gpu.update_local_light(&if remaster || !cine::uses_mode(seq, RenderMode::Remaster) { view } else { View { mode: RenderMode::Remaster, ..view } });
+    let probe_view = if remaster || !cine::uses_mode(seq, RenderMode::Remaster) { view } else { View { mode: RenderMode::Remaster, ..view } };
+    gpu.update_local_light(&probe_view);
+    // REMASTER Dynamic sky (#439): built and bound up front the same way (a Classic frame never reads it)
+    gpu.update_sky(&probe_view);
 
     let (first, last) = match out {
         Out::Still(_) => {
@@ -484,7 +511,7 @@ pub fn render(root: &Path, o: &RenderOpts, seq: &Sequence, out: Out) -> Result<(
         });
         if let Some(snd) = &mut sound {
             // every frame from 0, so the voices before `--from` have played out as they would have
-            let ear = Ear { cam, focus: dir.focus(), in_car: dir.hidden().is_some(), cine: None };
+            let ear = Ear { cam, focus: dir.focus(), in_car: dir.hidden().is_some(), enclosed: dir.hidden().is_some(), cine: None };
             snd.frame(&sess, ear, dir.air(), n, (fade_at(seq, t, end), cine::audio_rate_at(seq, t)), n >= first);
         }
         if n >= first {

@@ -8,12 +8,14 @@
 //! `Data/Results.TGA`, `Data/Loading.TGA`, per-track and per-car `_menuimg.TGA` pictures and the original minimaps,
 //! and driver portraits `League/Profiles/Gfx/*.tga`.
 
+use crate::label_forge;
 use crate::revmeter::{self, RevMeterTune};
 use crate::ui_font::{self, HudFont};
 use crate::ui_sdf::{SdfAtlas, Tile, BORDER, RANGE};
 use crate::ui_vector;
+use motor_data::sprpos::SprPos;
 use motor_data::{fnt, fs, iff, spr, tga};
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -65,7 +67,7 @@ impl Atlas {
         if y + h + PAD > ATLAS {
             // the shelf is out of rows: look for a hole under or beside the placed images
             let Some(rect) = self.find_hole(w, h) else {
-                eprintln!("ui atlas full, dropping {name}");
+                log::warn!(target: "ui", "ui atlas full, dropping {name}");
                 return None;
             };
             self.rects.insert(name.to_string(), rect);
@@ -219,8 +221,9 @@ pub struct Assets {
     pub fnt: Option<FntFont>,
     /// MENU.SPR sprite name -> frame count
     pub menu_frames: HashMap<String, usize>,
-    /// REMASTER sharp HUD fields, built on first use (`sdf`)
+    /// REMASTER sharp HUD fields, built on first use (`sdf`), or on a worker from `sdf_ahead` (#571)
     sdf: OnceCell<SdfAtlas>,
+    sdf_job: RefCell<Option<std::thread::JoinHandle<SdfAtlas>>>,
     /// REMASTER track photos (previews.rs), one at a time in the slot "tpv" (`show_preview`)
     previews: HashMap<u32, (u32, u32, Vec<u8>)>,
     preview_slot: Option<Rect>,
@@ -281,7 +284,7 @@ const COUNT_ART: [&[u8]; 4] = [
 fn load_countdown(atlas: &mut Atlas) {
     for (n, bytes) in COUNT_ART.iter().enumerate() {
         let Some((w, h, rgba)) = decode_rgba_png(bytes) else {
-            eprintln!("countdown art {n}: not an 8-bit RGBA PNG");
+            log::warn!(target: "ui", "countdown art {n}: not an 8-bit RGBA PNG");
             continue;
         };
         let (ow, oh) = (COUNT_SIZE.min(w), (h * COUNT_SIZE.min(w)).div_ceil(w));
@@ -363,6 +366,26 @@ impl Assets {
     }
 
     pub fn load(root: &Path) -> Assets {
+        // #571 the Track screen's photos (8 PNGs, about 0.34 s one after the other) decode on four threads while the rest loads
+        // (four: a decode holds about 40 MB at its peak, so eight at once would add 0.2 GB to the start-up's peak memory)
+        let next = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1));
+        let photos: Vec<_> = (0..4)
+            .map(|_| {
+                let (root, next) = (root.to_path_buf(), next.clone());
+                std::thread::spawn(move || {
+                    let mut got = Vec::new();
+                    loop {
+                        let t = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) as u32;
+                        if t > 8 {
+                            break got;
+                        }
+                        if let Some(p) = crate::previews::load(&root, t) {
+                            got.push((t, p));
+                        }
+                    }
+                })
+            })
+            .collect();
         let mut atlas = Atlas::default();
         let mut menu_frames = HashMap::new();
         let tga = |rel: &str| fs::read(root, rel).ok().and_then(|b| tga::decode(&b).ok());
@@ -372,20 +395,31 @@ impl Assets {
             }
         }
         // MENU.SPR: 8-bit compiled sprites, every frame
+        // (the labels and the dial ring also go to `label_forge`, which builds the Single dial's Knockout from them, #595)
+        let mut forge_src: HashMap<String, Vec<label_forge::Img>> = HashMap::new();
         if let Ok(bytes) = fs::read(root, "Data/MENU.SPR") {
             if let Ok(bank) = spr::parse(&bytes) {
                 for s in &bank.sprites {
+                    let name = s.name.to_ascii_lowercase();
+                    let keep = name.starts_with('t') || name == "msel";
                     let mut n = 0;
                     for f in 0..s.frames {
                         if let Some((w, h, rgba)) = bank.rgba8(s, f) {
-                            atlas.add(&format!("m:{}:{f}", s.name.to_ascii_lowercase()), w as u32, h as u32, &rgba);
+                            atlas.add(&format!("m:{name}:{f}"), w as u32, h as u32, &rgba);
+                            if keep {
+                                forge_src.entry(name.clone()).or_default().push(label_forge::Img { w, h, rgba });
+                            }
                             n += 1;
                         }
                     }
-                    menu_frames.insert(s.name.to_ascii_lowercase(), n);
+                    menu_frames.insert(name, n);
                 }
             }
         }
+        let forge = {
+            let sprpos = fs::read(root, "Data/sprpos.dta").ok().and_then(|b| SprPos::parse(&b).ok());
+            std::thread::spawn(move || sprpos.map(|sp| label_forge::single_dial(&forge_src, &sp)).unwrap_or_default())
+        };
         // the retail HUD labels the "MPH" is composed from (#501)
         let (mut kmh_art, mut pos_art) = (None, None);
         // Direct3D HUD images (magenta = transparent)
@@ -454,7 +488,7 @@ impl Assets {
             }
         }
         // the Track screen's photos: one slot as big as the largest
-        let previews: HashMap<u32, (u32, u32, Vec<u8>)> = (1..=8u32).filter_map(|t| Some((t, crate::previews::load(root, t)?))).collect();
+        let previews: HashMap<u32, (u32, u32, Vec<u8>)> = photos.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect();
         let (pw, ph) = previews.values().fold((0, 0), |(w, h), m| (w.max(m.0), h.max(m.1)));
         let preview_slot = if previews.is_empty() { None } else { atlas.reserve("tpv", pw, ph) };
         // the intro movies: one 640x480 slot when the install has them
@@ -482,7 +516,14 @@ impl Assets {
         for (key, w, h, rgba) in &duos {
             atlas.add(key, *w, *h, rgba);
         }
-        Assets { atlas, font, fnt, menu_frames, sdf: OnceCell::new(), previews, preview_slot, preview_shown: None, movie_slot }
+        // CLASSIC (#595): after everything else, so no other image moves in the atlas
+        for (name, frames) in forge.join().unwrap_or_default() {
+            for (f, i) in frames.iter().enumerate() {
+                atlas.add(&format!("m:{name}:{f}"), i.w as u32, i.h as u32, &i.rgba);
+            }
+            menu_frames.insert(name.to_string(), frames.len());
+        }
+        Assets { atlas, font, fnt, menu_frames, sdf: OnceCell::new(), sdf_job: RefCell::new(None), previews, preview_slot, preview_shown: None, movie_slot }
     }
 
     /// Just the fonts: myfont, FONT1.FNT and the mono debug font (debug overlays).
@@ -490,12 +531,33 @@ impl Assets {
         let mut atlas = Atlas::default();
         let font = load_font(root, &mut atlas);
         let fnt = load_fnt(root, &mut atlas);
-        Assets { atlas, font, fnt, menu_frames: HashMap::new(), sdf: OnceCell::new(), previews: HashMap::new(), preview_slot: None, preview_shown: None, movie_slot: None }
+        Assets { atlas, font, fnt, menu_frames: HashMap::new(), sdf: OnceCell::new(), sdf_job: RefCell::new(None), previews: HashMap::new(), preview_slot: None, preview_shown: None, movie_slot: None }
     }
 
-    /// REMASTER: the sharp HUD's distance fields (built the first time they are asked for)
+    /// REMASTER: the sharp HUD's distance fields (built the first time they are asked for; the result of `sdf_ahead`'s
+    /// worker when there is one, waiting for it if it has not finished)
     pub fn sdf(&self) -> &SdfAtlas {
-        self.sdf.get_or_init(|| SdfAtlas::build(&self.atlas, self.font.as_ref(), self.fnt.as_ref()))
+        self.sdf.get_or_init(|| match self.sdf_job.borrow_mut().take().map(|h| h.join()) {
+            Some(Ok(sdf)) => sdf,
+            // no worker was started, or it died: the same build here
+            _ => SdfAtlas::build(&self.atlas, self.font.as_ref(), self.fnt.as_ref()),
+        })
+    }
+
+    /// #571 REMASTER: start building the distance fields on a worker (0.15 s on all cores), so the first Glass frame does
+    /// not. A no-op when they are built or on their way.
+    pub fn sdf_ahead(&self) {
+        let mut job = self.sdf_job.borrow_mut();
+        if self.sdf.get().is_some() || job.is_some() {
+            return;
+        }
+        let inputs = SdfAtlas::inputs(&self.atlas, self.font.as_ref(), self.fnt.as_ref());
+        *job = Some(std::thread::spawn(move || SdfAtlas::from_inputs(inputs)));
+    }
+
+    /// #571 the distance fields are built, or `sdf` would not have to wait for a worker to finish them
+    pub fn sdf_ready(&self) -> bool {
+        self.sdf.get().is_some() || self.sdf_job.borrow().as_ref().is_some_and(|h| h.is_finished())
     }
 
     pub fn frames(&self, sprite: &str) -> usize {
@@ -590,6 +652,12 @@ impl Canvas {
     pub fn axes(&self, size: (u32, u32)) -> (f32, f32, f32, f32) {
         let (sx, sy) = (size.0 as f32 / self.w, size.1 as f32 / self.h);
         if self.stretch {
+            // #703 (design choice): a window wider than 16:9 stretches the picture to 16:9 only, centred with bars at
+            // the sides (21:9 / 32:9 would pull the menu art 1.5-2.2 x wide); 16:9 and narrower fill it as before
+            if size.0 as f32 * 9.0 > size.1 as f32 * 16.0 {
+                let sx = sy * (16.0 / 9.0) * self.h / self.w;
+                return (sx, sy, (size.0 as f32 - self.w * sx) * 0.5, 0.0);
+            }
             return (sx, sy, 0.0, 0.0);
         }
         let s = sx.min(sy);
@@ -999,6 +1067,13 @@ impl<'a> Batch<'a> {
         self.verts.extend(p.map(|pos| UiVertex { pos, uv, color, clip, aux: [0.0; 4] }));
     }
 
+    /// REMASTER #571 (phase 4): everything besides the arguments that decides what a draw call appends (the canvas,
+    /// the clip, the field atlas, the text opacity), as `u32`s for a cached run's key (`ui_runs` of the game).
+    pub fn state_key(&self) -> [u32; 9] {
+        let c = &self.canvas;
+        [c.w.to_bits(), c.h.to_bits(), u32::from(c.stretch), self.clip[0].to_bits(), self.clip[1].to_bits(), self.clip[2].to_bits(), self.clip[3].to_bits(), u32::from(self.sdf.is_some()), self.text_alpha.to_bits()]
+    }
+
     /// REMASTER front end: lyon-tessellated vector triangles with a colour per vertex.
     /// (The sharp pipeline's dithered mesh branch in ui.wgsl returns before the ellipse clip:
     /// cut a mesh to a disc geometrically, `clip_ellipse` only cuts quads and text.)
@@ -1009,6 +1084,8 @@ impl<'a> Batch<'a> {
         let clip = self.clip;
         // the sharp pipeline dithers vector meshes (ui.wgsl, aux.w = -6)
         let aux = if self.sdf.is_some() { [0.0, 0.0, 0.0, -6.0] } else { [0.0; 4] };
+        self.verts.reserve(m.idx.len());
+        self.glow.reserve(m.glow_idx.len());
         for &i in &m.idx {
             let v = m.verts[i as usize];
             self.verts.push(UiVertex { pos: v.pos, uv, color: v.color, clip, aux });

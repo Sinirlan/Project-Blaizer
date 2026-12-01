@@ -66,6 +66,14 @@ impl Game {
             let top = iy + ROWS_Y + k as f32 * ROW_STEP;
             let on = k == sel;
             let rect = (d.x(row_x), d.y(top), d.d(row_w), d.d(ROW_H));
+            // REMASTER (#557): a click selects the song, a click on the selected one plays or stops it; the CD track's
+            // triangles (on the selected row) step it
+            menu_hits::hit(menu_hits::MenuAct::Row { i: k, act: menu_hits::RowAct::Open }, [rect.0, rect.1, rect.2, rect.3]);
+            if on {
+                for (key, at) in [(KeyCode::ArrowLeft, row_x + 1.0 + 300.0), (KeyCode::ArrowRight, row_x + 1.0 + 300.0 + 250.0 - 9.0)] {
+                    menu_hits::hit(menu_hits::MenuAct::Row { i: k, act: menu_hits::RowAct::Key(key) }, menu_hits::design(d, (at - 6.0, top, 21.0, ROW_H)));
+                }
+            }
             let mut m = Mesh::default();
             // a rule above the row, hidden next to the selected one
             if k > 0 && !on && k - 1 != sel {

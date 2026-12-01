@@ -2,6 +2,7 @@
 //! ambience, heard from a listener (`Ear`). Shared by the game (bin motorhead audio.rs) and the
 //! cine render (cine_render.rs). Spec: re-notes/07-audio.md, 20-cine.md "Audio".
 
+use crate::acoustics::{muffle, Acoustics, Space, ECHO_LOOPS_WITH_REVERB};
 use crate::drive::Session;
 use crate::loading::{Progress, Stage};
 use crate::render::Camera;
@@ -13,6 +14,181 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 motor_tune::tunable! {
+    /// Rain (#201, our design): the rain loop's level at the track's full rain intensity, times the ambience volume [I: at 3 and
+    /// intensity 0.7 the loop is about 17 dB under an 8-car race's mix on track 2 before GO, `--record-audio`].
+    /// range: 0..6
+    /// area: Audio/Weather
+    RAIN_LEVEL: f32 = 0.7;
+    /// Rain: the share of the rain loop's level heard from the in-car and bumper cameras (inside or on the car) [I].
+    /// range: 0..1
+    /// area: Audio/Weather
+    RAIN_INSIDE: f32 = 0.5;
+    /// Rain: how far the two rain voices sit to the left and right (pan), so the mono loop sounds wide [design choice].
+    /// range: 0..1
+    /// area: Audio/Weather
+    RAIN_WIDTH: f32 = 1.0;
+    /// Rain (#201 phase 7): the thunder's level for a strike at `LIGHTNING_NEAR_KM` or nearer (farther ones are quieter, down to a
+    /// sixth), times the ambience volume [I: at 5 a 2 km clap is about 9 dB under an 8-car race's mix at its loudest, `--record-audio`,
+    /// the mix peaks at 30000 of 32767 with no clipped sample].
+    /// range: 0..8
+    /// area: Audio/Weather
+    THUNDER_LEVEL: f32 = 2.87;
+    /// Rain (#648, our design): the share of the rain loop's level heard from fully under cover (a tunnel, a roof), the camera's
+    /// shelter eased over about a second; 1 = no change, 0 = silent [design choice: 0.3 is about 10 dB down].
+    /// range: 0..1
+    /// area: Audio/Weather
+    RAIN_COVER: f32 = 0.695;
+    /// Rain (#648): the rain loop's low-pass fully under cover (a muffled hiss); it opens up to 16 kHz as the camera leaves cover
+    /// [design choice].
+    /// range: 200..8000
+    /// unit: Hz
+    /// area: Audio/Weather
+    RAIN_COVER_LP_HZ: f32 = 4800.0;
+    /// Rain (#201 phase 7): how far to the side the thunder is heard from a strike abeam (pan, 0 = always in the middle) [design choice].
+    /// range: 0..1
+    /// area: Audio/Weather
+    THUNDER_WIDTH: f32 = 0.7;
+    /// Rain tone (our design): a high-pass on the rain loop, cutting its low rumble; 0 = off. With every rain tone value at 0
+    /// (and the cover cut-off wide open) the loop plays unfiltered, exactly as the file [design choice].
+    /// range: 0..2000
+    /// unit: Hz
+    /// area: Audio/Weather
+    RAIN_HP_HZ: f32 = 420.0;
+    /// Rain tone: a low-pass on the rain loop in the open (darker, more muffled); 0 = off. Under cover the lower of this and the
+    /// cover cut-off (`RAIN_COVER_LP_HZ`) applies [design choice].
+    /// range: 0..16000
+    /// unit: Hz
+    /// area: Audio/Weather
+    RAIN_LP_HZ: f32 = 0.0;
+    /// Rain tone: the low shelf's corner (the body of the rain), its gain is `RAIN_LOW_DB` [design choice].
+    /// range: 50..1000
+    /// unit: Hz
+    /// area: Audio/Weather
+    RAIN_LOW_HZ: f32 = 200.0;
+    /// Rain tone: the low shelf's gain below `RAIN_LOW_HZ` (warmer above 0, thinner below); 0 = flat [design choice].
+    /// range: -18..18
+    /// unit: dB
+    /// area: Audio/Weather
+    RAIN_LOW_DB: f32 = -3.8;
+    /// Rain tone: the high shelf's corner (the hiss of the rain), its gain is `RAIN_HIGH_DB` [design choice].
+    /// range: 1000..12000
+    /// unit: Hz
+    /// area: Audio/Weather
+    RAIN_HIGH_HZ: f32 = 9220.0;
+    /// Rain tone: the high shelf's gain above `RAIN_HIGH_HZ` (brighter above 0, softer below); 0 = flat [design choice].
+    /// range: -18..18
+    /// unit: dB
+    /// area: Audio/Weather
+    RAIN_HIGH_DB: f32 = -0.8;
+}
+
+/// Rain (#201): the rain loop, embedded. `assets/audio/rain/rain_loop.wav`: "Rain (loopable)" by Ylmir (OpenGameArt,
+/// CC0), loop 3, 24 s cut and crossfaded into a seamless mono loop (`assets/audio/rain/LICENSE.md`).
+static RAIN_WAV: &[u8] = include_bytes!("../../../assets/audio/rain/rain_loop.wav");
+
+/// Atlantika's skyway trains (#756 phase 4, REMASTER): the rumble of a train, embedded. `assets/audio/train/train_loop.wav`: a 6 s
+/// seamless loop cut from the Pixabay "train passing" (`assets/audio/train/LICENSE.md`; Pixabay Content License, not CC0).
+static TRAIN_WAV: &[u8] = include_bytes!("../../../assets/audio/train/train_loop.wav");
+
+/// The train loop as a voice clip, decoded once (a glide, so the speed-driven level and pitch ramp, no zipper); None if the
+/// asset would not decode.
+fn train_clip() -> Option<&'static Clip> {
+    static CLIP: std::sync::OnceLock<Option<Clip>> = std::sync::OnceLock::new();
+    CLIP.get_or_init(|| wav::decode(TRAIN_WAV).map(|c| Clip { glide: TRAIN_GLIDE_S, ..c }).map_err(|e| log::warn!(target: "audio", "train loop: {e}")).ok())
+        .as_ref()
+}
+
+/// The embedded sound an added scene's `.esd` line names (`motor_sim::props::extra_esd`), None for an unknown name.
+fn embedded_sound(name: &str) -> Option<&'static Clip> {
+    name.eq_ignore_ascii_case("train_loop.wav").then(train_clip).flatten()
+}
+
+/// A voice's level of a train moving at `speed` (m/s): 0 standing, 1 from `TRAIN_FULL_SPEED`, square-root in between (the rumble
+/// is there as soon as it rolls). Our design [design choice]: the NeoCity trains never stop, ours wait at the ends.
+fn train_ratio(speed: f32) -> f32 {
+    (speed / TRAIN_FULL_SPEED.get().max(0.1)).clamp(0.0, 1.0).sqrt()
+}
+
+/// A scene object lower than this (game y, m) is a hidden car (`rail_keys.py` parks one at y -90): its voice is muted.
+const HIDDEN_BELOW_Y: f32 = -50.0;
+/// A jump of an object's position over this many metres between two frames is a cut (a car shown or hidden), not a speed (m).
+const TRAIN_CUT_M: f32 = 15.0;
+/// Time constant of the train's measured speed (s): the ramp of the sound follows the brake and the start, not the key steps.
+const TRAIN_SPEED_EASE_S: f32 = 0.35;
+/// Voice glide of the train rumble (s).
+const TRAIN_GLIDE_S: f32 = 0.12;
+
+/// Thunder (#201 phase 7): three claps, embedded: a near crack, a rolling one and a distant rumble (`Strike::clip`).
+/// `assets/audio/rain/thunder1..3.wav`: cut from two CC0 files of OpenGameArt (`assets/audio/rain/LICENSE.md`).
+static THUNDER_WAV: [&[u8]; 3] = [
+    include_bytes!("../../../assets/audio/rain/thunder1.wav"),
+    include_bytes!("../../../assets/audio/rain/thunder2.wav"),
+    include_bytes!("../../../assets/audio/rain/thunder3.wav"),
+];
+
+/// The thunder clips, decoded once; None if an asset would not decode.
+fn thunder_clips() -> Option<&'static [Clip; 3]> {
+    static CLIPS: std::sync::OnceLock<Option<[Clip; 3]>> = std::sync::OnceLock::new();
+    CLIPS
+        .get_or_init(|| {
+            let d = |k: usize| wav::decode(THUNDER_WAV[k]).map_err(|e| log::warn!(target: "audio", "thunder {k}: {e}")).ok();
+            Some([d(0)?, d(1)?, d(2)?])
+        })
+        .as_ref()
+}
+
+/// A stall or a jump of the race clock longer than this (a seek, a restart, a loading hitch) plays no thunder for the time it
+/// skipped (s).
+const THUNDER_JUMP: f32 = 1.0;
+
+/// Rain tone (our design): the `RAIN_HP_HZ` / `RAIN_LOW_*` / `RAIN_HIGH_*` / `RAIN_LP_HZ` tunables as a `Tone`; None when all are
+/// at their neutral values (no high-pass, no low-pass, both shelves flat), so the voice is not filtered at all.
+fn rain_tone() -> Option<Tone> {
+    let t = Tone {
+        low_hz: RAIN_LOW_HZ.get().clamp(20.0, 4000.0),
+        low_db: RAIN_LOW_DB.get().clamp(-24.0, 24.0),
+        high_hz: RAIN_HIGH_HZ.get().clamp(200.0, 16000.0),
+        high_db: RAIN_HIGH_DB.get().clamp(-24.0, 24.0),
+        low_pass: RAIN_LP_HZ.get().clamp(0.0, 20000.0),
+        high_pass: RAIN_HP_HZ.get().clamp(0.0, 4000.0),
+    };
+    (t.low_db != 0.0 || t.high_db != 0.0 || t.low_pass > 0.0 || t.high_pass > 0.0).then_some(t)
+}
+
+/// Rain (#648) [design choice]: the rain loop's (gain, tone) for a listener `open` (0..1, `BakeSource::shelter_at`) to the sky:
+/// the loop through the rain tone (`rain_tone`; none by default: the exact file) in the open, `RAIN_COVER` of the level through a
+/// low-pass at `RAIN_COVER_LP_HZ` fully under cover, the cut-off in between rising geometrically to 16 kHz; the lower of that
+/// cut-off and `RAIN_LP_HZ` applies, the rain tone's other stages stay.
+fn rain_cover(open: f32) -> (f32, Option<Tone>) {
+    if open.is_nan() || open >= 1.0 {
+        return (1.0, rain_tone());
+    }
+    let o = open.clamp(0.0, 1.0);
+    let gain = 1.0 - (1.0 - RAIN_COVER.get().clamp(0.0, 1.0)) * (1.0 - o);
+    let low = RAIN_COVER_LP_HZ.get().clamp(200.0, 8000.0);
+    let cover = low * (16000.0 / low).powf(o);
+    let mut tone = rain_tone().unwrap_or_default();
+    tone.low_pass = if tone.low_pass > 0.0 { tone.low_pass.min(cover) } else { cover };
+    (gain, Some(tone))
+}
+
+/// The rain loop as two clips, the second turned by half its length, so the two voices panned apart do not sound as one
+/// (a wide rain from a mono file) [design choice]. Decoded once; None if the asset would not decode.
+fn rain_clips() -> Option<&'static [Clip; 2]> {
+    static CLIPS: std::sync::OnceLock<Option<[Clip; 2]>> = std::sync::OnceLock::new();
+    CLIPS
+        .get_or_init(|| {
+            let a = wav::decode(RAIN_WAV).map_err(|e| log::warn!(target: "audio", "rain loop: {e}")).ok()?;
+            let mut turned = a.data.as_ref().clone();
+            let half = turned.len() / 2;
+            turned.rotate_left(half);
+            let b = Clip { data: std::sync::Arc::new(turned), ..a.clone() };
+            Some([a, b])
+        })
+        .as_ref()
+}
+
+motor_tune::tunable! {
     /// Engine pitch slope: pitch = rpm x this + `PITCH_BASE` (0x483efe) [O].
     /// range: 0..0.001
     /// area: Audio/Engine
@@ -22,6 +198,26 @@ motor_tune::tunable! {
     /// area: Audio/Engine
     PITCH_BASE: f32 = 0.31746;
 }
+motor_tune::tunable! {
+    /// Another player's horn in a network race (#560) is at full volume up to this distance [design choice: the
+    /// original has no horn of other cars].
+    /// range: 1..100
+    /// unit: m
+    /// area: Audio/Multiplayer
+    pub HORN_NEAR: f32 = 15.0;
+    /// ... and silent from this distance.
+    /// range: 10..500
+    /// unit: m
+    /// area: Audio/Multiplayer
+    pub HORN_FAR: f32 = 150.0;
+}
+/// The other cars' sounds (engine, slide) are at full level up to `CAR_NEAR` metres and silent from `CAR_FAR`
+/// (0x4845e5) [O].
+const CAR_NEAR: f32 = 10.0;
+const CAR_FAR: f32 = 100.0;
+/// REMASTER Acoustics: the occlusion rays aim this far above a car's position, which lies under the drawn road [O: 0.30
+/// to 0.46 m under it at the start of track 2], so on the car's body.
+const CAR_AIM: f32 = 1.0;
 /// Load-time volumes of the six engine samples (0x483630..0x48379d: 0x4c490c = 1.5,
 /// 0x4c4910 = 1.0, 0x4c4914 = 0.9, the R channels x0.8 where noted).
 const ENGINE_SAMPLES: [(&str, f32, f32); 6] = [
@@ -295,6 +491,16 @@ motor_tune::tunable! {
     /// range: 0..4
     /// area: Audio/Hits
     OBJECT_GAIN: f32 = 1.0;
+    /// REMASTER (#756): the speed (m/s) from which a skyway train's rumble is at full level; below it the level falls with the
+    /// square root of the speed, to nothing while the train stands.
+    /// range: 1..60
+    /// unit: m/s
+    /// area: Audio/Hits
+    TRAIN_FULL_SPEED: f32 = 20.0;
+    /// REMASTER (#756): the pitch of a skyway train's rumble when it has just started to roll (1 at `TRAIN_FULL_SPEED`).
+    /// range: 0.3..1
+    /// area: Audio/Hits
+    TRAIN_PITCH_MIN: f32 = 0.75;
     /// Stereo offset of a scrape at the left (hull points 0, 3) or right of the car (0x4844f7) [O].
     /// range: 0..1
     /// area: Audio/Hits
@@ -534,7 +740,7 @@ fn decode_sound(root: &Path, key: &str) -> Option<Clip> {
     motor_data::fs::read(root, &format!("Sounds/{key}")).ok().and_then(|b| match wav::decode(&b) {
         Ok(c) => Some(c),
         Err(e) => {
-            eprintln!("sound {key}: {e}");
+            log::warn!(target: "audio", "sound {key}: {e}");
             None
         }
     })
@@ -665,6 +871,13 @@ struct EnvSound {
     min: f32,
     max: f32,
     volume: f32,
+    /// REMASTER (#756): the object belongs to the track's added scene: its voice follows the World fill switch (`set_extras`),
+    /// is muted while the object is hidden and follows its speed (`last`: its position the frame before, `speed`: m/s, eased)
+    extra: bool,
+    last: Option<Vec3>,
+    speed: f32,
+    /// the speed level the voice was last set to (before the distance), for `--record-audio`'s report
+    level: f32,
 }
 
 /// A material sound that loops while its hit lasts and plays out afterwards.
@@ -690,6 +903,17 @@ struct Voices {
     body: Vec<Option<VoiceId>>,
     air: Option<VoiceId>,
     env: Vec<EnvSound>,
+    /// Rain (#201): the rain loop's two voices (left, right) and its level (the track's rain intensity); none in a dry race
+    rain: Vec<VoiceId>,
+    /// the weather the rain voices were made for (`RaceAudio::update` follows a change: `makeitrain`)
+    weather: motor_sim::Weather,
+    rain_level: f32,
+    /// Rain (#648): how open to the sky the listener is, 1 in the open, 0 under cover, eased; NaN until the first frame
+    rain_open: f32,
+    /// Thunder (#201 phase 7): the weather look's lightning rate (0 in a dry race and in light rain) and the race clock of the
+    /// last frame (NaN until the first), so every clap is played once
+    storm_rate: f32,
+    thunder_t: f32,
     /// the other cars' slide loops (P+0xa88 of 0x483b41), by racer
     ai_slide: Vec<Option<VoiceId>>,
     /// the tyre sound surface (a material index) and its SndSpin / SndSlide / SndContact voices
@@ -741,8 +965,27 @@ pub struct Ear {
     pub focus: usize,
     /// the in-car camera (0x756ce0): the car you hear is inside it
     pub in_car: bool,
+    /// Rain (#201): the camera is in or on the car (in-car, bumper), so the rain outside is heard quieter
+    pub enclosed: bool,
     /// REMASTER: heard by a cine camera (None: the game)
     pub cine: Option<CineEar>,
+}
+
+impl Ear {
+    /// A sound at `game_pos` as this listener hears it: (volume, pan) for the mixer, `volume` at most, full up to `min`
+    /// metres and silent from `max` (the other players' horns, #560; the race sound places its sources the same way).
+    pub fn place(&self, game_pos: Vec3, min: f32, max: f32, volume: f32) -> (f32, f32) {
+        let f = self.cam.forward();
+        place_at(self.cam.pos, self.cam.right(), Vec3::new(f.x, 0.0, f.z).normalize_or(Vec3::NEG_Z), game_pos, min, max, volume)
+    }
+}
+
+/// CLASSIC 0x484a00: a 3D record's (volume, pan) for our mixer, heard at `lp` (view space) facing `lf` with `lr` to the right.
+fn place_at(lp: Vec3, lr: Vec3, lf: Vec3, game_pos: Vec3, min: f32, max: f32, volume: f32) -> (f32, f32) {
+    let p = Vec3::new(game_pos.x, game_pos.y, -game_pos.z) - lp;
+    let g = falloff(p.length(), min, max);
+    let (l, r) = spread(p.dot(lr), p.dot(lf));
+    to_mixer(volume * g * l, volume * g * r)
 }
 
 /// REMASTER: a cine camera's ear (20-cine "Audio"). The car you hear is placed like the other
@@ -793,11 +1036,45 @@ pub struct RaceAudio {
     /// user volumes 0..1: effects, track ambience
     pub sfx: f32,
     pub amb: f32,
+    /// REMASTER Acoustics (#752): the reverb of the space round the listener is on (`set_acoustics`; off in Classic and
+    /// in the Cine preview and render)
+    acoustics: bool,
+    /// REMASTER (#756): the objects of the track's added scene are drawn (World fill on, Remaster mode), so they are heard
+    /// (`set_extras`)
+    extras: bool,
+    /// the acoustic probe while it runs (`update` with `acoustics` and a world to cast through)
+    acoustic: Option<Acoustics>,
+    /// the probe's CPU time: microseconds summed and frames, this log period (`PROBE_LOG` frames) and since `new`
+    probe_us: (f64, u32),
+    probe_total: (f64, u32),
+    /// this frame's occlusion time, added to the probe's cost
+    occlude_us: f64,
 }
 
+/// REMASTER Acoustics: the frames between two lines of the probe's cost in the debug log.
+const PROBE_LOG: u32 = 300;
+
 impl RaceAudio {
+    /// The default effects and ambience volumes (`sfx`, `amb`).
+    pub const VOLUME: f32 = 0.8;
+
     pub fn new(root: &Path, audio: Audio) -> RaceAudio {
-        RaceAudio { audio, bank: Bank::new(root), voices: None, install: root.to_path_buf(), focus_mix: None, engine_sound: EngineSound::Classic, sfx: 0.8, amb: 0.8 }
+        RaceAudio {
+            audio,
+            bank: Bank::new(root),
+            voices: None,
+            install: root.to_path_buf(),
+            focus_mix: None,
+            engine_sound: EngineSound::Classic,
+            sfx: Self::VOLUME,
+            amb: Self::VOLUME,
+            acoustics: false,
+            extras: false,
+            acoustic: None,
+            probe_us: (0.0, 0),
+            probe_total: (0.0, 0),
+            occlude_us: 0.0,
+        }
     }
 
     /// Take the sounds a loading worker decoded (`race_sounds`), before `start`.
@@ -973,6 +1250,110 @@ impl RaceAudio {
         self.voices = Some(ra);
     }
 
+    /// REMASTER Acoustics (#752): switch the reverb of the space round the listener (the Sound row, F9: Classic forces it
+    /// off). Off, the bus is let go (a ringing tail fades within a block) and no voice is sent to it again, so the mix
+    /// is the dry one, bit for bit.
+    pub fn set_acoustics(&mut self, on: bool) {
+        if on == self.acoustics {
+            return;
+        }
+        self.acoustics = on;
+        if !on && self.acoustic.take().is_some() {
+            self.audio.set_env(None);
+        }
+    }
+
+    /// REMASTER (#756): hear the objects of the track's added scene (Atlantika's trains) while they are drawn: the World fill
+    /// on in the Remaster mode (as `Scene` gates them). Off by default, so Classic is silent and bit for bit as before.
+    pub fn set_extras(&mut self, on: bool) {
+        self.extras = on;
+    }
+
+    /// REMASTER Acoustics: the send level for a sound started outside `update` (the horns), None while the bus is off.
+    pub fn send_level(&self) -> Option<f32> {
+        self.acoustic.as_ref().map(|_| 1.0)
+    }
+
+    /// REMASTER Acoustics: the space the listener of the last frame was in (None while the bus is off).
+    pub fn acoustic_space(&self) -> Option<Space> {
+        self.acoustic.as_ref().and_then(|a| a.space().copied())
+    }
+
+    /// REMASTER Acoustics (#752): how hidden each racer's car was from the ear of the last frame (0 clear .. 1 behind
+    /// the world; None: not heard, as the car you hear). Empty while the bus is off.
+    pub fn occlusion(&self) -> &[Option<f32>] {
+        self.acoustic.as_ref().map_or(&[], |a| a.occlusion())
+    }
+
+    /// REMASTER Acoustics: what the world's occlusion does to racer `i`'s sound, (volume factor, low-pass Hz or 0);
+    /// (1, 0) while the bus is off, so every other path is unchanged.
+    fn muffled(&self, i: usize) -> (f32, f32) {
+        muffle(self.occlusion().get(i).copied().flatten().unwrap_or(0.0))
+    }
+
+    /// REMASTER Acoustics (#754): what the world's occlusion does to a horn pressed by racer `i` now, (volume factor,
+    /// low-pass Hz), taken at the press. None while the bus is off or for the car you hear, so those paths stay as they were.
+    /// A car within the engine's 100 m has its eased occlusion; a horn carries further (`HORN_FAR`), so a car beyond that
+    /// gets one cast of its own (the same four rays).
+    pub fn horn_muffle(&self, sess: &Session, ear: &Ear, i: usize) -> Option<(f32, f32)> {
+        let src = sess.acoustic_source().filter(|_| self.acoustics && self.acoustic.is_some())?;
+        let rc = sess.race.racers.get(i).filter(|_| i != ear.focus)?;
+        let occ = self.occlusion().get(i).copied().flatten().unwrap_or_else(|| {
+            let p = Vec3::new(rc.car.pos.x, rc.car.pos.y + CAR_AIM, -rc.car.pos.z);
+            crate::acoustics::blocked(&|o, d, m| src.world.cast_front(o, d, m), ear.cam.pos, p)
+        });
+        Some(muffle(occ))
+    }
+
+    /// REMASTER Acoustics (#752 phase 3): cast the occlusion rays from the ear to every other car within hearing.
+    fn occlude(&mut self, sess: &Session, ear: &Ear, dt: f32) {
+        self.occlude_us = 0.0;
+        let Some(src) = sess.acoustic_source().filter(|_| self.acoustics) else { return };
+        let t0 = std::time::Instant::now();
+        let cars: Vec<Option<Vec3>> = (sess.race.racers.iter().enumerate())
+            .map(|(i, rc)| {
+                let p = Vec3::new(rc.car.pos.x, rc.car.pos.y + CAR_AIM, -rc.car.pos.z);
+                (i != ear.focus && !rc.absent() && p.distance(ear.cam.pos) < CAR_FAR).then_some(p)
+            })
+            .collect();
+        let cut = ear.cine.is_some_and(|c| c.cut);
+        self.acoustic.get_or_insert_with(Acoustics::new).occlude(&|o, d, m| src.world.cast_front(o, d, m), ear.cam.pos, &cars, cut, dt);
+        self.occlude_us = t0.elapsed().as_secs_f64() * 1e6;
+    }
+
+    /// Rain (#201): a wet race's rain loop, at the track's intensity (`weather.rs`): its voices (none in a dry race), the
+    /// level and the lightning rate. Silent until `update` sets them.
+    fn rain_voices(&self, track_n: u32, w: motor_sim::Weather) -> (Vec<VoiceId>, f32, f32) {
+        let mut rain = Vec::new();
+        let look = crate::weather::look(&self.install, track_n, w);
+        let rain_level = look.map_or(0.0, |w| w.intensity.clamp(0.0, 1.0));
+        let storm_rate = look.map_or(0.0, |w| w.lightning.max(0.0));
+        if let Some(clips) = rain_clips().filter(|_| w.wet()) {
+            for (clip, side) in clips.iter().zip([-1.0, 1.0]) {
+                rain.push(self.audio.play(clip, Params { volume: 0.0, pitch: 1.0, pan: side * RAIN_WIDTH.get(), looping: true }));
+            }
+        }
+        (rain, rain_level, storm_rate)
+    }
+
+    /// REMASTER (#756): the voices of the track's added scene (`motor_sim::props::extra_esd`): one per added object whose
+    /// `ObjEdgeColor` id an `ObjectEnvSound` line of the added `.esd` names, playing an embedded sound. Made once, silent
+    /// until `update` lets them be heard (the World fill switch is `set_extras`, so F9 never makes or drops a voice).
+    fn extra_voices(&mut self, track_n: u32, race: &Race, env: &mut Vec<EnvSound>) {
+        let Some(text) = motor_sim::props::extra_esd(&format!("Tracks\\Track{track_n}")) else { return };
+        let cfg = motor_data::cfg::Config::parse(text.as_bytes());
+        for e in cfg.all("ObjectEnvSound") {
+            let f = |i: usize| e.f32(i).unwrap_or(0.0);
+            let (Some(id), Some(clip)) = (e.f32(0), e.values.get(1).and_then(|n| embedded_sound(n))) else { continue };
+            let pitch = if f(4) > 0.0 { f(4) } else { 1.0 };
+            let props = &race.props;
+            for (i, _) in props.props.iter().enumerate().filter(|(_, p)| props.meshes[p.mesh].extra && p.env_sound != 0 && p.env_sound as f32 == id) {
+                let voice = self.audio.play(clip, Params { volume: 0.0, pitch, pan: 0.0, looping: true });
+                env.push(EnvSound { voice, pos: Vec3::ZERO, prop: Some(i), pitch, min: f(5), max: f(6).max(f(5) + 1.0), volume: f(3), extra: true, last: None, speed: 0.0, level: 0.0 });
+            }
+        }
+    }
+
     /// Start the race's voices for .trk `track_n`.
     pub fn start(&mut self, track_n: u32, race: &Race) {
         let n = race.racers.len();
@@ -987,7 +1368,7 @@ impl RaceAudio {
                 // pitch 0 in the .esd files = the sample's own rate [I: DirectSound frequency 0]
                 let pitch = if f(3) > 0.0 { f(3) } else { 1.0 };
                 if let Some(voice) = self.play(&sample, Params { volume: 0.0, pitch, pan: 0.0, looping: true }) {
-                    env.push(EnvSound { voice, pos: Vec3::new(f(6), f(7), f(8)), prop: None, pitch, min: f(4), max: f(5).max(f(4) + 1.0), volume: f(2) });
+                    env.push(EnvSound { voice, pos: Vec3::new(f(6), f(7), f(8)), prop: None, pitch, min: f(4), max: f(5).max(f(4) + 1.0), volume: f(2), extra: false, last: None, speed: 0.0, level: 0.0 });
                 }
             }
             // ObjectEnvSound n sample priority volume pitch mindistance maxdistance: one voice
@@ -997,9 +1378,9 @@ impl RaceAudio {
                 let f = |i: usize| e.f32(i).unwrap_or(0.0);
                 let (Some(id), Some(sample)) = (e.f32(0), e.values.get(1)) else { continue };
                 let pitch = if f(4) > 0.0 { f(4) } else { 1.0 };
-                for (i, _) in props.iter().enumerate().filter(|(_, p)| p.env_sound != 0 && p.env_sound as f32 == id) {
+                for (i, _) in props.iter().enumerate().filter(|(_, p)| p.env_sound != 0 && p.env_sound as f32 == id && !race.props.meshes[p.mesh].extra) {
                     if let Some(voice) = self.play(sample, Params { volume: 0.0, pitch, pan: 0.0, looping: true }) {
-                        env.push(EnvSound { voice, pos: Vec3::ZERO, prop: Some(i), pitch, min: f(5), max: f(6).max(f(5) + 1.0), volume: f(3) });
+                        env.push(EnvSound { voice, pos: Vec3::ZERO, prop: Some(i), pitch, min: f(5), max: f(6).max(f(5) + 1.0), volume: f(3), extra: false, last: None, speed: 0.0, level: 0.0 });
                     }
                 }
             }
@@ -1010,6 +1391,8 @@ impl RaceAudio {
                 }
             }
         }
+        self.extra_voices(track_n, race, &mut env);
+        let (rain, rain_level, storm_rate) = self.rain_voices(track_n, race.weather());
         self.voices = Some(Voices {
             engine,
             blend: EngineBlend::default(),
@@ -1019,6 +1402,12 @@ impl RaceAudio {
             body,
             air,
             env,
+            rain,
+            weather: race.weather(),
+            rain_level,
+            rain_open: f32::NAN,
+            storm_rate,
+            thunder_t: f32::NAN,
             ai_slide: vec![None; n],
             surface: None,
             spin: None,
@@ -1046,6 +1435,20 @@ impl RaceAudio {
     pub fn stop(&mut self) {
         self.audio.with(|m| m.stop_all());
         self.voices = None;
+        if self.acoustic.take().is_some() {
+            self.audio.set_env(None);
+        }
+    }
+
+    /// Rain (#648): how open to the sky the listener of the last frame was (1 in the open, 0 under cover); None without a rain loop
+    pub fn rain_open(&self) -> Option<f32> {
+        self.voices.as_ref().filter(|v| !v.rain.is_empty() && !v.rain_open.is_nan()).map(|v| v.rain_open)
+    }
+
+    /// REMASTER (#756): the speed level (0..1) each added object's voice (a skyway train) was set to in the last frame, for
+    /// `--record-audio`'s report; empty without such voices.
+    pub fn extra_levels(&self) -> Vec<f32> {
+        self.voices.as_ref().map_or_else(Vec::new, |v| v.env.iter().filter(|e| e.extra).map(|e| e.level).collect())
     }
 
     /// Mute the race (paused, frozen) without losing its voices.
@@ -1058,6 +1461,9 @@ impl RaceAudio {
         for e in &ra.env {
             self.audio.set(e.voice, mute);
         }
+        for v in &ra.rain {
+            self.audio.set(*v, mute);
+        }
         let tyres = [ra.spin, ra.slide, ra.contact, ra.slide1, ra.tail];
         for v in ra.ai_slide.iter().chain(tyres.iter()).flatten().chain(&ra.burst) {
             self.audio.set(*v, mute);
@@ -1068,6 +1474,14 @@ impl RaceAudio {
     pub fn update(&mut self, sess: &Session, ear: &Ear, dt: f32) {
         let Some(mut ra) = self.voices.take() else { return };
         let race = &sess.race;
+        // the weather changed in a running race (the cheat `makeitrain`): the rain loop and the thunder follow it
+        if race.weather() != ra.weather {
+            for v in std::mem::take(&mut ra.rain) {
+                self.audio.stop(v);
+            }
+            (ra.rain, ra.rain_level, ra.storm_rate) = self.rain_voices(race.track, race.weather());
+            (ra.weather, ra.rain_open, ra.thunder_t) = (race.weather(), f32::NAN, f32::NAN);
+        }
         let me = &race.racers[ear.focus];
         let t = &me.telemetry;
         // listener: the camera (view space; game positions convert with z negated, 0x485168)
@@ -1076,13 +1490,7 @@ impl RaceAudio {
             let f = ear.cam.forward();
             Vec3::new(f.x, 0.0, f.z).normalize_or(Vec3::NEG_Z)
         };
-        // CLASSIC 0x484a00: a 3D record's (volume, pan) for our mixer
-        let place = |game_pos: Vec3, min: f32, max: f32, volume: f32| -> (f32, f32) {
-            let p = Vec3::new(game_pos.x, game_pos.y, -game_pos.z) - lp;
-            let g = falloff(p.length(), min, max);
-            let (l, r) = spread(p.dot(lr), p.dot(lf));
-            to_mixer(volume * g * l, volume * g * r)
-        };
+        let place = |game_pos: Vec3, min: f32, max: f32, volume: f32| -> (f32, f32) { place_at(lp, lr, lf, game_pos, min, max, volume) };
         // 0x756ce0: the in-car camera (0x4b7b10, set with the listener at 0x483b20)
         let in_car = ear.in_car;
         // REMASTER cine: Doppler factors per source (racers, then env) from the change of distance
@@ -1119,7 +1527,9 @@ impl RaceAudio {
 
         // ---- engine: six samples at one rpm pitch (0x483efe..0x48405c) [CLASSIC]
         // `b` = the echo channel of the centreline at the heard car's arc (0x425bab -> P+0xc28, 07-audio 7.2) [O]
-        let echo = race.line.echo_at(me.progress.s);
+        // REMASTER Acoustics (#752): with `ECHO_LOOPS_WITH_REVERB` off the reverb alone makes the tunnel sound
+        let reverb_only = self.acoustics && sess.acoustic_source().is_some() && !ECHO_LOOPS_WITH_REVERB.get();
+        let echo = if reverb_only { 0.0 } else { race.line.echo_at(me.progress.s) };
         let pitch = engine_pitch(t.rpm);
         let vols = match self.engine_sound {
             EngineSound::Classic => {
@@ -1179,26 +1589,37 @@ impl RaceAudio {
         }
 
         // ---- other cars (0x4845e5): enemyeng and the slide loop, both 3D records of 0x483b41
-        // CLASSIC: remote cars are silent (0x483dd1, 07-audio 7.2); ghost cars are not racers here, so they stay out of this loop
+        // Every racer but the followed one, a network car too (#7 decision 11, design choice: the original silences its
+        // remote cars, 0x483dd1, 07-audio 7.2): a network car's rpm comes from its owner's samples, the other drivers of a
+        // weekly run too (#578, decided with the user 2026-11-20), but not its empty seats (`Racer::absent`). Ghost cars
+        // (and a run's best-lap ghosts) are not racers here, so they stay out of this loop
+        // REMASTER Acoustics (#752 phase 3): a car the world hides from the ear is quieter and duller
+        self.occlude(sess, ear, dt);
         for (i, rc) in race.racers.iter().enumerate() {
-            let silent = i == ear.focus || rc.progress.eliminated_ms.is_some();
-            let (volume, pan) = if silent { (0.0, 0.0) } else { place(rc.car.pos, 10.0, 100.0, 0.6) };
+            let silent = i == ear.focus || rc.absent();
+            let (volume, pan) = if silent { (0.0, 0.0) } else { place(rc.car.pos, CAR_NEAR, CAR_FAR, 0.6) };
+            let (hide, low_pass) = self.muffled(i);
+            // the occlusion's low-pass on top of the voice's own tone; with the bus on the filter is always in (flat
+            // when clear, which passes the signal bit for bit), so it never switches in or out under a playing voice
+            let dull = |tone: Option<Tone>| if self.acoustic.is_some() { Some(Tone { low_pass, ..tone.unwrap_or_default() }) } else { tone };
             if let Some(v) = ra.ai.get(i).copied().flatten() {
                 // REMASTER Enhanced: each car's own character
                 let ch = (self.engine_sound == EngineSound::Enhanced).then(|| character(rc.car_id));
                 let (cp, cl) = ch.map_or((1.0, 1.0), |c| (c.pitch, c.level()));
-                self.audio.set(v, Params { volume: volume * self.sfx * cl, pitch: (rc.telemetry.rpm * AI_PITCH_PER_RPM.get() + PITCH_BASE.get()).max(0.05) * dop[i] * cp, pan, looping: true });
-                if let Some(c) = ch {
-                    self.audio.set_tone(v, Some(c.tone()));
-                }
+                self.audio.set(v, Params { volume: volume * self.sfx * cl * hide, pitch: (rc.telemetry.rpm * AI_PITCH_PER_RPM.get() + PITCH_BASE.get()).max(0.05) * dop[i] * cp, pan, looping: true });
+                self.audio.set_tone(v, dull(ch.map(|c| c.tone())));
             }
+            let slide_tone = dull(None);
             // spin.wav from 36102, pitch 0.93, (slide * 0.15 + 0.1) * 0.7 while sliding (0x4845fd)
             let c = &rc.car;
-            let want = (!silent && c.sliding && !c.wheelspin && !c.brake_locked).then(|| place(c.pos, 10.0, 100.0, (c.slide * 0.15 + 0.1) * 0.7));
+            let want = (!silent && c.sliding && !c.wheelspin && !c.brake_locked).then(|| place(c.pos, CAR_NEAR, CAR_FAR, (c.slide * 0.15 + 0.1) * 0.7));
             let mut slot = ra.ai_slide.get_mut(i).and_then(Option::take);
             match want {
-                Some((volume, pan)) => self.keep(&mut slot, "spin.wav", Some((36102, usize::MAX)), Params { volume, pitch: 0.93 * dop[i], pan, looping: true }),
+                Some((volume, pan)) => self.keep(&mut slot, "spin.wav", Some((36102, usize::MAX)), Params { volume: volume * hide, pitch: 0.93 * dop[i], pan, looping: true }),
                 None => self.stop_slot(&mut slot),
+            }
+            if let Some(v) = slot {
+                self.audio.set_tone(v, slide_tone);
             }
             if let Some(s) = ra.ai_slide.get_mut(i) {
                 *s = slot;
@@ -1206,11 +1627,62 @@ impl RaceAudio {
         }
 
         // ---- ambience
-        for (k, e) in ra.env.iter().enumerate() {
+        for (k, e) in ra.env.iter_mut().enumerate() {
             let pos = e.prop.and_then(|i| race.props.props.get(i)).map_or(e.pos, |p| p.pose.pos);
             let boost = if e.prop.is_some() { OBJECT_GAIN.get() } else { 1.0 };
             let (volume, pan) = place(pos, e.min, e.max, e.volume * 0.5 * boost);
-            self.audio.set(e.voice, Params { volume: volume * self.amb, pitch: e.pitch * dop[race.racers.len() + k], pan, looping: true });
+            // REMASTER (#756): an added object (a skyway train) is heard while it is drawn and not hidden underground, with
+            // the level and pitch of its speed: nothing standing, full from `TRAIN_FULL_SPEED`
+            let (mut level, mut shift) = (1.0, 1.0);
+            if e.extra {
+                if let Some(last) = e.last.filter(|l| dt > 0.0 && (pos - *l).length() < TRAIN_CUT_M) {
+                    let v = (pos - last).length() / dt;
+                    e.speed += (v - e.speed) * (1.0 - (-dt / TRAIN_SPEED_EASE_S).exp());
+                }
+                e.last = Some(pos);
+                let r = train_ratio(e.speed);
+                level = if self.extras && pos.y > HIDDEN_BELOW_Y { r } else { 0.0 };
+                e.level = level;
+                shift = TRAIN_PITCH_MIN.get() + (1.0 - TRAIN_PITCH_MIN.get()) * r;
+            }
+            self.audio.set(e.voice, Params { volume: volume * self.amb * level, pitch: e.pitch * shift * dop[race.racers.len() + k], pan, looping: true });
+        }
+        // Rain (#201): everywhere at once, quieter from inside or on the car
+        // #648: under cover (a tunnel, a roof: the cast of the camera's shelter, #641) it is quieter and duller, eased about a
+        // second; the open road (and a session without the cast) is exactly the loop as before
+        if !ra.rain.is_empty() {
+            let target = sess.shelter_at(ear.cam.pos);
+            ra.rain_open = if ra.rain_open.is_nan() || ear.cine.is_some_and(|c| c.cut) {
+                target
+            } else {
+                let d = crate::drive::SHELTER_EASE * dt;
+                ra.rain_open + (target - ra.rain_open).clamp(-d, d)
+            };
+        }
+        let (cover, tone) = rain_cover(ra.rain_open);
+        let rain = ra.rain_level * RAIN_LEVEL.get() * self.amb * if ear.enclosed { RAIN_INSIDE.get() } else { 1.0 } * cover;
+        for (v, side) in ra.rain.iter().zip([-1.0, 1.0]) {
+            self.audio.set(*v, Params { volume: rain, pitch: 1.0, pan: side * RAIN_WIDTH.get(), looping: true });
+            self.audio.set_tone(*v, tone);
+        }
+        // Thunder (#201 phase 7, `lightning.rs`): every strike whose clap reaches the camera since the last frame. The strikes are a
+        // function of the race clock, so a replay, a seek and a restart hear the same ones; a jump of the clock plays none
+        if ra.storm_rate > 0.0 {
+            if let Some(c) = sess.storm_clock() {
+                let last = std::mem::replace(&mut ra.thunder_t, c.t);
+                if c.t > last && c.t - last <= THUNDER_JUMP {
+                    let (inside, yaw) = (if ear.enclosed { RAIN_INSIDE.get() } else { 1.0 }, ear.cam.yaw);
+                    for k in c.storm(ra.storm_rate).thunder_between(last, c.t) {
+                        let Some(clip) = thunder_clips().map(|cl| &cl[k.clip.min(2)]) else { break };
+                        let near = crate::lightning::LIGHTNING_NEAR_KM.get().max(0.1);
+                        let volume = THUNDER_LEVEL.get() * (near / k.km.max(0.1)).clamp(0.15, 1.0) * self.amb * inside;
+                        // from the strike's bearing against the camera's (a forced strike is straight ahead); a little pitch variety
+                        let pan = if k.forced { 0.0 } else { (k.az - yaw).sin() * THUNDER_WIDTH.get() };
+                        let pitch = 0.9 + 0.2 * (k.seed & 0xff) as f32 / 255.0;
+                        self.audio.play(clip, Params { volume, pitch, pan, looping: false });
+                    }
+                }
+            }
         }
 
         // ---- tyres (0x484117..0x484339): the surface is the wheel material with the highest
@@ -1318,10 +1790,12 @@ impl RaceAudio {
             if !playing {
                 // PATCH30 0x4b7129: v / 30 * 0.9 + 0.1 (1998 0.5 + 0.5 * v / 30); the .esd volume is not used
                 let volume = (b.impact / 30.0 * 0.9 + 0.1).min(1.0);
+                // REMASTER (#674): a fill solid (a lamp post) sounds like a car hit; no `.esd` sound has its id
+                let carlike = b.id == 0 || b.id == motor_sim::solids::BUMP_ID;
                 let (sample, pitch, volume) = match ra.body_hits.get(b.id as usize).and_then(Option::as_ref) {
-                    Some((sample, pitch)) if b.id != 0 => (Some(sample.clone()), *pitch, volume),
-                    None if b.id != 0 => (None, 0.0, volume),
-                    // a car (id 0): majcrash from 30 m/s, else barrel / crash2 (pitch 0.8) alternating
+                    Some((sample, pitch)) if !carlike => (Some(sample.clone()), *pitch, volume),
+                    None if !carlike => (None, 0.0, volume),
+                    // a car (id 0) or a solid: majcrash from 30 m/s, else barrel / crash2 (pitch 0.8) alternating
                     _ => {
                         match (b.impact >= 30.0, ra.alternate()) {
                             (true, _) => (Some("majcrash.wav".to_string()), 0.0, 1.0),
@@ -1376,7 +1850,51 @@ impl RaceAudio {
                 self.one_shot("finish2.wav", 1.0);
             }
         }
+        self.acoustic_step(sess, ear, &ra, dt);
         self.voices = Some(ra);
+    }
+
+    /// REMASTER Acoustics (#752): cast the probe from the ear, set the reverb's space and send the car sounds to it: the
+    /// car you hear (engine and its layers, turbo, tyres, hits), the other cars and their slides. The cabin hum, the
+    /// track ambience, the rain, the thunder and the cues stay dry. A hidden car's send makes up the level its occlusion
+    /// took from the voice, so its reverb is as loud as in the open (duller: the send is after the voice's low-pass).
+    /// Nothing happens with the bus off (Classic).
+    fn acoustic_step(&mut self, sess: &Session, ear: &Ear, ra: &Voices, dt: f32) {
+        let Some(src) = sess.acoustic_source().filter(|_| self.acoustics) else {
+            if self.acoustic.take().is_some() {
+                self.audio.set_env(None);
+            }
+            return;
+        };
+        let t0 = std::time::Instant::now();
+        let probe = self.acoustic.get_or_insert_with(Acoustics::new);
+        let cut = ear.cine.is_some_and(|c| c.cut);
+        let env = probe.step(&|o, d, m| src.world.cast_front(o, d, m), ear.cam.pos, ear.cam.right(), ear.in_car, cut, dt);
+        self.audio.set_env(Some(env));
+        let us = t0.elapsed().as_secs_f64() * 1e6 + self.occlude_us;
+        self.probe_us = (self.probe_us.0 + us, self.probe_us.1 + 1);
+        self.probe_total = (self.probe_total.0 + us, self.probe_total.1 + 1);
+        if self.probe_us.1 >= PROBE_LOG {
+            log::debug!(target: "audio", "acoustics: probe {:.0} us a frame", self.probe_us.0 / self.probe_us.1 as f64);
+            self.probe_us = (0.0, 0);
+        }
+        let hits = [ra.scrape.as_ref().map(|h| h.v), ra.weak.as_ref().map(|h| h.v), ra.hard, ra.body_hit.map(|(v, _)| v)];
+        let tyres = [ra.spin, ra.slide, ra.contact, ra.slide1, ra.tail, ra.turbo, ra.air];
+        let voices = ra.engine.iter().chain(ra.body.iter()).chain(tyres.iter()).chain(hits.iter()).flatten().chain(ra.burst.iter());
+        for v in voices {
+            self.audio.set_send(*v, 1.0);
+        }
+        for (i, others) in ra.ai.iter().zip(&ra.ai_slide).enumerate() {
+            let send = 1.0 / self.muffled(i).0.max(1e-3);
+            for v in [others.0, others.1].into_iter().flatten() {
+                self.audio.set_send(*v, send);
+            }
+        }
+    }
+
+    /// REMASTER Acoustics: the probe's mean cost since `new`, in microseconds a frame (0 before a frame).
+    pub fn probe_us(&self) -> f64 {
+        if self.probe_total.1 == 0 { 0.0 } else { self.probe_total.0 / self.probe_total.1 as f64 }
     }
 }
 
@@ -1388,6 +1906,42 @@ mod tests {
         (a - b).abs() < 1e-5
     }
 
+    /// #756: the embedded train loop decodes, is a mono loop of about 6 s, and its seam is no rougher than the loop itself.
+    #[test]
+    fn train_loop_is_seamless() {
+        let c = train_clip().expect("the embedded loop decodes");
+        assert!((5.5..6.5).contains(&c.seconds()), "{} s", c.seconds());
+        let d = &c.data;
+        let mean_step = d.windows(2).map(|w| (w[1] - w[0]).abs()).sum::<f32>() / (d.len() - 1) as f32;
+        let seam = (d[0] - d[d.len() - 1]).abs();
+        assert!(seam < 4.0 * mean_step, "seam step {seam} vs mean step {mean_step}");
+        assert!(d.iter().all(|s| s.abs() <= 1.0));
+    }
+
+    /// #756: the added `.esd` of Atlantika names the embedded loop for the wagons' id, and the scene gives the id to the wagons only.
+    #[test]
+    fn added_esd_names_the_embedded_loop() {
+        let esd = motor_sim::props::extra_esd("Tracks\\Track4").expect("track 4 adds an .esd");
+        let cfg = motor_data::cfg::Config::parse(esd.as_bytes());
+        let line = cfg.all("ObjectEnvSound").next().expect("a line");
+        assert_eq!(line.f32(0), Some(18.0));
+        assert!(embedded_sound(line.values.get(1).unwrap()).is_some());
+        assert!(motor_sim::props::extra_esd("Tracks\\Track3").is_none());
+        let scene = motor_data::cfg::parse_lwsc(motor_sim::props::extra_scene("Tracks\\Track4").unwrap().as_bytes()).unwrap();
+        let wagons: Vec<_> = scene.objects.iter().filter(|o| o.name.eq_ignore_ascii_case("hs_wagon")).collect();
+        assert_eq!(wagons.len(), 2);
+        assert!(scene.objects.iter().all(|o| (o.env_sound == 18) == o.name.eq_ignore_ascii_case("hs_wagon")));
+    }
+
+    /// #756: a train's level is nothing standing, full from `TRAIN_FULL_SPEED`, and rises monotonically between.
+    #[test]
+    fn train_level_follows_speed() {
+        assert_eq!(train_ratio(0.0), 0.0);
+        assert!(close(train_ratio(TRAIN_FULL_SPEED.get()), 1.0));
+        assert!(close(train_ratio(3.0 * TRAIN_FULL_SPEED.get()), 1.0));
+        assert!(train_ratio(5.0) > 0.0 && train_ratio(5.0) < train_ratio(10.0) && train_ratio(10.0) < 1.0);
+    }
+
     #[test]
     fn doppler_rises_coming_and_drops_going() {
         assert_eq!(doppler_factor(0.0), 1.0);
@@ -1396,6 +1950,19 @@ mod tests {
         // a jump (a cut not caught) stays within the range
         assert_eq!(doppler_factor(-1.0e4), DOPPLER_MAX.get());
         assert_eq!(doppler_factor(1.0e4), DOPPLER_MIN.get());
+    }
+
+    /// #648: the open road is the plain loop; cover turns it down and dull, and the cut-off rises with the sky
+    #[test]
+    fn rain_cover_dulls_and_dims_the_loop_under_a_roof() {
+        // the open road is the loop with the rain tone (None while every tone value is flat)
+        assert_eq!(rain_cover(1.0), (1.0, rain_tone()));
+        assert_eq!(rain_cover(f32::NAN), (1.0, rain_tone()));
+        let (g0, t0) = rain_cover(0.0);
+        assert!(close(g0, RAIN_COVER.get()));
+        assert!(close(t0.expect("tone").low_pass, RAIN_COVER_LP_HZ.get()));
+        let (g5, t5) = rain_cover(0.5);
+        assert!(g5 > g0 && g5 < 1.0 && t5.expect("tone").low_pass > t0.expect("tone").low_pass);
     }
 
     #[test]

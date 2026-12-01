@@ -133,6 +133,10 @@ pub fn write_lwmo(m: &Motion) -> String {
 pub struct SceneObject {
     /// file stem of the `.lwo` path; the game loads `<track>/Objects/<stem>.myo`
     pub name: String,
+    /// REMASTER (#756): the install folder of a relative `LoadObject` path ending in `Objects\<file>`
+    /// (`Tracks\Track3\Objects\Je_tagd.lwo` -> `Tracks/Track3`), the track an added scene borrows the
+    /// object from; None for the shipped scenes' absolute `S:\Projects\...` paths
+    pub dir: Option<String>,
     /// inline motion (`ObjectMotion (unnamed)`); `Err(name)` for a motion file the game would
     /// load separately (0x456be4; no shipped scene has one)
     pub motion: std::result::Result<Motion, String>,
@@ -184,7 +188,13 @@ pub fn parse_lwsc(bytes: &[u8]) -> Result<Scene> {
                 let path = arg.unwrap_or("");
                 let file = path.rsplit('\\').next().unwrap_or(path);
                 let name = file.split('.').next().unwrap_or(file).to_string();
-                scene.objects.push(SceneObject { name, motion: Err(String::new()), end_behavior: 1, unseen_by_rays: false, polygon_size: None, col_sound: 0, env_sound: 0 });
+                let dir = (!path.contains(':'))
+                    .then(|| path.rsplit_once('\\'))
+                    .flatten()
+                    .and_then(|(d, _)| d.rsplit_once('\\'))
+                    .filter(|(_, o)| o.eq_ignore_ascii_case("Objects"))
+                    .map(|(b, _)| b.replace('\\', "/"));
+                scene.objects.push(SceneObject { name, dir, motion: Err(String::new()), end_behavior: 1, unseen_by_rays: false, polygon_size: None, col_sound: 0, env_sound: 0 });
             }
             ("ObjectMotion", Some(o)) => {
                 if arg == Some("(unnamed)") {
@@ -260,5 +270,15 @@ mod tests {
         assert!(s.objects[1].unseen_by_rays);
         assert_eq!((o.col_sound, s.objects[1].col_sound), (7, 0));
         assert_eq!((o.env_sound, s.objects[1].env_sound), (0, 12));
+        assert_eq!((o.dir.as_deref(), s.objects[1].dir.as_deref()), (None, None));
+    }
+
+    /// #756: a relative `LoadObject` path keeps the track folder it borrows the object from.
+    #[test]
+    fn lwsc_borrowed_object_keeps_its_folder() {
+        let text = b"LWSC\n1\n\nLoadObject Tracks\\Track3\\Objects\\Je_tagd.lwo\nUnseenByRays 1\nShadowOptions 0\n\nLoadObject Tracks\\Track3\\Je_tagd.lwo\n";
+        let s = parse_lwsc(text).unwrap();
+        assert_eq!((s.objects[0].name.as_str(), s.objects[0].dir.as_deref()), ("Je_tagd", Some("Tracks/Track3")));
+        assert_eq!(s.objects[1].dir, None, "only a path through an Objects folder names one");
     }
 }

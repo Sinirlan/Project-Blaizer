@@ -1,11 +1,17 @@
 [workspace]
 resolver = "2"
-members = ["crates/motor-data", "crates/motorview", "crates/motor-sim", "crates/motor-audio", "crates/motor-tune", "crates/motorinstall", "crates/motor-version"]
+members = ["crates/motor-data", "crates/motorview", "crates/motor-sim", "crates/motor-audio", "crates/motor-tune", "crates/motorinstall", "crates/motor-version", "crates/motor-net", "crates/motor-log"]
 
 [workspace.package]
-version = "0.9.3"
+version = "0.9.4"
 edition = "2021"
 license = "AGPL-3.0-or-later"
 
 [profile.release]
 opt-level = 3
+# #637: file and line in crash backtraces (motorhead.log)
+debug = "line-tables-only"
+
+# (our crates only: the dependencies' line tables would triple the binary)
+[profile.release.package."*"]
+debug = false

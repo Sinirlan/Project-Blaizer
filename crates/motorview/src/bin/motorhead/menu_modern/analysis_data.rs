@@ -233,13 +233,9 @@ fn refusal_ask(path: &Path, r: &Refusal) -> AnaAsk {
     }
 }
 
-/// A folder as the card and the requester name it: under the home folder as `~/…`.
+/// A folder as the card and the requester name it: under the home folder as `~/…` (#637: shared with the log).
 fn folder_label(dir: &Path) -> String {
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
-    match home.as_ref().and_then(|h| dir.strip_prefix(h).ok()) {
-        Some(r) => std::iter::once("~".to_string()).chain(r.components().map(|c| c.as_os_str().to_string_lossy().into_owned())).collect::<Vec<_>>().join("/"),
-        None => dir.display().to_string(),
-    }
+    motor_log::home_label(dir)
 }
 
 /// `label` shortened from the left to at most `max` characters for the card's one line: whole folders from the end behind

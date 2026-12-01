@@ -52,7 +52,7 @@ const CURSOR_STEP: usize = 8;
 
 /// A closed outline drawn dashed: dashes of about `on` and gaps of about `off` (canvas px), the period fitted so the dashes meet
 /// round the corner (a CSS `border: dashed`).
-fn dashed_outline(m: &mut Mesh, pts: &[[f32; 2]], on: f32, off: f32, width: f32, col: [f32; 4], px: f32) {
+pub(super) fn dashed_outline(m: &mut Mesh, pts: &[[f32; 2]], on: f32, off: f32, width: f32, col: [f32; 4], px: f32) {
     let n = pts.len();
     if n < 3 || on <= 0.0 {
         return;
@@ -245,6 +245,8 @@ impl Game {
         let (r, col) = (i == 1, SIDE_COL[i]);
         let a = &self.analysis;
         let rect = (d.x(x), d.y(y), d.d(w), d.d(h));
+        // REMASTER (#557): a click selects the side, a click on the selected one opens its lap picker
+        menu_hits::hit(menu_hits::MenuAct::Row { i, act: menu_hits::RowAct::Open }, [rect.0, rect.1, rect.2, rect.3]);
         let mut m = Mesh::default();
         glass_panel(&mut m, d, rect);
         if a.side == i && a.picker.is_none() {
@@ -628,6 +630,8 @@ impl Game {
         for (r, k) in (first..total.min(first + PICK_ROWS)).enumerate() {
             let (rx, ry) = (x + 18.0, y + 78.0 + 40.0 * r as f32);
             let on = k == sel;
+            // REMASTER (#557): a click selects the lap (or BROWSE FILES), a click on the selected one loads it
+            menu_hits::hit(menu_hits::MenuAct::Row { i: k, act: menu_hits::RowAct::Open }, menu_hits::design(d, (rx, ry, rw, 38.0)));
             let Some(row) = list.get(k) else {
                 self.ana_browse_row(b, d, (rx, ry, rw), on, pulse);
                 continue;

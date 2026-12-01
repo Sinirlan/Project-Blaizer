@@ -50,8 +50,10 @@ pub enum Delta {
 pub fn enabled(p: &Piece, mode: Mode) -> [bool; 3] {
     match (mode, &p.shape) {
         (Mode::Handles, _) | (_, Shape::Skirt { .. }) => [false; 3],
-        (Mode::Rotate, Shape::Hill { .. }) => [false, true, false],
-        (Mode::Rotate, Shape::Plant { .. } | Shape::Model { .. } | Shape::Object { .. } | Shape::Stamp { .. } | Shape::Cloud { .. }) => [false, true, false],
+        (Mode::Rotate, Shape::Hill { .. } | Shape::Cliff { .. }) => [false, true, false],
+        (Mode::Rotate, Shape::Plant { .. } | Shape::Model { .. } | Shape::Object { .. } | Shape::Stamp { .. } | Shape::Cloud { .. } | Shape::Hide { .. } | Shape::Cover { .. } | Shape::Lamp { .. }) => [false, true, false],
+        // a lamp post (#673) scales its height: Y only
+        (Mode::Scale, Shape::Lamp { .. }) => [false, true, false],
         (Mode::Scale, Shape::Wall { .. }) => [true, true, false],
         (Mode::Scale, Shape::Ground { .. }) => [true, false, true],
         _ => [true; 3],
@@ -69,7 +71,7 @@ pub fn axes(p: &Piece, mode: Mode) -> [Vec3; 3] {
             let r = block_rotation(*yaw, *pitch, *roll);
             AXES.map(|a| r * a)
         }
-        Shape::Cloud { yaw, .. } => {
+        Shape::Cloud { yaw, .. } | Shape::Hide { yaw, .. } | Shape::Cover { yaw, .. } => {
             let r = block_rotation(*yaw, 0.0, 0.0);
             AXES.map(|a| r * a)
         }
@@ -87,6 +89,8 @@ pub fn pivot(p: &Piece, y: f32) -> Vec3 {
     match &p.shape {
         Shape::Block { centre, size, yaw, pitch, roll, .. } => Vec3::from(*centre) + block_rotation(*yaw, *pitch, *roll) * Vec3::new(0.0, size[1] / 2.0, 0.0),
         Shape::Wall { from, to, height } => (Vec3::from(*from) + Vec3::from(*to)) / 2.0 + Vec3::Y * height / 2.0,
+        // a hide box (#687) turns about Y only, so its middle is straight over its base
+        Shape::Hide { centre, size, .. } | Shape::Cover { centre, size, .. } => Vec3::from(*centre) + Vec3::Y * size[1] / 2.0,
         _ => {
             let hs = handles(p, y);
             hs.iter().sum::<Vec3>() / hs.len().max(1) as f32
@@ -116,7 +120,7 @@ pub fn apply(base: &Piece, delta: Delta, vertex: Option<usize>, y: f32) -> Piece
                         q.1 = Some(to.y);
                     }
                 }
-                Shape::Hill { points, .. } => {
+                Shape::Hill { points, .. } | Shape::Cliff { points, .. } => {
                     if let Some(q) = points.get_mut(i).filter(|q| q.1.is_none()) {
                         q.1 = Some(to.y);
                     }
@@ -133,7 +137,7 @@ pub fn apply(base: &Piece, delta: Delta, vertex: Option<usize>, y: f32) -> Piece
             }
         }
         Delta::Rotate(q) => {
-            if let Shape::Model { yaw, .. } | Shape::Plant { yaw, .. } | Shape::Object { yaw, .. } | Shape::Stamp { yaw, .. } | Shape::Cloud { yaw, .. } = &mut p.shape {
+            if let Shape::Model { yaw, .. } | Shape::Plant { yaw, .. } | Shape::Object { yaw, .. } | Shape::Stamp { yaw, .. } | Shape::Cloud { yaw, .. } | Shape::Hide { yaw, .. } | Shape::Cover { yaw, .. } | Shape::Lamp { yaw, .. } = &mut p.shape {
                 // about Y only (the gizmo offers no other axis): the turn adds to the plant's or model's yaw
                 let (a, _, _) = q.to_euler(glam::EulerRot::YXZ);
                 *yaw = (*yaw + a.to_degrees()).rem_euclid(360.0);
@@ -153,10 +157,13 @@ pub fn apply(base: &Piece, delta: Delta, vertex: Option<usize>, y: f32) -> Piece
                 Shape::Block { size, .. } => size[axis] = (size[axis] * f).max(0.1),
                 // a cloud keeps its centre: it grows both ways along its own axis
                 Shape::Cloud { size, .. } => size[axis] = (size[axis] * f).max(1.0),
+                // a hide box keeps its base centre like a block (#687): it grows up from the base
+                Shape::Hide { size, .. } | Shape::Cover { size, .. } => size[axis] = (size[axis] * f).max(0.1),
                 Shape::Plant { scale, .. } | Shape::Model { scale, .. } | Shape::Object { scale, .. } | Shape::Stamp { scale, .. } => *scale = (*scale * f).clamp(0.05, 50.0),
                 Shape::Wall { height, .. } if axis == 1 => *height = (*height * f).max(0.1),
-                Shape::Hill { height, .. } if axis == 1 => *height = (*height * f).max(0.5),
-                Shape::Skirt { .. } => {}
+                Shape::Hill { height, .. } | Shape::Cliff { height, .. } if axis == 1 => *height = (*height * f).max(0.5),
+                Shape::Lamp { height, .. } if axis == 1 => *height = (*height * f).clamp(0.5, 40.0),
+                Shape::Skirt { .. } | Shape::Lamp { .. } => {}
                 _ => {
                     // the handles' distance from the pivot along `dir` grows by `f`
                     for (i, h) in hs.iter().enumerate() {
@@ -174,18 +181,18 @@ pub fn apply(base: &Piece, delta: Delta, vertex: Option<usize>, y: f32) -> Piece
 /// point stays draped unless the change had a vertical part. Other pieces, or a `crest` of the wrong
 /// length, go to `apply` as they are.
 pub fn apply_crest(base: &Piece, delta: Delta, vertex: Option<usize>, y: f32, crest: &[f32]) -> Piece {
-    let Shape::Hill { points, .. } = &base.shape else { return apply(base, delta, vertex, y) };
+    let (Shape::Hill { points, .. } | Shape::Cliff { points, .. }) = &base.shape else { return apply(base, delta, vertex, y) };
     if crest.len() != points.len() {
         return apply(base, delta, vertex, y);
     }
     let mut baked = base.clone();
-    if let Shape::Hill { points: bp, .. } = &mut baked.shape {
+    if let Shape::Hill { points: bp, .. } | Shape::Cliff { points: bp, .. } = &mut baked.shape {
         for (q, &c) in bp.iter_mut().zip(crest) {
             q.1.get_or_insert(c);
         }
     }
     let mut out = apply(&baked, delta, vertex, y);
-    if let Shape::Hill { points: op, .. } = &mut out.shape {
+    if let Shape::Hill { points: op, .. } | Shape::Cliff { points: op, .. } = &mut out.shape {
         for ((o, b), &c) in op.iter_mut().zip(points).zip(crest) {
             if b.1.is_none() && o.1.is_some_and(|v| (v - c).abs() < 1e-3) {
                 o.1 = None;

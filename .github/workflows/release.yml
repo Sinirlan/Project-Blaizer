@@ -1,7 +1,7 @@
 name: release
 
-# A pushed tag vX.Y.Z[-stage] builds the Linux and Windows packages (the game; the installer and the viewer as
-# their own downloads) and creates a GitHub Release.
+# A pushed tag vX.Y.Z[-stage] builds the Linux and Windows packages (the game; the installer, the viewer and the
+# multiplayer server as their own downloads) and creates a GitHub Release.
 # "Run workflow" (workflow_dispatch) does the same build and checks, keeps the packages as
 # workflow artifacts and creates no Release.
 on:
@@ -49,11 +49,12 @@ jobs:
             echo "PKG=motorhead-$tag-${{ matrix.platform }}"
             echo "INSTALLER=motorinstall-$tag-${{ matrix.platform }}"
             echo "VIEWER=motorview-$tag-${{ matrix.platform }}"
+            echo "SERVER=motorhead-server-$tag-${{ matrix.platform }}"
             echo "MOTOR_GIT_HASH=${GITHUB_SHA::7}"
           } >> "$GITHUB_ENV"
 
       - name: Build
-        run: cargo build --release --locked --bin motorhead --bin motorinstall --bin motorview
+        run: cargo build --release --locked --bin motorhead --bin motorinstall --bin motorview --bin motorhead-server
 
       - name: Stage the package (allowlist)
         run: |
@@ -74,6 +75,8 @@ jobs:
              Release page and unzip it over the install folder (it holds one folder, remaster/).
 
           Settings: ~/.config/motorhead/settings.cfg (Windows: %APPDATA%\Motorhead\settings.cfg).
+          Windows blocks the program (Smart App Control)? The programs are not code-signed; see Troubleshooting
+          in the README of the repository this release belongs to.
           Licence: GNU AGPL-3.0-or-later (LICENSE). The source of this build is the tagged commit of the
           repository this release belongs to.
           EOF
@@ -94,6 +97,23 @@ jobs:
           stage motorinstall "$INSTALLER" INSTALLER_FILE
           stage motorview "$VIEWER" VIEWER_FILE
 
+      - name: Stage the server package (separate download)
+        run: |
+          # The multiplayer server for people who host one: the program, the hosting guide (docs/server.md) as its
+          # README, the settings file, and for Linux the systemd service file. It has no game data either.
+          rm -rf "$SERVER" && mkdir "$SERVER"
+          cp "target/release/motorhead-server${{ matrix.exe }}" LICENSE "$SERVER/"
+          cp docs/server.md "$SERVER/README.md"
+          cp docs/server/motorhead-server.cfg "$SERVER/"
+          if [[ "${{ matrix.archive }}" == tar.gz ]]; then
+            cp docs/server/motorhead-server.service "$SERVER/"
+            tar -czf "$SERVER.tar.gz" "$SERVER"
+            echo "SERVER_FILE=$SERVER.tar.gz" >> "$GITHUB_ENV"
+          else
+            7z a -tzip "$SERVER.zip" "$SERVER" >/dev/null
+            echo "SERVER_FILE=$SERVER.zip" >> "$GITHUB_ENV"
+          fi
+
       - name: Checks (version, file list, size, leaks)
         run: |
           set -euo pipefail
@@ -112,18 +132,43 @@ jobs:
           kb=$(du -sk "$PKG" | cut -f1)
           echo "package: $kb KB"
           (( kb < 102400 )) || { echo "package is over 100 MB" >&2; exit 1; }
-          # 4. The tool downloads: present, not empty, and of a sane size (installer 50 MB, viewer 150 MB).
-          for f in "$INSTALLER_FILE:51200" "$VIEWER_FILE:153600"; do
+          # 4. The tool downloads: present, not empty, and of a sane size (installer 50 MB, viewer 150 MB, server 20 MB).
+          for f in "$INSTALLER_FILE:51200" "$VIEWER_FILE:153600" "$SERVER_FILE:20480"; do
             file=${f%:*}; max=${f#*:}
             [[ -s $file ]] || { echo "$file is missing or empty" >&2; exit 1; }
             kb=$(du -k "$file" | cut -f1)
             echo "$file: $kb KB"
             (( kb < max )) || { echo "$file is over $((max / 1024)) MB" >&2; exit 1; }
           done
-          # 5. No build-machine paths in the programs. The source tree is already audited by the export
+          # 5. The server package: the version and exactly the allowlisted files. On Linux it also starts with its own
+          #    settings file (the example is read by the program that ships it) and says goodbye on SIGTERM.
+          out=$("$SERVER/motorhead-server${{ matrix.exe }}" --version)
+          echo "$out"
+          [[ $out == "motorhead-server $VERSION"* ]] || { echo "server --version does not start with 'motorhead-server $VERSION'" >&2; exit 1; }
+          if [[ $VERSION == *-* ]]; then
+            [[ $out == *" ${GITHUB_SHA::7} "* ]] || { echo "server --version does not show the commit ${GITHUB_SHA::7}" >&2; exit 1; }
+          fi
+          want="LICENSE README.md motorhead-server.cfg motorhead-server${{ matrix.exe }}"
+          if [[ ${{ matrix.archive }} == tar.gz ]]; then want="$want motorhead-server.service"; fi
+          want=$(printf '%s\n' $want | sort)
+          have=$(cd "$SERVER" && find . -type f | sed 's|^\./||' | sort)
+          [[ $want == "$have" ]] || { echo "server package content differs from the allowlist:" >&2; echo "$have" >&2; exit 1; }
+          if [[ ${{ matrix.archive }} == tar.gz ]]; then
+            # --ban-file "" keeps the check from writing a ban list into the package folder
+            "$SERVER/motorhead-server" --config "$SERVER/motorhead-server.cfg" --bind 127.0.0.1 --port 0 --ban-file "" < /dev/null > server-run.log 2>&1 &
+            pid=$!
+            sleep 1
+            kill -TERM "$pid"
+            wait "$pid" || { echo "the server did not start and end cleanly on SIGTERM" >&2; cat server-run.log >&2; exit 1; }
+            cat server-run.log
+            grep -q "listens on UDP 127.0.0.1:" server-run.log && grep -q "settings: .*motorhead-server.cfg" server-run.log && grep -q "stopping: SIGTERM" server-run.log \
+              || { echo "the server did not read its settings file or did not say goodbye" >&2; exit 1; }
+            rm -f server-run.log
+          fi
+          # 6. No build-machine paths in the programs. The source tree is already audited by the export
           #    script, so only paths of the build environment can add anything (the runner's own are fine).
           if grep -raPl -- '/home/(?!runner)[a-z]|[A-Za-z]:[\\/]Users[\\/](?!runneradmin)' \
-              "$PKG/motorhead${{ matrix.exe }}" "target/release/motorinstall${{ matrix.exe }}" "target/release/motorview${{ matrix.exe }}"; then
+              "$PKG/motorhead${{ matrix.exe }}" "target/release/motorinstall${{ matrix.exe }}" "target/release/motorview${{ matrix.exe }}" "$SERVER/motorhead-server${{ matrix.exe }}"; then
             echo "user home paths in the programs" >&2; exit 1
           fi
 
@@ -134,7 +179,7 @@ jobs:
           else
             7z a -tzip "$PKG.zip" "$PKG" >/dev/null
           fi
-          ls -l "$PKG.${{ matrix.archive }}" "$INSTALLER_FILE" "$VIEWER_FILE"
+          ls -l "$PKG.${{ matrix.archive }}" "$INSTALLER_FILE" "$VIEWER_FILE" "$SERVER_FILE"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ env.PKG }}
@@ -142,6 +187,7 @@ jobs:
             ${{ env.PKG }}.${{ matrix.archive }}
             ${{ env.INSTALLER_FILE }}
             ${{ env.VIEWER_FILE }}
+            ${{ env.SERVER_FILE }}
           if-no-files-found: error
 
   release:
@@ -182,7 +228,7 @@ jobs:
 
           ${pre}The packages contain the programs only and **no game data**: you need your own copy of Motorhead (\`motorinstall\` builds the install folder from your CD image). \`SHA256SUMS\` lists the checksums.
 
-          Downloads: \`motorhead-$TAG-<platform>\` is the game; \`motorinstall-$TAG-<platform>\` is the installer (only needed to build the game folder from your CD image); \`motorview-$TAG-<platform>\` is the developer viewer (optional: free camera, tuning pages, screenshots); \`motorhead-remaster-$TAG.zip\` is the optional Remaster data (unzip it over the install folder; it is added a few minutes after the release is created, with its own \`.sha256\` file).
+          Downloads: \`motorhead-$TAG-<platform>\` is the game; \`motorinstall-$TAG-<platform>\` is the installer (only needed to build the game folder from your CD image); \`motorview-$TAG-<platform>\` is the developer viewer (optional: free camera, tuning pages, screenshots); \`motorhead-server-$TAG-<platform>\` is the multiplayer server for people who host one (optional: a hosting guide and settings file come with it; players need the same version); \`motorhead-remaster-$TAG.zip\` is the optional Remaster data (unzip it over the install folder; it is added a few minutes after the release is created, with its own \`.sha256\` file).
 
           Source: these programs were built from the commit tagged \`$TAG\` in this repository (GNU AGPL-3.0-or-later).
           EOF

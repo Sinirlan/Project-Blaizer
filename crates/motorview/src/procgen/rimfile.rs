@@ -40,7 +40,7 @@ pub fn load(root: &Path, car: u32) -> Option<RimStyle> {
     if let Ok(text) = std::fs::read_to_string(&path) {
         match from_text(&text) {
             Ok(style) => return Some(style),
-            Err(e) => eprintln!("{}: {e}", path.display()),
+            Err(e) => log::warn!(target: "data", "{}: {e}", path.display()),
         }
     }
     super::rim_style(car)

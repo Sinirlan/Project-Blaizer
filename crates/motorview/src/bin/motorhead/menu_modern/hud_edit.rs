@@ -8,7 +8,7 @@
 //! resizes the selected piece, and every control of the card is clickable. The layout model is `hud_layout`; the first
 //! change freezes the stock fit into the player's own layout (`hud::freeze`).
 
-use super::pause_settings::{glass_panel, PauseVal};
+use super::pause_settings::{glass_panel, PauseRow, PauseVal};
 use super::*;
 use crate::hud::{self, HudMode};
 use winit::window::CursorIcon;
@@ -57,8 +57,73 @@ const SHOW_BOX: [f32; 4] = [14.0, 64.0, 190.0, 32.0];
 /// that takes the pointer (the track and a little beyond).
 const SLIDER_SPAN: (f32, f32) = (300.0, 478.0);
 const SLIDER_BOX: [f32; 4] = [296.0, 64.0, 134.0, 32.0];
-/// The buttons' row: top, height, gap.
+/// The buttons' row: top, height, gap (at the card's base height; an options block pushes it down by `opts_h`).
 const BUTTONS: (f32, f32, f32) = (98.0, 24.0, 10.0);
+/// The hint kind of OPTIONS: the O cap on the keyboard (the pad's View / Select button arrives as F4).
+pub(super) const KIND_OPTIONS: usize = 25;
+/// The options block under row 2 (design px from the card's top): the caption's top and height, each line's pitch, a
+/// cell's size (two cells a line) and where its control sits in it (from the cell's left edge to its right end).
+const OPT_TOP: f32 = 100.0;
+const OPT_HEAD: f32 = 20.0;
+const OPT_LINE: f32 = 30.0;
+const OPT_CELL: (f32, f32) = (280.0, 28.0);
+const OPT_CTL: (f32, f32) = (96.0, 280.0);
+
+/// The settings the toolbar offers for a piece: rows of the HUD tab (`HUD_SECTIONS`), so the tab and the editor read and
+/// write the same options. The pieces that Show alone covers have none.
+fn elem_options(e: HudElem) -> &'static [GfxRow] {
+    use GfxRow::*;
+    match e {
+        HudElem::Cluster => &[UnitSystem],
+        HudElem::Stack => &[HudTotal, HudLapTime, HudBest, HudLap, HudPos],
+        HudElem::Map => &[HudMap, MapView, MapTurns, MapNumbers],
+        HudElem::Splits => &[LiveGaps, CheckpointInfo, CheckpointDelay],
+        HudElem::Messages => &[LapDelay, SectorDelta],
+        HudElem::Plates => &[NamePlates, PlateFrame],
+        _ => &[],
+    }
+}
+
+/// The row's label in a toolbar cell (the HUD tab's labels are too long for half a card).
+fn opt_label(r: GfxRow) -> &'static str {
+    use GfxRow::*;
+    match r {
+        UnitSystem => "Units",
+        HudTotal => "Total",
+        HudLapTime => "Lap time",
+        HudBest => "Best lap",
+        HudLap => "Lap",
+        HudPos => "Position",
+        HudMap => "Map",
+        MapView => "View",
+        MapTurns => "Turns",
+        MapNumbers => "Numbers",
+        LiveGaps => "Live gaps",
+        CheckpointInfo => "Splits",
+        CheckpointDelay => "Splits time",
+        LapDelay => "Lap times",
+        SectorDelta => "Sector",
+        NamePlates => "Plates",
+        PlateFrame => "Frame",
+        _ => "",
+    }
+}
+
+/// The card's extra height for the options block of piece `e` (0 when it has none).
+fn opts_h(e: HudElem) -> f32 {
+    let n = elem_options(e).len();
+    if n == 0 { 0.0 } else { OPT_HEAD + n.div_ceil(2) as f32 * OPT_LINE + 4.0 }
+}
+
+/// The card's height for piece `e`.
+fn bar_h(e: HudElem) -> f32 {
+    BAR_H + opts_h(e)
+}
+
+/// Option cell `i` (design px: x, y, w, h from the card's top left).
+fn opt_cell(i: usize) -> [f32; 4] {
+    [20.0 + (i % 2) as f32 * (OPT_CELL.0 + 10.0), OPT_TOP + OPT_HEAD + (i / 2) as f32 * OPT_LINE, OPT_CELL.0, OPT_CELL.1]
+}
 
 /// What Cancel puts back: the layout and every setting the Show switch can touch.
 #[derive(Clone, Copy)]
@@ -69,15 +134,16 @@ struct Saved {
     name_plates: usize,
     checkpoint_info: usize,
     checkpoint_delay: u32,
+    units: Units,
 }
 
 impl Saved {
     fn of(s: &Settings) -> Saved {
-        Saved { hud: s.hud, info_detail: s.info_detail, road_map: s.road_map, name_plates: s.name_plates, checkpoint_info: s.checkpoint_info, checkpoint_delay: s.checkpoint_delay }
+        Saved { hud: s.hud, info_detail: s.info_detail, road_map: s.road_map, name_plates: s.name_plates, checkpoint_info: s.checkpoint_info, checkpoint_delay: s.checkpoint_delay, units: s.units }
     }
 
     fn restore(&self, s: &mut Settings) {
-        (s.hud, s.info_detail, s.road_map, s.name_plates, s.checkpoint_info, s.checkpoint_delay) = (self.hud, self.info_detail, self.road_map, self.name_plates, self.checkpoint_info, self.checkpoint_delay);
+        (s.hud, s.info_detail, s.road_map, s.name_plates, s.checkpoint_info, s.checkpoint_delay, s.units) = (self.hud, self.info_detail, self.road_map, self.name_plates, self.checkpoint_info, self.checkpoint_delay, self.units);
     }
 }
 
@@ -89,10 +155,28 @@ enum BarHit {
     Snap,
     Show,
     Scale,
+    /// option `i` of the selected piece (`elem_options`)
+    Option(usize),
     Reset,
     ResetAll,
     Done,
     Cancel,
+}
+
+/// The name `--hud-mouse at=bar:NAME` knows a control by.
+fn bar_hit_name(h: BarHit) -> String {
+    match h {
+        BarHit::Prev => "prev".into(),
+        BarHit::Next => "next".into(),
+        BarHit::Snap => "snap".into(),
+        BarHit::Show => "show".into(),
+        BarHit::Scale => "scale".into(),
+        BarHit::Option(i) => format!("opt{}", i + 1),
+        BarHit::Reset => "reset".into(),
+        BarHit::ResetAll => "resetall".into(),
+        BarHit::Done => "done".into(),
+        BarHit::Cancel => "cancel".into(),
+    }
 }
 
 /// What the pointer is over.
@@ -127,6 +211,8 @@ pub(crate) struct HudEdit {
     saved: Saved,
     /// Reset all: R / X held for `HOLD_S` (armed by the press)
     pub(crate) reset_all: Hold,
+    /// the focused option of the selected piece (O): the arrows pick and change it instead of moving the piece
+    opt: Option<usize>,
     /// the arrow last pressed, when (`Game::clock`) and how many quick repeats of it so far
     nudge: Option<(KeyCode, f32, usize)>,
     /// the boxes of the last frame (what the mouse hits), what the pointer is over, the drag in progress and the lines
@@ -190,11 +276,15 @@ fn snap_move(r: Rect, delta: (f32, f32), cw: f32) -> ((f32, f32), [Option<f32>; 
 
 /// The card's controls in canvas px, for a card whose top is at design y `top`: the one place the drawing and the
 /// pointer both read them from.
-fn bar_hits(d: Glass, top: f32) -> Vec<(BarHit, [f32; 4])> {
+fn bar_hits(d: Glass, top: f32, e: HudElem) -> Vec<(BarHit, [f32; 4])> {
     let x0 = 640.0 - BAR_W * 0.5;
     let at = |b: [f32; 4]| [d.x(x0 + b[0]), d.y(top + b[1]), d.d(b[2]), d.d(b[3])];
     let mut out = vec![(BarHit::Prev, at(PREV)), (BarHit::Next, at(NEXT)), (BarHit::Snap, at(SNAP_BOX)), (BarHit::Show, at(SHOW_BOX)), (BarHit::Scale, at(SLIDER_BOX))];
+    for i in 0..elem_options(e).len() {
+        out.push((BarHit::Option(i), at(opt_cell(i))));
+    }
     let (by, bh, gap) = BUTTONS;
+    let by = by + opts_h(e);
     let bw = (BAR_W - 40.0 - 3.0 * gap) / 4.0;
     for (i, h) in [BarHit::Reset, BarHit::ResetAll, BarHit::Done, BarHit::Cancel].into_iter().enumerate() {
         out.push((h, at([20.0 + i as f32 * (bw + gap), by, bw, bh])));
@@ -240,7 +330,7 @@ impl Game {
         if self.race.is_none() || !self.settings.view.modern_hud() {
             return;
         }
-        self.hud_edit = Some(HudEdit { sel: HudElem::Cluster, saved: Saved::of(&self.settings), reset_all: Hold::default(), nudge: None, rects: HudRects::default(), hover: None, drag: None, guides: [None; 2], snapping: false });
+        self.hud_edit = Some(HudEdit { sel: HudElem::Cluster, saved: Saved::of(&self.settings), reset_all: Hold::default(), opt: None, nudge: None, rects: HudRects::default(), hover: None, drag: None, guides: [None; 2], snapping: false });
         self.screen = Screen::HudEdit;
         self.t = 0.0;
     }
@@ -261,9 +351,16 @@ impl Game {
         self.sel = gfx_page_rows(Screen::PauseHud, 0, &self.settings.view).iter().position(|r| *r == GfxRow::HudLayout).unwrap_or(0);
     }
 
-    /// The HUD canvas's width in the window (the layout's offsets are canvas px).
+    /// The width of the box the HUD is laid out in (the layout's offsets are canvas px): the HUD canvas, or its centre
+    /// 16:9 with HUD width 16:9 (#703).
     pub(super) fn hud_edit_w(&self) -> f32 {
-        Canvas::hud(self.view_size).w
+        self.hud_edit_box().0
+    }
+
+    /// #703: (width, left edge) of the HUD's box on the HUD canvas (`HudSettings::hud_box`). The pieces' boxes and the
+    /// pointer are canvas px; the layout is box px.
+    pub(super) fn hud_edit_box(&self) -> (f32, f32) {
+        self.settings.hud.hud_box(Canvas::hud(self.view_size).w)
     }
 
     /// Change the selected piece's placement with `f`, then keep it as the editor writes it (`ElemLayout::normalise`).
@@ -319,6 +416,7 @@ impl Game {
                 s.hud.wrong_way = on;
             }
             HudElem::ModeTags => s.hud.mode_tags = on,
+            HudElem::Chat => s.hud.chat = on,
             HudElem::Proximity => s.hud.proximity = on,
             HudElem::Plates => {
                 s.hud.plates = on;
@@ -335,10 +433,34 @@ impl Game {
     pub(in crate::front) fn hud_edit_key(&mut self, k: KeyCode) {
         let Some(mut ed) = self.hud_edit else { return };
         let e = ed.sel;
+        // the cursor is in the options (O): up / down pick one, left / right / Enter change it, O / Esc go back to the
+        // piece; the piece keys (Q / E) leave the options, any other key leaves the cursor where it is
+        let opts = elem_options(e);
+        if let Some(i) = ed.opt.take().filter(|_| !opts.is_empty()) {
+            let i = i.min(opts.len() - 1);
+            let leaves = matches!(k, KeyCode::KeyQ | KeyCode::KeyE | KeyCode::PageUp | KeyCode::PageDown | KeyCode::Tab);
+            let step = match k {
+                KeyCode::KeyO | KeyCode::F4 | KeyCode::Escape | KeyCode::Backspace => Some((None, ev::ESCAPE)),
+                KeyCode::ArrowUp => Some((Some(i.saturating_sub(1)), ev::CURSOR_UP)),
+                KeyCode::ArrowDown => Some((Some((i + 1).min(opts.len() - 1)), ev::CURSOR_DOWN)),
+                KeyCode::ArrowLeft | KeyCode::ArrowRight | KeyCode::Enter | KeyCode::NumpadEnter => Some((Some(i), self.hud_edit_option_change(opts[i], k == KeyCode::ArrowLeft))),
+                _ => None,
+            };
+            if let Some((next, sound)) = step {
+                ed.opt = next;
+                self.hud_edit = Some(ed);
+                self.ev_override = Some(sound);
+                return;
+            }
+            if !leaves {
+                ed.opt = Some(i);
+            }
+        }
         let mut pick = |fwd: bool| {
             let mut i = e as usize;
             Self::cycle(&mut i, HudElem::ALL.len(), fwd);
             ed.sel = HudElem::ALL[i];
+            ed.opt = None;
             Some(if fwd { ev::CURSOR_DOWN } else { ev::CURSOR_UP })
         };
         let sound = match k {
@@ -371,6 +493,11 @@ impl Game {
                 Some(if up { ev::ARROW_RIGHT } else { ev::ARROW_LEFT })
             }
             KeyCode::KeyH | KeyCode::F5 => self.hud_edit_toggle_show(e),
+            KeyCode::KeyO | KeyCode::F4 if opts.is_empty() => Some(ev::SELECT_ERROR),
+            KeyCode::KeyO | KeyCode::F4 => {
+                ed.opt = Some(0);
+                Some(ev::SELECT)
+            }
             KeyCode::KeyG => {
                 self.settings.hud.snap ^= true;
                 Some(if self.settings.hud.snap { ev::SWITCH_ON } else { ev::SWITCH_OFF })
@@ -400,6 +527,27 @@ impl Game {
     fn hud_edit_scale(&mut self, e: HudElem, up: bool) {
         let step = if up { SCALE_STEP as i32 } else { -(SCALE_STEP as i32) };
         self.hud_edit_place(e, |l| l.scale = (l.scale as i32 + step).clamp(ELEM_SCALE.0 as i32, ELEM_SCALE.1 as i32) as u32);
+    }
+
+    /// An option of the selected piece as the toolbar draws it: the HUD tab's value of that row (one source) and how
+    /// plainly to draw it (0.4 for a row that does nothing with these settings).
+    fn hud_edit_option(&self, row: GfxRow) -> (PauseVal, f32) {
+        let (label, val) = self.gfx_row_view_modern(row, &GfxEdit::new(&self.settings));
+        let dim = if row.active_in(&self.settings) { 1.0 } else { 0.4 };
+        (PauseRow::from_opt(OptRow { label: label.into(), val, dim }, "").val, dim)
+    }
+
+    /// Step an option: a switch toggles, a choice or a slider steps left / right (as in the HUD tab). The sound.
+    fn hud_edit_option_change(&mut self, row: GfxRow, left: bool) -> u32 {
+        if !row.active_in(&self.settings) {
+            return ev::SELECT_ERROR;
+        }
+        let switch = matches!(self.hud_edit_option(row).0, PauseVal::Switch(_));
+        self.change_gfx_row(&mut GfxEdit::new(&self.settings), row, left, switch);
+        match self.hud_edit_option(row).0 {
+            PauseVal::Switch(on) => if on { ev::SWITCH_ON } else { ev::SWITCH_OFF },
+            _ => if left { ev::ARROW_LEFT } else { ev::ARROW_RIGHT },
+        }
     }
 
     /// Show or hide the piece (H, the SHOW switch); the sound that goes with it.
@@ -477,9 +625,9 @@ impl Game {
     fn hud_edit_hit(&self, ed: &HudEdit, p: [f32; 2]) -> Option<Hit> {
         let d = Glass::new(&Canvas::hud(self.view_size), 1.0);
         let inside = |r: Rect| p[0] >= r[0] && p[0] < r[0] + r[2] && p[1] >= r[1] && p[1] < r[1] + r[3];
-        let top = Self::hud_edit_bar_top(d, ed.rects.get(ed.sel));
-        if inside([d.x(640.0 - BAR_W * 0.5), d.y(top), d.d(BAR_W), d.d(BAR_H)]) {
-            return bar_hits(d, top).into_iter().find(|(_, r)| inside(*r)).map(|(h, _)| Hit::Bar(h));
+        let top = Self::hud_edit_bar_top(d, ed.rects.get(ed.sel), ed.sel);
+        if inside([d.x(640.0 - BAR_W * 0.5), d.y(top), d.d(BAR_W), d.d(bar_h(ed.sel))]) {
+            return bar_hits(d, top, ed.sel).into_iter().find(|(_, r)| inside(*r)).map(|(h, _)| Hit::Bar(h));
         }
         if let Some(rc) = ed.rects.get(ed.sel) {
             let side = match ed.drag {
@@ -508,6 +656,7 @@ impl Game {
                 let mut i = e as usize;
                 Self::cycle(&mut i, HudElem::ALL.len(), h == BarHit::Next);
                 ed.sel = HudElem::ALL[i];
+                ed.opt = None;
                 Some(if h == BarHit::Next { ev::CURSOR_DOWN } else { ev::CURSOR_UP })
             }
             Some(Hit::Bar(BarHit::Snap)) => {
@@ -519,6 +668,13 @@ impl Game {
                 ed.drag = Some(Drag::Slider(e));
                 self.hud_edit_slider(e, p[0], d);
                 Some(ev::SELECT)
+            }
+            Some(Hit::Bar(BarHit::Option(i))) => {
+                // the left half of the control steps back, the right half forward (a switch toggles either way)
+                let row = elem_options(e)[i];
+                let mid = d.x(640.0 - BAR_W * 0.5 + opt_cell(i)[0] + (OPT_CTL.0 + OPT_CTL.1) * 0.5);
+                ed.opt = Some(i);
+                Some(self.hud_edit_option_change(row, p[0] < mid))
             }
             Some(Hit::Bar(BarHit::Reset)) => {
                 self.hud_edit_reset_piece(e);
@@ -538,9 +694,9 @@ impl Game {
                     let corner = corner_of(padded(d, rc), side);
                     let fixed = match &self.race {
                         Some(r) if e.movable() => {
-                            let w = self.hud_edit_w();
+                            let (w, x0) = self.hud_edit_box();
                             let put = start.put(hud::home_of(self, r, w, e), w, self.settings.hud.scale);
-                            (put.anchor.0 + put.off.0, put.anchor.1 + put.off.1)
+                            (x0 + put.anchor.0 + put.off.0, put.anchor.1 + put.off.1)
                         }
                         _ => (rc[0] + rc[2] * 0.5, rc[1] + rc[3] * 0.5),
                     };
@@ -551,6 +707,7 @@ impl Game {
             Some(Hit::Piece(e)) => {
                 if ed.sel != e {
                     ed.sel = e;
+                    ed.opt = None;
                 }
                 if let (true, Some(rect)) = (e.movable(), ed.rects.get(e)) {
                     ed.drag = Some(Drag::Move { e, start: self.hud_edit_elem(e), grab: p, rect, moved: false });
@@ -604,7 +761,10 @@ impl Game {
                 if moved {
                     ed.guides = [None; 2];
                     if snap {
-                        ((dx, dy), ed.guides) = snap_move(rect, (dx, dy), self.hud_edit_w());
+                        // #703: snapped in the box (to its edges and centre lines), the guides drawn on the canvas
+                        let (w, x0) = self.hud_edit_box();
+                        ((dx, dy), ed.guides) = snap_move([rect[0] - x0, rect[1], rect[2], rect[3]], (dx, dy), w);
+                        ed.guides[0] = ed.guides[0].map(|x| x + x0);
                     }
                     let off = (start.off.0 + dx.round() as i32, start.off.1 + dy.round() as i32);
                     self.hud_edit_place(e, |l| *l = ElemLayout { off, ..start });
@@ -660,10 +820,9 @@ impl Game {
                         let c = corner_of(padded(d, ed.rects.get(ed.sel).ok_or("--hud-mouse: no box")?), handle_side(self.hud_edit_anchor(ed.sel)));
                         [c.0, c.1]
                     } else if let Some(n) = val.strip_prefix("bar:") {
-                        let top = Self::hud_edit_bar_top(d, ed.rects.get(ed.sel));
-                        let want = ["prev", "next", "snap", "show", "scale", "reset", "resetall", "done", "cancel"].iter().position(|x| *x == n).ok_or(format!("--hud-mouse {part}: unknown control"))?;
-                        let hits = bar_hits(d, top);
-                        rect_mid(hits.iter().find(|(h, _)| *h as usize == want).map(|h| h.1).ok_or("--hud-mouse: no such control")?)
+                        let top = Self::hud_edit_bar_top(d, ed.rects.get(ed.sel), ed.sel);
+                        let hits = bar_hits(d, top, ed.sel);
+                        rect_mid(hits.iter().find(|(h, _)| bar_hit_name(*h) == n).map(|h| h.1).ok_or(format!("--hud-mouse {part}: no such control (prev next snap show scale opt1.. reset resetall done cancel)"))?)
                     } else {
                         xy()?
                     };
@@ -697,7 +856,10 @@ impl Game {
     /// The mouse pointer's shape: the editor's own while it is up (a hand over a piece, the diagonal arrows on the
     /// handle, a closed hand while moving, a finger on the card's controls).
     pub fn cursor_icon(&self) -> CursorIcon {
-        let Some(ed) = self.hud_edit.filter(|_| self.screen == Screen::HudEdit) else { return CursorIcon::Default };
+        let Some(ed) = self.hud_edit.filter(|_| self.screen == Screen::HudEdit) else {
+            // REMASTER (#557): a hand over what a Glass menu takes a click on
+            return if self.menu_cursor() { CursorIcon::Pointer } else { CursorIcon::Default };
+        };
         let diagonal = |side: (bool, bool)| if side.0 == side.1 { CursorIcon::NwseResize } else { CursorIcon::NeswResize };
         match (ed.drag, ed.hover) {
             (Some(Drag::Move { .. }), _) => CursorIcon::Grabbing,
@@ -711,9 +873,9 @@ impl Game {
     }
 
     /// The toolbar card's top (design px): docked at the bottom, up at the top while the selected piece is under it.
-    fn hud_edit_bar_top(d: Glass, sel: Option<[f32; 4]>) -> f32 {
-        let docked = BAR_BOTTOM - BAR_H;
-        let card = [d.x(640.0 - BAR_W * 0.5), d.y(docked), d.d(BAR_W), d.d(BAR_H)];
+    fn hud_edit_bar_top(d: Glass, sel: Option<[f32; 4]>, e: HudElem) -> f32 {
+        let docked = BAR_BOTTOM - bar_h(e);
+        let card = [d.x(640.0 - BAR_W * 0.5), d.y(docked), d.d(BAR_W), d.d(bar_h(e))];
         if sel.is_some_and(|r| overlaps(r, card)) { BAR_TOP_UP } else { docked }
     }
 
@@ -726,9 +888,9 @@ impl Game {
         let mut rects = HudRects::default();
         let hud = self.ui_in(Batch::new_for(&self.assets, canvas, true), |g, b| rects = hud::draw_rects(g, r, b, HudMode::Edit, px));
         let d = Glass::new(&canvas, px);
-        let top = Self::hud_edit_bar_top(d, rects.get(ed.sel));
+        let top = Self::hud_edit_bar_top(d, rects.get(ed.sel), ed.sel);
         let mut parts = self.race_parts(r);
-        parts.frost = Some(Self::scene_frost(size, |d| vec![(d.x(640.0 - BAR_W * 0.5), d.y(top), d.d(BAR_W), d.d(BAR_H))]));
+        parts.frost = Some(Self::scene_frost(size, |d| vec![(d.x(640.0 - BAR_W * 0.5), d.y(top), d.d(BAR_W), d.d(bar_h(ed.sel)))]));
         let veil = self.ui_in(Batch::sharp_text(&self.assets, canvas, 1.0), |_, b| {
             let (w, h) = (b.canvas.w, b.canvas.h);
             let mut m = Mesh::default();
@@ -747,21 +909,29 @@ impl Game {
     fn hud_edit_overlay(&self, b: &mut Batch, d: Glass, r: &RaceState, ed: &HudEdit, rects: &HudRects, top: f32) {
         let pulse = 0.5 - 0.5 * (self.t * TAU / 1.1).cos();
         let (w, h) = (b.canvas.w, b.canvas.h);
+        // #703: the box the HUD is laid out in (the whole canvas, or its centre 16:9)
+        let (bw, x0) = self.settings.hud.hud_box(w);
         let mut m = Mesh::default();
         let faint = hex(G_LINE, 0.16);
         m.dashed([w * 0.5, 0.0], [w * 0.5, h], d.d(6.0), d.d(6.0), d.w(1.0), faint, d.px);
         m.dashed([0.0, h * 0.5], [w, h * 0.5], d.d(6.0), d.d(6.0), d.w(1.0), faint, d.px);
+        if x0 > 0.0 {
+            // HUD width 16:9: the box's side edges, which the pieces stay inside
+            for x in [x0, x0 + bw] {
+                m.dashed([x, 0.0], [x, h], d.d(6.0), d.d(6.0), d.w(1.0), hex(G_LINE, 0.3), d.px);
+            }
+        }
         // a move with snapping on: the grid it steps on, and the lines it has caught
         if ed.snapping {
             let grid = hex(G_LINE, 0.07);
             let mut x = GRID;
-            while x < w {
-                m.stroke(&[[x, 0.0], [x, h]], false, d.w(0.5), Ends::Butt, grid, d.px);
+            while x < bw {
+                m.stroke(&[[x0 + x, 0.0], [x0 + x, h]], false, d.w(0.5), Ends::Butt, grid, d.px);
                 x += GRID;
             }
             let mut y = GRID;
             while y < h {
-                m.stroke(&[[0.0, y], [w, y]], false, d.w(0.5), Ends::Butt, grid, d.px);
+                m.stroke(&[[x0, y], [x0 + bw, y]], false, d.w(0.5), Ends::Butt, grid, d.px);
                 y += GRID;
             }
         }
@@ -850,8 +1020,8 @@ impl Game {
         let e = ed.sel;
         let mut m = Mesh::default();
         // a tool card: darker than the menu cards, so the HUD under it does not show through
-        m.fill(&vec::rounded_rect(d.x(x0), d.y(y0), d.d(BAR_W), d.d(BAR_H), d.d(12.0)), [4.0 / 255.0, 10.0 / 255.0, 20.0 / 255.0, 0.72], d.px);
-        glass_panel(&mut m, d, (d.x(x0), d.y(y0), d.d(BAR_W), d.d(BAR_H)));
+        m.fill(&vec::rounded_rect(d.x(x0), d.y(y0), d.d(BAR_W), d.d(bar_h(e)), d.d(12.0)), [4.0 / 255.0, 10.0 / 255.0, 20.0 / 255.0, 0.72], d.px);
+        glass_panel(&mut m, d, (d.x(x0), d.y(y0), d.d(BAR_W), d.d(bar_h(e))));
         b.mesh(&m);
         // row 1: Q < NAME > E in a field of fixed width, its number, SNAP; then where the piece is anchored
         let hov = |h: BarHit| ed.hover == Some(Hit::Bar(h));
@@ -924,8 +1094,42 @@ impl Game {
         m.stroke(&pill, true, d.w(1.0), Ends::Round, hex(if lay.custom { G_S1 } else { G_LINE }, if lay.custom { 0.8 } else { 0.25 }), d.px);
         b.mesh(&m);
         b.font_text(HudFont::Glass, tag, tx + d.d(8.0), d.cap_top(HudFont::Glass, 13.0, mid - th * 0.5, Some(22.0)), &ts);
-        // row 3: the buttons, each with its key (Reset all fills while R / X is held)
-        let (by, bh, gap) = (y0 + BUTTONS.0, BUTTONS.1, BUTTONS.2);
+        // row 3: the piece's own options (the HUD tab's rows, two to a line); O puts the cursor in them
+        let opts = elem_options(e);
+        if !opts.is_empty() {
+            let focus_any = ed.opt.is_some();
+            let cap = d.font(HudFont::GlassMed, 11.0, 1.5, hex(if focus_any { G_ORANGE } else { G_DIM }, 1.0));
+            let hy = d.y(y0 + OPT_TOP);
+            let ht = d.cap_top(HudFont::GlassMed, 11.0, hy, Some(OPT_HEAD - 2.0));
+            let mut hx = d.x(x0 + 20.0);
+            hx += b.font_text(HudFont::GlassMed, "OPTIONS", hx, ht, &cap) + d.d(8.0);
+            hx += if self.controls.last == Device::Keyboard { self.hud_edit_glyph(b, d, KIND_OPTIONS, hx, hy + d.d(OPT_HEAD * 0.5 - 2.0)) } else { b.font_text(HudFont::GlassMed, "VIEW", hx, ht, &cap) } + d.d(10.0);
+            let mut m = Mesh::default();
+            let ry = hy + d.d(OPT_HEAD * 0.5 - 2.0);
+            m.dashed([hx, ry], [d.x(x0 + BAR_W - 20.0), ry], d.d(5.0), d.d(4.0), d.w(1.0), hex(G_LINE, 0.25), d.px);
+            b.mesh(&m);
+            for (i, row) in opts.iter().enumerate() {
+                let c = opt_cell(i);
+                let (val, dim) = self.hud_edit_option(*row);
+                let (cx, cy, cw, ch) = (d.x(x0 + c[0]), d.y(y0 + c[1]), d.d(c[2]), d.d(c[3]));
+                let (focus, hot) = (ed.opt == Some(i), hov(BarHit::Option(i)));
+                let body = vec::rounded_rect(cx, cy, cw, ch, d.d(7.0));
+                let mut m = Mesh::default();
+                if focus {
+                    m.halo(&body, d.d(8.0), hex(G_ORANGE, 0.3));
+                    m.fill(&body, hex(G_ORANGE, 0.08), d.px);
+                    m.stroke(&body, true, d.w(1.0), Ends::Round, hex(G_ORANGE, 0.9), d.px);
+                } else if hot {
+                    m.fill(&body, [1.0, 1.0, 1.0, 0.06], d.px);
+                }
+                b.mesh(&m);
+                let st = d.font(HudFont::GlassMed, 12.0, 1.0, hex(if focus { G_ORANGE } else { G_DIM }, dim));
+                b.font_text(HudFont::GlassMed, &opt_label(*row).to_uppercase(), cx + d.d(8.0), d.cap_top(HudFont::GlassMed, 12.0, cy, Some(c[3])), &st);
+                self.pause_control(b, d, &val, (cx + d.d(OPT_CTL.0), cx + d.d(OPT_CTL.1)), cy + ch * 0.5, dim == 1.0, dim);
+            }
+        }
+        // the buttons, each with its key (Reset all fills while R / X is held)
+        let (by, bh, gap) = (y0 + BUTTONS.0 + opts_h(e), BUTTONS.1, BUTTONS.2);
         let bw = (BAR_W - 40.0 - 3.0 * gap) / 4.0;
         let buttons = [("RESET", 7, None, BarHit::Reset), ("RESET ALL", 7, Some(ed.reset_all.v), BarHit::ResetAll), ("DONE", 2, None, BarHit::Done), ("CANCEL", 3, None, BarHit::Cancel)];
         for (i, (text, kind, hold, hit)) in buttons.into_iter().enumerate() {
@@ -1025,16 +1229,28 @@ mod tests {
     #[test]
     fn the_cards_controls_lie_inside_it_and_apart() {
         let d = glass();
-        for top in [BAR_BOTTOM - BAR_H, BAR_TOP_UP] {
-            let card = [d.x(640.0 - BAR_W * 0.5), d.y(top), d.d(BAR_W), d.d(BAR_H)];
-            let hits = bar_hits(d, top);
-            assert_eq!(hits.len(), 9);
+        for (e, top) in HudElem::ALL.into_iter().flat_map(|e| [(e, BAR_BOTTOM - bar_h(e)), (e, BAR_TOP_UP)]) {
+            let card = [d.x(640.0 - BAR_W * 0.5), d.y(top), d.d(BAR_W), d.d(bar_h(e))];
+            let hits = bar_hits(d, top, e);
+            assert_eq!(hits.len(), 9 + elem_options(e).len());
             for (i, (h, r)) in hits.iter().enumerate() {
                 assert!(r[0] >= card[0] - 1e-3 && r[1] >= card[1] - 1e-3 && r[0] + r[2] <= card[0] + card[2] + 1e-3 && r[1] + r[3] <= card[1] + card[3] + 1e-3, "{h:?} leaves the card");
                 for (g, q) in &hits[i + 1..] {
                     assert!(!overlaps(*r, *q), "{h:?} and {g:?} overlap");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn every_option_is_a_row_of_the_hud_tab() {
+        let tab: Vec<GfxRow> = HUD_SECTIONS.iter().flat_map(|(_, rows)| rows.iter().copied()).collect();
+        for e in HudElem::ALL {
+            for r in elem_options(e) {
+                assert!(tab.contains(r), "{} has an option the HUD tab does not", e.key());
+                assert!(!opt_label(*r).is_empty(), "{} has an option without a short label", e.key());
+            }
+            assert_eq!(!elem_options(e).is_empty(), opts_h(e) > 0.0);
         }
     }
 
@@ -1058,8 +1274,9 @@ mod tests {
         s.hud.layout.custom = true;
         s.checkpoint_info = 0;
         s.name_plates = 0;
+        s.units = Units::Imperial;
         saved.restore(&mut s);
         assert_eq!(s.hud, Settings::default().hud);
-        assert_eq!((s.checkpoint_info, s.name_plates), (Settings::default().checkpoint_info, Settings::default().name_plates));
+        assert_eq!((s.checkpoint_info, s.name_plates, s.units), (Settings::default().checkpoint_info, Settings::default().name_plates, Settings::default().units));
     }
 }

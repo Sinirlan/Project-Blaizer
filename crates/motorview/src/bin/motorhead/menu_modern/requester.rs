@@ -16,9 +16,25 @@ pub(crate) enum Ask {
     DeleteDemo,
     CreateLeague,
     DeleteLeague,
+    /// CLASSIC Multi page (#7 phase 8): Delete on an address-book entry
+    DeleteEntry,
     SaveRace,
+    /// #554 the main menu after a restart in a running multiplayer race: go back into it
+    Rejoin,
     /// the keep-display-settings question with the seconds left before it reverts
     KeepDisplay(u32),
+    /// #709 an online room's own leave (Esc, LEAVE ROOM, Esc on the results) asks first [design choice: the original has no
+    /// online rooms]; the second button (Stay) is the first choice and Esc's
+    LeaveRoom(LeaveAs),
+}
+
+/// Who leaves, as the question says it (an owner hands the room over, or closes it when alone).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum LeaveAs {
+    Member,
+    /// the owner, with other players in the room: the server gives the room to the longest-present one
+    Owner,
+    OwnerAlone,
 }
 
 impl Ask {
@@ -30,8 +46,14 @@ impl Ask {
             Ask::DeleteDemo => l("Delete demo file.", "Are you sure?"),
             Ask::CreateLeague => l("Create this league.", "Are you sure?"),
             Ask::DeleteLeague => l("Delete this league.", "Are you sure?"),
+            // 0x4655c4: "Delete this entry." with the requester's "Are you sure?" (as the demo file's)
+            Ask::DeleteEntry => l("Delete this entry.", "Are you sure?"),
             Ask::SaveRace => l("Save the recorded race?", ""),
+            Ask::Rejoin => l("Rejoin the race?", ""),
             Ask::KeepDisplay(s) => l("Keep these settings?", &format!("Reverting in {s} s")),
+            Ask::LeaveRoom(LeaveAs::Member) => l("Leave this room.", "Are you sure?"),
+            Ask::LeaveRoom(LeaveAs::Owner) => l("Leave your room.", "Another player gets it."),
+            Ask::LeaveRoom(LeaveAs::OwnerAlone) => l("Leave your room.", "The room closes."),
         }
     }
 
@@ -39,10 +61,12 @@ impl Ask {
     pub(crate) fn buttons(self) -> [&'static str; 2] {
         match self {
             Ask::Exit | Ask::SaveRace => ["Yes, please", "No way!"],
-            Ask::DeleteDemo => ["Yes", "NO!"],
+            Ask::Rejoin => ["Yes, rejoin", "No thanks"],
+            Ask::DeleteDemo | Ask::DeleteEntry => ["Yes", "NO!"],
             Ask::CreateLeague => ["Yes, keep it!", "No way!"],
             Ask::DeleteLeague => ["Yes, delete", "Keep it!"],
             Ask::KeepDisplay(_) => ["Keep", "Revert"],
+            Ask::LeaveRoom(_) => ["Yes, leave", "Stay"],
         }
     }
 
@@ -52,8 +76,11 @@ impl Ask {
             Ask::DeleteDemo => "Delete demo file?",
             Ask::CreateLeague => "Create this league?",
             Ask::DeleteLeague => "Delete this league?",
+            Ask::DeleteEntry => "Delete this entry?",
             Ask::SaveRace => "Save the recorded race?",
+            Ask::Rejoin => "Rejoin the race?",
             Ask::KeepDisplay(_) => "Keep these settings?",
+            Ask::LeaveRoom(_) => "Leave the room?",
         }
     }
 
@@ -63,8 +90,13 @@ impl Ask {
             Ask::DeleteDemo => "The recorded race is removed for good.".into(),
             Ask::CreateLeague => "A new league starts under a name of your choice.".into(),
             Ask::DeleteLeague => "The league and its standings are removed for good.".into(),
+            Ask::DeleteEntry => "The server is removed from the address book.".into(),
             Ask::SaveRace => "Keeps a replay of this race that you can watch again.".into(),
+            Ask::Rejoin => "Your game closed during a race that is still running. Your car goes back to where it was last seen, with your laps counted. No gives up your seat.".into(),
             Ask::KeepDisplay(s) => format!("The screen settings changed. They revert in {s} s unless you keep them."),
+            Ask::LeaveRoom(LeaveAs::Member) => "You go back to the session list. You can join the room again while it is open.".into(),
+            Ask::LeaveRoom(LeaveAs::Owner) => "You created this room. Another player takes it over and keeps it: if you join again you cannot set the track and laps.".into(),
+            Ask::LeaveRoom(LeaveAs::OwnerAlone) => "You are alone in your room. It closes when you leave.".into(),
         }
     }
 
@@ -72,8 +104,10 @@ impl Ask {
     fn icons(self) -> [char; 2] {
         let yes = match self {
             Ask::Exit => ui_font::icon::LOG_OUT,
-            Ask::DeleteDemo | Ask::DeleteLeague => ui_font::icon::TRASH,
+            Ask::DeleteDemo | Ask::DeleteLeague | Ask::DeleteEntry => ui_font::icon::TRASH,
             Ask::SaveRace => ui_font::icon::SAVE,
+            Ask::Rejoin => ui_font::icon::PLAY,
+            Ask::LeaveRoom(_) => ui_font::icon::LOG_OUT,
             Ask::CreateLeague | Ask::KeepDisplay(_) => ui_font::icon::CHECK,
         };
         [yes, if matches!(self, Ask::KeepDisplay(_)) { ui_font::icon::RESTART } else { ui_font::icon::X }]
@@ -81,22 +115,29 @@ impl Ask {
 }
 
 /// `.card.req`: the near-opaque glass of a requester over busy content.
-pub(super) fn req_card(m: &mut Mesh, d: Glass, (x, y, w, h): (f32, f32, f32, f32)) {
+pub(super) fn req_card(m: &mut Mesh, d: Glass, rect: (f32, f32, f32, f32)) {
+    req_card_rim(m, d, rect, hex(G_LINE, 0.5), hex(0x50aaff, 0.18));
+}
+
+/// `req_card` with its own rim and glow: the Multi page's refusals have a red one (`.card.req.bad`, #7).
+pub(super) fn req_card_rim(m: &mut Mesh, d: Glass, (x, y, w, h): (f32, f32, f32, f32), rim: [f32; 4], glow: [f32; 4]) {
     let body = vec::rounded_rect(x, y, w, h, d.d(12.0));
     m.shadow(&body, 0.0, d.d(18.0), d.d(48.0), [0.0, 0.0, 0.0, 0.6]);
-    m.halo(&body, d.d(40.0), hex(0x50aaff, 0.18));
+    m.halo(&body, d.d(40.0), glow);
     m.fill_with(&body, &|q| {
         let t = ((q[1] - y) / h).clamp(0.0, 1.0);
         let (a, b) = ([24.0, 40.0, 62.0], [8.0, 15.0, 28.0]);
         [(a[0] + (b[0] - a[0]) * t) / 255.0, (a[1] + (b[1] - a[1]) * t) / 255.0, (a[2] + (b[2] - a[2]) * t) / 255.0, 0.97]
     }, d.px);
-    m.stroke(&body, true, d.w(1.0), Ends::Round, hex(G_LINE, 0.5), d.px);
+    m.stroke(&body, true, d.w(1.0), Ends::Round, rim, d.px);
     m.stroke(&[[x + d.d(12.0), y + d.d(1.5)], [x + w - d.d(12.0), y + d.d(1.5)]], false, d.w(1.0), Ends::Butt, [1.0, 1.0, 1.0, 0.3], d.px);
 }
 
 impl Game {
     /// The scrim over the whole screen (`.scrim`).
     pub(super) fn req_scrim(b: &mut Batch) {
+        // REMASTER (#557): nothing under a requester takes a click
+        menu_hits::hit(menu_hits::MenuAct::Block, [0.0, 0.0, b.canvas.w, b.canvas.h]);
         let mut m = Mesh::default();
         m.quad(0.0, 0.0, b.canvas.w, b.canvas.h, [[2.0 / 255.0, 5.0 / 255.0, 10.0 / 255.0, 0.55]; 4]);
         b.mesh(&m);
@@ -124,6 +165,21 @@ impl Game {
         let d = Glass::new(&b.canvas, px);
         let buttons: Vec<(char, String)> = ask.icons().into_iter().zip(ask.buttons()).map(|(i, n)| (i, n.to_string())).collect();
         self.req_dialog(b, d, (ui_font::icon::ALERT, ask.title()), &[(ask.explain(), false)], &buttons, sel, 460.0, &[(&[0, 1], "CHOOSE"), (&[2], "CONFIRM"), (&[3], "CANCEL")]);
+    }
+
+    /// #637 REMASTER notice over the main menu after a run that did not end normally: what the log of that run is called and
+    /// where it is (the folder as `~/…`), the one OK button. `how` says whether the game panicked (the log has the backtrace) or
+    /// just stopped. Classic menus show nothing.
+    pub(crate) fn crash_notice_modern(&self, b: &mut Batch, how: motor_log::Previous, px: f32) {
+        let d = Glass::new(&b.canvas, px);
+        let dir = crate::front::settings_path().and_then(|p| p.parent().map(motor_log::home_label)).unwrap_or_else(|| "the folder of settings.cfg".into());
+        let file = motor_log::rotated(std::path::Path::new(motor_log::FILE_NAME), 1).display().to_string();
+        let (title, what) = match how {
+            motor_log::Previous::Unclean { panicked: true } => ("Game crashed last time", "The game crashed the last time you played."),
+            _ => ("Game stopped last time", "The game did not close normally the last time you played: it was stopped, froze or the computer went down."),
+        };
+        let runs = [(format!("{what} What happened is in "), false), (file, true), (format!(" in {dir}. Attach it when you report a problem: it names no player, computer or server."), false)];
+        self.req_dialog(b, d, (ui_font::icon::ALERT, title), &runs, &[(ui_font::icon::CHECK, "OK".to_string())], 0, 520.0, &[(&[2], "OK")]);
     }
 
     /// The requester's card centred over the screen (`.card.req`): the scrim, the `title` with its icon, the text
@@ -171,6 +227,7 @@ impl Game {
         for (i, (name, (icon, _))) in names.iter().zip(buttons).enumerate() {
             let on = i == sel;
             let bx = bx0 + i as f32 * (bw + gap);
+            menu_hits::hit(menu_hits::MenuAct::Button { i, sel }, [bx, by, bw, bh]);
             let r = vec::rounded_rect(bx, by, bw, bh, d.d(12.0));
             let mut m = Mesh::default();
             if on {
@@ -192,8 +249,9 @@ impl Game {
     }
 
     /// REMASTER text entry requester (league name, recorded race name): the requester's card with a
-    /// field holding the text as typed, a blinking caret and `hints` (glyph kinds and labels) below.
-    pub(crate) fn requester_input_modern(&self, b: &mut Batch, title: &str, text: &str, hints: &[(&[usize], &str)], px: f32) {
+    /// field holding the text as typed (field `owner` of `Game::edit_marks`), a blinking caret and `hints` (glyph kinds and
+    /// labels) below.
+    pub(crate) fn requester_input_modern(&self, b: &mut Batch, title: &str, (owner, text): (usize, &str), hints: &[(&[usize], &str)], px: f32) {
         let d = Glass::new(&b.canvas, px);
         let w = d.d(460.0).max(Self::req_title_w(b, d, title, false));
         let h = d.d(66.0 + 40.0 + 24.0);
@@ -209,10 +267,18 @@ impl Game {
         Self::req_title(b, d, (x, y), title, None);
         let st = d.font(HudFont::Glass, 20.0, 0.5, WHITE);
         let tx = fx + d.d(14.0);
-        b.font_text(HudFont::Glass, text, tx, d.cap_top(HudFont::Glass, 20.0, fy, Some(40.0)), &st);
-        // the caret blinks at 1 Hz after the text
+        // #707: the run around the caret, the selection as a sector-1 blue band behind it
+        let v = line_edit::view(text, self.edit_marks(owner, text), fw - d.d(28.0), |s| b.font_width(HudFont::Glass, s, &st) - st.tracking);
+        if let Some((s0, s1)) = v.sel {
+            let x0 = tx + b.font_width(HudFont::Glass, v.head(s0), &st);
+            let x1 = tx + b.font_width(HudFont::Glass, v.head(s1), &st) - st.tracking;
+            b.rect(x0, fy + d.d(8.0), x1 - x0, fh - d.d(16.0), hex(G_S1, 0.35));
+        }
+        b.font_text(HudFont::Glass, &v.shown, tx, d.cap_top(HudFont::Glass, 20.0, fy, Some(40.0)), &st);
+        // the caret blinks at 1 Hz after the text (or between two characters)
         if ((self.clock * 2.0) as u32).is_multiple_of(2) {
-            let tw = if text.is_empty() { 0.0 } else { b.font_width(HudFont::Glass, text, &st) - st.tracking };
+            let head = if v.caret_at_end { v.shown.as_str() } else { v.head(v.caret) };
+            let tw = if head.is_empty() { 0.0 } else { b.font_width(HudFont::Glass, head, &st) - st.tracking };
             let cx = tx + tw + d.d(3.0);
             let mut m = Mesh::default();
             m.stroke(&[[cx, fy + d.d(9.0)], [cx, fy + fh - d.d(9.0)]], false, d.w(2.0), Ends::Butt, hex(G_ORANGE, 1.0), d.px);
@@ -295,6 +361,10 @@ impl Game {
             return Some(OskTarget { undo: "DON'T SAVE", keep: "SAVE", ..OskTarget::new("Recorded race", ui_font::icon::FILM, n, DEMO_NAME_MAX) });
         }
         let (row, _) = self.editing.as_ref()?;
+        // the Multi page's fields (#7)
+        if let Some((title, icon, value, max)) = self.multi_osk(*row) {
+            return Some(OskTarget::new(title, icon, value, max));
+        }
         let s = &self.settings;
         Some(match *row {
             0 => OskTarget::new("Name", ui_font::icon::USER, &s.player_name, NAME_MAX),
@@ -363,6 +433,18 @@ impl Game {
         self.sfx.push(Sfx::Menu(if self.osk_len() == before { ev::SELECT_ERROR } else { ev::SELECT }));
     }
 
+    /// REMASTER (#557): a click on key `k` of the sheet moves the cursor there and presses it; OK closes the sheet.
+    pub(super) fn osk_click(&mut self, k: usize) {
+        if k >= OSK_KEYS {
+            return;
+        }
+        self.osk = Some(k);
+        self.osk_press(k);
+        if !self.editing_text() {
+            self.osk = None;
+        }
+    }
+
     /// Start: keep the text and close the sheet.
     pub(crate) fn osk_keep(&mut self) {
         self.osk_edit(KeyCode::Enter);
@@ -388,7 +470,8 @@ impl Game {
         Self::glass_icon(b, icon, d.x(cx + 22.0), d.y(cy + 17.0), d.d(24.0), WHITE);
         b.font_text(HudFont::Glass, &title.to_uppercase(), d.x(cx + 22.0 + 24.0 + 12.0), d.cap_top(HudFont::Glass, 25.0, d.y(cy + 16.0), Some(26.0)), &d.font(HudFont::Glass, 25.0, 0.5, WHITE));
         // the field: the Driver tab's `.tfield` while typed into, 476 wide
-        let val = PauseVal::Text { value: value.clone(), max, editing: true };
+        let n = value.chars().count();
+        let val = PauseVal::Text { hint: None, value: value.clone(), max, edit: Some((n, n)) };
         self.pause_control(b, d, &val, (d.x(cx + 22.0), d.x(cx + 22.0 + 476.0)), d.y(cy + 58.0 + 13.0), false, 1.0);
         // the keys: 10 columns 6 apart, 30 high
         let (gap, kw) = (6.0, (476.0 - 9.0 * 6.0) / 10.0);
@@ -397,6 +480,8 @@ impl Game {
             let on = k == at;
             let (x, y) = (d.x(cx + 22.0 + col as f32 * (kw + gap)), d.y(cy + 106.0 + row as f32 * 36.0));
             let (w, h) = (d.d(span as f32 * kw + (span - 1) as f32 * gap), d.d(30.0));
+            // REMASTER (#557): a click types the key
+            menu_hits::hit(menu_hits::MenuAct::Osk(k), [x, y, w, h]);
             let r = vec::rounded_rect(x, y, w, h, d.d(7.0));
             let mut m = Mesh::default();
             if on {
@@ -431,7 +516,7 @@ impl Game {
 
 /// `runs` of (text, bold) wrapped to `max_w` canvas px (`wrap_text` with the `<b>` parts of a requester's text in their
 /// own face): the lines as runs; a word that spans runs ("36.820" then ",") stays whole.
-fn wrap_runs(b: &Batch, (st, bold): (&FontStyle, &FontStyle), runs: &[(String, bool)], max_w: f32) -> Vec<Vec<(String, bool)>> {
+pub(super) fn wrap_runs(b: &Batch, (st, bold): (&FontStyle, &FontStyle), runs: &[(String, bool)], max_w: f32) -> Vec<Vec<(String, bool)>> {
     let font = |strong: bool| if strong { (HudFont::Glass, bold) } else { (HudFont::GlassMed, st) };
     let width = |segs: &[(String, bool)]| segs.iter().map(|(s, strong)| { let (f, sty) = font(*strong); b.font_width(f, s, sty) }).sum::<f32>() - st.tracking;
     // words as segments of runs, split at spaces

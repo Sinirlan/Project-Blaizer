@@ -98,12 +98,19 @@ impl Game {
                 }
             }
             Self::glass_plate(b, d, plate, "187-C-35", "CARSCREEN");
-            Self::glass_selector(b, d, &car.name.to_uppercase(), g.sel == 0, pulse, (g.settings.car == 0, g.settings.car + 1 >= g.locks().cars));
+            Self::glass_selector(b, d, &car.name.to_uppercase(), g.sel == 0, pulse, (g.next_car(-1).is_none(), g.next_car(1).is_none()));
             let step = if g.sel == 0 { "CAR" } else { "CHANGE" };
             // RACE is dimmed for a car the league's division may not drive (`.hint.off`)
             let off: &[usize] = if allowed || g.sel != 0 { &[] } else { &[2] };
             // Enter starts the race on the car row only; on a setup row it changes the row
-            let enter = if g.sel == 0 { "RACE" } else { "CHANGE" };
+            let enter = if g.sel != 0 {
+                "CHANGE"
+            } else if g.room_car_open() {
+                // opened from the multiplayer room (#7): the car is chosen, not raced
+                "CHOOSE"
+            } else {
+                "RACE"
+            };
             Self::glass_hints_off(b, d, g.controls.last, &[(&[0, 1], step), (&[9, 10], "MOVE"), (&[2], enter), (&[3], "BACK")], (622.0, 561.0), (1.0, 28.0), off);
             g.car_cards(b, d, rows, pulse);
             g.car_dials(b, d);
@@ -357,7 +364,15 @@ impl Game {
             let card = Self::car_card(d, i);
             let accent = (self.sel == i).then_some(0.3 + 0.2 * pulse);
             glass_card(&mut m, d, card, d.d(12.0), (0.14, 0.04), 0.38, (10.0, 26.0, 0.45), 0.38, accent);
-            let (x, y, w, _) = card;
+            let (x, y, w, h) = card;
+            // REMASTER (#557): a choice card selects, its two ends step like Left / Right; a switch card is Enter (it changes it)
+            if i <= 2 {
+                menu_hits::hit(menu_hits::MenuAct::Row { i, act: menu_hits::RowAct::Select }, [x, y, w, h]);
+                menu_hits::hit(menu_hits::MenuAct::Row { i, act: menu_hits::RowAct::Key(KeyCode::ArrowLeft) }, [x, y, d.d(44.0), h]);
+                menu_hits::hit(menu_hits::MenuAct::Row { i, act: menu_hits::RowAct::Key(KeyCode::ArrowRight) }, [x + w - d.d(44.0), y, d.d(44.0), h]);
+            } else {
+                menu_hits::hit(menu_hits::MenuAct::Row { i, act: menu_hits::RowAct::Enter }, [x, y, w, h]);
+            }
             if i <= 2 {
                 // the glass triangles: Transmission dims the end it is at, the horn wraps
                 let (first, last) = if i == 1 { (!s.manual, s.manual) } else { (false, false) };

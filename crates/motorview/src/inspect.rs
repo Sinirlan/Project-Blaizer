@@ -70,7 +70,7 @@ pub fn target_details(s: &Scene, picker: &Picker, sess: Option<&Session>, hit: &
     (out, layer)
 }
 
-/// Which parts of the scene are drawn (render debug panel, F1).
+/// Which parts of the scene are drawn (render debug panel, Shift+F1).
 #[derive(Clone, Copy, Debug)]
 pub struct Passes {
     pub world: bool,
@@ -87,20 +87,26 @@ pub struct Passes {
     pub shafts: bool,
     /// halos and lens flares (as the G key; pixmatch's halo-free background, #457)
     pub halos: bool,
+    /// REMASTER rain (#201 phase 2): the wet road of a wet race
+    pub wet: bool,
+    /// REMASTER rain (#201 phase 3): the falling streaks of a wet race
+    pub rain: bool,
+    /// REMASTER rain (#201 phase 4): the wheels' spray in a wet race
+    pub spray: bool,
 }
 
 impl Default for Passes {
     fn default() -> Self {
-        Passes { world: true, sky: true, props: true, bodies: true, wheels: true, sprites: true, skids: true, shadows: true, blades: true, shafts: true, halos: true }
+        Passes { world: true, sky: true, props: true, bodies: true, wheels: true, sprites: true, skids: true, shadows: true, blades: true, shafts: true, halos: true, wet: true, rain: true, spray: true }
     }
 }
 
 impl Passes {
-    pub const NAMES: [&'static str; 11] = ["world", "sky", "props", "bodies", "wheels", "sprites", "skids", "shadows", "blades", "shafts", "halos"];
-    pub const HELP: [&'static str; 11] = ["world", "sky", "scene objects", "car bodies", "wheels", "smoke / sparks", "skid marks", "projected shadows", "grass blades (Ultra)", "sun shafts (Volumetric fog)", "halos and lens flares"];
+    pub const NAMES: [&'static str; 14] = ["world", "sky", "props", "bodies", "wheels", "sprites", "skids", "shadows", "blades", "shafts", "halos", "wet", "rain", "spray"];
+    pub const HELP: [&'static str; 14] = ["world", "sky", "scene objects", "car bodies", "wheels", "smoke / sparks", "skid marks", "projected shadows", "grass blades (Ultra)", "sun shafts (Volumetric fog)", "halos and lens flares", "wet road (rain)", "rain streaks", "wheel spray (rain)"];
 
     pub fn get(&mut self, i: usize) -> Option<&mut bool> {
-        [&mut self.world, &mut self.sky, &mut self.props, &mut self.bodies, &mut self.wheels, &mut self.sprites, &mut self.skids, &mut self.shadows, &mut self.blades, &mut self.shafts, &mut self.halos].into_iter().nth(i)
+        [&mut self.world, &mut self.sky, &mut self.props, &mut self.bodies, &mut self.wheels, &mut self.sprites, &mut self.skids, &mut self.shadows, &mut self.blades, &mut self.shafts, &mut self.halos, &mut self.wet, &mut self.rain, &mut self.spray].into_iter().nth(i)
     }
 
     /// `--hide world,sky,...`
@@ -116,7 +122,7 @@ impl Passes {
     /// The view with the renderer's own toggles (sky, world) set.
     pub fn view(&self, v: &View) -> View {
         let mut v = *v;
-        (v.debug.hide_sky, v.debug.hide_world, v.debug.hide_blades, v.debug.hide_shafts) = (!self.sky, !self.world, !self.blades, !self.shafts);
+        (v.debug.hide_sky, v.debug.hide_world, v.debug.hide_blades, v.debug.hide_shafts, v.debug.hide_wet, v.debug.hide_rain) = (!self.sky, !self.world, !self.blades, !self.shafts, !self.wet, !self.rain);
         v.halos &= self.halos;
         v
     }
@@ -131,6 +137,9 @@ impl Passes {
         p.cars.retain(|&(m, _)| if m % CAR_MESHES == 0 { self.bodies } else { self.wheels });
         if !self.sprites {
             p.sprites.clear();
+        }
+        if !self.spray {
+            p.sprites.retain(|s| !s.spray);
         }
         p
     }

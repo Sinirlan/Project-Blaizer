@@ -419,24 +419,15 @@ fn seg_dist(c: Vec2, a: Vec2, b: Vec2) -> f32 {
 /// on the edge) it lies on, Lawson flips after each step until every free edge is locally
 /// Delaunay. The triangles keep their neighbours, so a step only revisits the edges it touched.
 fn delaunay(p: &[Vec2], nb: usize) -> Vec<[usize; 3]> {
-    let mut m = Cdt::new(p, nb, triangulate(&p[..nb]));
+    let mut m = Cdt::new(p.to_vec(), nb, triangulate(&p[..nb]));
     // Delaunay after every step: the result doesn't hang on the ear clipping's order
     let all: Vec<usize> = (0..m.tris.len()).collect();
     m.legalize(&all);
     let mut last = 0;
     for (i, &pi) in p.iter().enumerate().skip(nb) {
-        let Some(j) = m.locate(pi, last) else { continue };
-        let w = m.bary(j, pi);
-        let touched = match (0..3).find(|&k| w[k] < 1e-6) {
-            None => m.split(j, i),
-            // on the edge opposite corner k: split both triangles on it
-            Some(k) => match m.split_edge(j, k, i) {
-                Some(t) => t,
-                None => continue,
-            },
-        };
-        last = touched[0];
-        m.legalize(&touched);
+        if let Some(j) = m.insert(i, pi, last) {
+            last = j;
+        }
     }
     m.tris
 }
@@ -444,17 +435,17 @@ fn delaunay(p: &[Vec2], nb: usize) -> Vec<[usize; 3]> {
 /// no neighbour: the outline, or a hole
 const NONE: usize = usize::MAX;
 
-/// A triangulation with neighbour links for `delaunay`.
-struct Cdt<'a> {
-    p: &'a [Vec2],
+/// A triangulation with neighbour links for `delaunay` (its points: `grade` adds some).
+struct Cdt {
+    p: Vec<Vec2>,
     nb: usize,
     tris: Vec<[usize; 3]>,
     /// the triangle across edge k (corner k to corner k + 1)
     adj: Vec<[usize; 3]>,
 }
 
-impl<'a> Cdt<'a> {
-    fn new(p: &'a [Vec2], nb: usize, tris: Vec<[usize; 3]>) -> Self {
+impl Cdt {
+    fn new(p: Vec<Vec2>, nb: usize, tris: Vec<[usize; 3]>) -> Self {
         let mut edge: HashMap<(usize, usize), usize> = HashMap::new();
         for (j, t) in tris.iter().enumerate() {
             for k in 0..3 {
@@ -514,6 +505,21 @@ impl<'a> Cdt<'a> {
         }
         let (j, w) = self.tris.iter().enumerate().map(|(j, t)| (j, bary(c, t.map(|k| self.p[k])))).max_by(|a, b| a.1.min_element().total_cmp(&b.1.min_element()))?;
         (w.min_element() >= -1e-6).then_some(j)
+    }
+
+    /// Point `i` (at `c`, already in `p`) into the triangulation, found by a walk from `start`, and
+    /// the Delaunay flips after it; the first triangle it touched, or None when it lies outside
+    /// or on the outline.
+    fn insert(&mut self, i: usize, c: Vec2, start: usize) -> Option<usize> {
+        let j = self.locate(c, start)?;
+        let w = self.bary(j, c);
+        let touched = match (0..3).find(|&k| w[k] < 1e-6) {
+            None => self.split(j, i),
+            // on the edge opposite corner k: split both triangles on it
+            Some(k) => self.split_edge(j, k, i)?,
+        };
+        self.legalize(&touched);
+        Some(touched[0])
     }
 
     /// point i inside triangle j: three triangles round it
@@ -862,6 +868,93 @@ pub(super) fn flat_mesh(pts: &[Vec3], n: Vec3, h: f32) -> FlatMesh {
     (p3, tris)
 }
 
+/// REMASTER (#215): the smallest angle (deg) `grade` leaves a triangle with, where it can. [I]
+/// 20: under 20.7 deg Delaunay refinement ends for any outline (Ruppert); the mesh check's sliver
+/// is under 5 deg (`wire::SLIVER_DEG`).
+const GRADE_DEG: f32 = 20.0;
+
+/// REMASTER (#215): `flat_mesh` for a face of one normal (the adaptive refine's flat faces,
+/// `body_parts_stats`): the ring's constrained Delaunay, then `grade`'s points instead of the
+/// lattice. A face of one normal shades alike however it is cut, so it only needs triangles that
+/// aren't long and thin: they come fine along the ring's short cuts and grow towards the middle.
+/// The ring is never split, so the faces beside keep their points (no crack, no T-junction).
+pub(super) fn flat_mesh_graded(pts: &[Vec3], n: Vec3, h: f32) -> FlatMesh {
+    let mut order: Vec<usize> = (0..pts.len()).collect();
+    let newell: Vec3 = (0..pts.len()).map(|i| pts[i].cross(pts[(i + 1) % pts.len()])).sum();
+    if newell.dot(n) < 0.0 {
+        order.reverse();
+    }
+    let o = pts[order[0]];
+    let t = (pts[order[1]] - o).reject_from_normalized(n).try_normalize().unwrap_or_else(|| n.any_orthonormal_vector());
+    let b = n.cross(t);
+    let p2: Vec<Vec2> = order.iter().map(|&i| Vec2::new((pts[i] - o).dot(t), (pts[i] - o).dot(b))).collect();
+    let nb = p2.len();
+    let tris = triangulate(&p2);
+    let mut m = Cdt::new(p2, nb, tris);
+    let all: Vec<usize> = (0..m.tris.len()).collect();
+    m.legalize(&all);
+    grade(&mut m, h);
+    let mut p3: Vec<(Vec3, Option<usize>)> = order.iter().map(|&i| (pts[i], Some(i))).collect();
+    p3.extend(m.p[nb..].iter().map(|q| (o + t * q.x + b * q.y, None)));
+    (p3, m.tris)
+}
+
+/// Delaunay refinement of `m` (Chew / Ruppert without splitting the outline): the circumcentre
+/// of each triangle with an angle under `GRADE_DEG` and an edge longer than `h` goes in, unless it
+/// lies outside the outline or inside the circle on one of its edges (the edge would want the
+/// split instead, and the outline's edges are the faces beside's too), until none is left.
+fn grade(m: &mut Cdt, h: f32) {
+    let ring: Vec<Vec2> = m.p[..m.nb].to_vec();
+    let nb = ring.len();
+    let sin_min = (GRADE_DEG as f64).to_radians().sin();
+    let h2 = (h as f64).powi(2);
+    // a safety cap: the outline's short cuts bound how fine it grades
+    let cap = 40 * nb + 200;
+    let mut added = 0;
+    loop {
+        let mut any = false;
+        let mut j = 0;
+        while j < m.tris.len() && added < cap {
+            let [a, b, c] = m.tris[j].map(|k| m.p[k].as_dvec2());
+            let (la, lb, lc) = ((b - c).length_squared(), (c - a).length_squared(), (a - b).length_squared());
+            let long = la.max(lb).max(lc);
+            let area2 = (b - a).perp_dot(c - a).abs();
+            // the smallest angle's sine: twice the area over the two longer edges
+            let short = la.min(lb).min(lc);
+            let sin = if long > 0.0 { area2 / (long * (la + lb + lc - long - short)).sqrt().max(1e-30) } else { 1.0 };
+            if long <= h2 || sin >= sin_min || area2 < 1e-12 {
+                j += 1;
+                continue;
+            }
+            // circumcentre
+            let (ab, ac) = (b - a, c - a);
+            let d = 2.0 * ab.perp_dot(ac);
+            let cc = a + DVec2::new(ac.y * ab.length_squared() - ab.y * ac.length_squared(), ab.x * ac.length_squared() - ac.x * ab.length_squared()) / d;
+            let q = cc.as_vec2();
+            let encroach = (0..nb).any(|i| {
+                let (u, v) = (ring[i].as_dvec2(), ring[(i + 1) % nb].as_dvec2());
+                cc.distance_squared((u + v) * 0.5) <= u.distance_squared(v) * 0.25
+            });
+            if encroach || !inside(&ring, q) {
+                j += 1;
+                continue;
+            }
+            let i = m.p.len();
+            m.p.push(q);
+            if m.insert(i, q, j).is_some() {
+                added += 1;
+                any = true;
+            } else {
+                m.p.pop();
+            }
+            j += 1;
+        }
+        if !any || added >= cap {
+            break;
+        }
+    }
+}
+
 /// Mean value coordinates of `q` inside the polygon `ring` (either winding; Floater 2003):
 /// weights summing to 1 that interpolate the corners' values smoothly across the inside.
 pub(super) fn mean_value(ring: &[Vec2], q: Vec2) -> Vec<f32> {
@@ -927,6 +1020,36 @@ fn cut_edges(f: &Face, spacing: impl Fn([i32; 3], [i32; 3]) -> Option<f32>) -> O
 /// edge against three, and cut evenly each way the points welded in some stretches and not in
 /// others, so the bevel tore the nose along the slot in notches (#177).
 pub fn refine(faces: &[Face], step: f32, seams: bool) -> Vec<Face> {
+    refine_adaptive(faces, step, seams, None)
+}
+
+/// REMASTER (#215): the adaptive refine's settings (`Refine max= thin=`, `BodyStyle::refine_max`)
+pub struct Adaptive<'a> {
+    /// the longest cut (m)
+    pub max: f32,
+    /// the cut per metre of the narrower face's width
+    pub thin: f32,
+    /// the style's crease angle, for which faces are sharp (`super::body::sharp_widths`)
+    pub smooth_deg: f32,
+    /// the warps that bend the refined faces afterwards
+    pub warps: &'a [super::cuts::Warp],
+}
+
+impl<'a> Adaptive<'a> {
+    /// the settings of `st`, None when its refine is not adaptive
+    pub fn of(st: &'a BodyStyle) -> Option<Self> {
+        (st.refine > 0.0 && st.refine_max > st.refine).then_some(Adaptive { max: st.refine_max, thin: st.refine_thin, smooth_deg: st.smooth_deg, warps: &st.warps })
+    }
+}
+
+/// `refine`, and with `adaptive` (#215 phase 1) an edge between two sharp faces (`sharp_widths`:
+/// no smooth edge) out of every warp's reach is cut at `thin` x the narrower face's width,
+/// clamped to `step`..`max`, instead of every `step`: the 5 cm crease strip on the Titan's door
+/// gets 10 cm pieces, a wide panel's edges up to `max`. One map keyed by the edge's two weld keys
+/// (either order), so both faces on it still get the same points. Every other edge keeps `step`:
+/// along an edge of a face with a smooth edge the corner normals change, and a longer cut would
+/// stretch the shading's ramp off its corner.
+pub fn refine_adaptive(faces: &[Face], step: f32, seams: bool, adaptive: Option<&Adaptive>) -> Vec<Face> {
     let split;
     let faces = if seams {
         split = t_junctions(faces, true);
@@ -934,10 +1057,38 @@ pub fn refine(faces: &[Face], step: f32, seams: bool) -> Vec<Face> {
     } else {
         faces
     };
+    let mut spacing: HashMap<([i32; 3], [i32; 3]), f32> = HashMap::new();
+    if let Some(ad) = adaptive {
+        let width = super::body::sharp_widths(faces, ad.smooth_deg);
+        // per edge (its weld keys, the smaller first), the faces on it
+        let mut on: HashMap<([i32; 3], [i32; 3]), Vec<usize>> = HashMap::new();
+        for (i, f) in faces.iter().enumerate() {
+            let n = f.pts.len();
+            for k in 0..n {
+                let (a, b) = (weld_key(f.pts[k]), weld_key(f.pts[(k + 1) % n]));
+                if a != b {
+                    on.entry((a.min(b), a.max(b))).or_default().push(i);
+                }
+            }
+        }
+        for (&(a, b), fs) in &on {
+            // two faces exactly: an open edge, a T-junction's or a seam's third face keeps `step`
+            let [f, g] = fs[..] else { continue };
+            let (Some(wf), Some(wg)) = (width[f], width[g]) else { continue };
+            let pa = faces[f].pts.iter().copied().find(|&p| weld_key(p) == a).map(Vec3::from);
+            let pb = faces[f].pts.iter().copied().find(|&p| weld_key(p) == b).map(Vec3::from);
+            let (Some(pa), Some(pb)) = (pa, pb) else { continue };
+            if super::cuts::warp_reach(ad.warps, pa, pb) {
+                continue;
+            }
+            spacing.insert((a, b), (ad.thin * wf.min(wg)).clamp(step, ad.max.max(step)));
+        }
+    }
+    let at = |a: [i32; 3], b: [i32; 3]| *spacing.get(&(a.min(b), a.max(b))).unwrap_or(&step);
     faces
         .iter()
         .map(|f| {
-            let mut g = cut_edges(f, |_, _| Some(step)).unwrap_or_else(|| f.clone());
+            let mut g = cut_edges(f, |a, b| Some(at(a, b))).unwrap_or_else(|| f.clone());
             if g.remesh == 0.0 {
                 g.remesh = step;
             }
@@ -1296,6 +1447,80 @@ mod tests {
         // every cut point of the shared edge (and its two corners) welds to the other face's
         let n = cuts(weld_key(a.to_array()), weld_key(b.to_array()), 0.025);
         assert_eq!(keys(&l).intersection(&keys(&r)).count(), n + 1);
+    }
+
+    /// #215: two panels folded at 90 deg (sharp, 1 m x 0.5 m): the fold is cut by the narrower
+    /// width x `thin`, clamped to `max`, the same points from both faces; a warp over it, or a
+    /// fold under the crease angle (a smooth edge), keeps the fine step; off, it is `refine`
+    #[test]
+    fn adaptive_cuts_the_fold_by_width() {
+        let a = face(&[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 0.5], [0.0, 0.0, 0.5]], [0.0, -1.0, 0.0]);
+        let fold = |deg: f32| {
+            let (s, c) = deg.to_radians().sin_cos();
+            // `deg` off the plane of `a` (0: its continuation), the normal turned with it
+            face(&[[1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.5 * s, -0.5 * c], [1.0, 0.5 * s, -0.5 * c]], [0.0, -c, -s])
+        };
+        let shared = |faces: &[Face], warps: &[crate::procgen::cuts::Warp]| {
+            let ad = Adaptive { max: 0.2, thin: 2.0, smooth_deg: 9.0, warps };
+            let out = refine_adaptive(faces, 0.04, false, Some(&ad));
+            let keys = |f: &Face| -> HashSet<[i32; 3]> { f.pts.iter().map(|&p| weld_key(p)).collect() };
+            keys(&out[0]).intersection(&keys(&out[1])).count()
+        };
+        // width 1/3 m x 2 -> 0.2 m: 5 pieces, the corners and 4 cut points shared
+        assert_eq!(shared(&[a.clone(), fold(90.0)], &[]), 6);
+        // a warp's reach (empty tables weigh 1 everywhere): every 4 cm
+        let warp = crate::procgen::cuts::Warp { by: [0.0, 0.01, 0.0], x: Vec::new(), y: Vec::new(), z: Vec::new() };
+        assert_eq!(shared(&[a.clone(), fold(90.0)], std::slice::from_ref(&warp)), 26);
+        // a smooth fold (5 deg under smooth_deg 9): every 4 cm
+        assert_eq!(shared(&[a.clone(), fold(5.0)], &[]), 26);
+        // off: the same faces as `refine`
+        let faces = [a, fold(90.0)];
+        let off = refine_adaptive(&faces, 0.04, false, None);
+        assert!(off.iter().zip(refine(&faces, 0.04, false)).all(|(x, y)| x.pts == y.pts && x.remesh == y.remesh));
+    }
+
+    /// #215: a warp reaches a segment only where its tables' weights are not 0 (x by |x|)
+    #[test]
+    fn warp_reach_by_tables() {
+        use crate::procgen::cuts::{Warp, warp_reach};
+        let w = Warp { by: [0.0, 0.0, 0.01], x: vec![[0.5, 0.0], [0.6, 1.0]], y: Vec::new(), z: vec![[1.0, 0.0], [1.5, 1.0], [2.0, 0.0]] };
+        let ws = std::slice::from_ref(&w);
+        assert!(!warp_reach(ws, Vec3::new(0.7, 0.0, 0.0), Vec3::new(0.8, 0.0, 0.5)), "z short of the table's span");
+        assert!(warp_reach(ws, Vec3::new(-0.7, 0.0, 1.2), Vec3::new(-0.8, 0.0, 1.3)), "the left side, x by |x|");
+        assert!(!warp_reach(ws, Vec3::new(0.1, 0.0, 1.2), Vec3::new(0.4, 0.0, 1.3)), "x under the table's 0");
+        assert!(warp_reach(ws, Vec3::new(-0.1, 0.0, 0.5), Vec3::new(0.7, 0.0, 2.5)), "across the centre and the span");
+    }
+
+    /// #215: a flat face cut fine along one edge and coarse along the others grades from the
+    /// fine edge inwards: no sliver, fewer triangles than the lattice, the ring whole
+    #[test]
+    fn flat_mesh_graded_has_no_slivers() {
+        let mut pts: Vec<Vec3> = (0..25).map(|i| Vec3::new(i as f32 * 0.04, 0.0, 0.0)).collect();
+        pts.extend((0..3).map(|i| Vec3::new(1.0, 0.0, i as f32 * 0.2)));
+        pts.extend((0..5).map(|i| Vec3::new(1.0 - i as f32 * 0.2, 0.0, 0.6)));
+        pts.extend((0..3).map(|i| Vec3::new(0.0, 0.0, 0.6 - i as f32 * 0.2)));
+        let (p, tris) = flat_mesh_graded(&pts, Vec3::Y, 0.04);
+        assert!((0..pts.len()).all(|i| p[..pts.len()].iter().any(|q| q.1 == Some(i) && q.0 == pts[i])));
+        let area: f32 = tris.iter().map(|t| (p[t[1]].0 - p[t[0]].0).cross(p[t[2]].0 - p[t[0]].0).length() / 2.0).sum();
+        assert!((area - 0.6).abs() < 1e-4, "{area}");
+        // every ring edge is a triangle's edge: the faces beside keep their points
+        let n = pts.len();
+        let edges: HashSet<(usize, usize)> = tris.iter().flat_map(|t| [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])]).map(|(a, b)| (a.min(b), a.max(b))).collect();
+        let ring = |i: usize| p.iter().position(|q| q.1 == Some(i)).unwrap();
+        assert!((0..n).all(|i| { let (a, b) = (ring(i), ring((i + 1) % n)); edges.contains(&(a.min(b), a.max(b))) }));
+        let min_deg = tris
+            .iter()
+            .map(|t| {
+                (0..3)
+                    .map(|k| {
+                        let (o, u, v) = (p[t[k]].0, p[t[(k + 1) % 3]].0, p[t[(k + 2) % 3]].0);
+                        (u - o).angle_between(v - o).to_degrees()
+                    })
+                    .fold(180.0, f32::min)
+            })
+            .fold(180.0, f32::min);
+        assert!(min_deg > 5.0, "{min_deg}");
+        assert!(tris.len() < flat_mesh(&pts, Vec3::Y, 0.04).1.len() / 2, "{}", tris.len());
     }
 
     /// mean value coordinates sum to 1 and reproduce the point (affine precision), either winding

@@ -200,6 +200,8 @@ impl Game {
         let sel = self.sel.min(n - 1);
         let f = window_first(sel, n);
         for (k, (path, m)) in self.replays.iter().enumerate().skip(f).take(VIEW) {
+            // REMASTER (#557): a click selects the recording, a click on the selected one races or watches it
+            menu_hits::hit(menu_hits::MenuAct::Row { i: k, act: menu_hits::RowAct::Open }, menu_hits::design(d, (SLOT.0, SLOT.1 + STEP * (k - f) as f32, SLOT.2, SLOT.3)));
             let info = self.replay_info.get(k);
             self.replay_slot(b, d, (k - f, path, m, info), k == sel, pulse);
         }
@@ -505,9 +507,12 @@ impl Game {
         let mut m = Mesh::default();
         tri_at(&mut m, true, x, mode == 0);
         b.mesh(&m);
+        // REMASTER (#557): the triangles step the mode, a chip picks it
+        menu_hits::hit(menu_hits::MenuAct::Key(KeyCode::ArrowLeft), [x - gap * 0.5, top, tri.0 + gap, d.d(28.0)]);
         x += tri.0 + gap;
         for (i, ((name, icon), w)) in names.iter().zip(&widths).enumerate() {
             let on = i == mode;
+            menu_hits::hit(menu_hits::MenuAct::Chip(i), [x, top, *w, d.d(28.0)]);
             let r = vec::rounded_rect(x, top, *w, d.d(28.0), d.d(8.0));
             let mut m = Mesh::default();
             if on {
@@ -525,6 +530,7 @@ impl Game {
         let mut m = Mesh::default();
         tri_at(&mut m, false, x, mode == 1);
         b.mesh(&m);
+        menu_hits::hit(menu_hits::MenuAct::Key(KeyCode::ArrowRight), [x - gap * 0.5, top, tri.0 + gap, d.d(28.0)]);
     }
 
     /// The small map disc (`.disc-s`, 220 px) with the track's lap, the best lap's line coloured by speed, the start dot and

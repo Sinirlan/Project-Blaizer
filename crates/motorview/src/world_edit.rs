@@ -10,6 +10,7 @@ use crate::icons as ic;
 use crate::tune::{section, section_counted};
 use crate::procgen::fill::{self, block_rotation, FillFile, Piece, Shape, Species};
 use crate::procgen::grass::{self, Body as GrassBody, Params as GrassParams, Style as GrassStyle};
+use crate::procgen::glass::{self, Style as GlassStyle};
 use crate::procgen::water::{Body, Params as WaterParams, Source, Style};
 use crate::render::RenderMode;
 use crate::scene::Scene;
@@ -36,6 +37,8 @@ const WATER_LIFT: f32 = 0.3;
 
 const SELECTED: [f32; 4] = [1.0, 0.8, 0.1, 1.0];
 const OTHER: [f32; 4] = [0.3, 0.9, 0.9, 0.7];
+/// REMASTER (#674 phase 3): a piece the cars meet (`fill::is_solid`: lamp posts and pieces with `Solid`), not selected
+const SOLID: [f32; 4] = [1.0, 0.35, 0.3, 0.8];
 const PENDING: [f32; 4] = [1.0, 0.3, 1.0, 1.0];
 const HOLE: [f32; 4] = [1.0, 0.1, 0.1, 1.0];
 
@@ -56,19 +59,39 @@ pub enum Kind {
     /// REMASTER structures (#466): every click places a copy of one of the track's scene objects (airships, billboards,
     /// signs...) until Esc
     Object,
+    /// REMASTER street lamp posts (#673): every click plants a post, its arm turned to the nearest road, until Esc
+    Lamp,
+    /// REMASTER glass curtain walls (#626 phase 2, procgen/glass.rs): every click paints a world texture as glass (Shift:
+    /// only its connected piece; a flat-colour face: its building's dark faces) or selects the style already there, until Esc; a `Glass` line, not a piece
+    Glass,
+    /// REMASTER hide boxes (#687 phase 2): every click on an original object fits a box round it that leaves it out of the
+    /// Remaster world draw with the world fill (a click on an object already hidden selects its box), until Esc
+    Hide,
+    /// REMASTER cover boxes (#649): one click puts a box on the clicked point that overrides the automatic shelter test
+    /// (rain, sun shade) inside it, with the world fill
+    Cover,
+    /// REMASTER cliffs (#725): click points along the track, Enter: a mesa wall along the smoothed curve, scree and fallen
+    /// rock at its foot (last in the list: the earlier tools keep their Ctrl+digit keys)
+    Cliff,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 10] = [Kind::Ground, Kind::Block, Kind::Wall, Kind::Hill, Kind::Patch, Kind::Skirt, Kind::Water, Kind::Plant, Kind::Cloud, Kind::Object];
+    pub const ALL: [Kind; 15] = [Kind::Ground, Kind::Block, Kind::Wall, Kind::Hill, Kind::Patch, Kind::Skirt, Kind::Water, Kind::Plant, Kind::Cloud, Kind::Object, Kind::Lamp, Kind::Glass, Kind::Hide, Kind::Cover, Kind::Cliff];
 
     pub fn name(self) -> &'static str {
-        ["ground", "block", "wall", "hill", "patch", "skirt", "water", "plant", "cloud", "object"][self as usize]
+        ["ground", "block", "wall", "hill", "patch", "skirt", "water", "plant", "cloud", "object", "lamp", "glass", "hide", "cover", "cliff"][self as usize]
+    }
+
+    /// Its Ctrl+digit key (`Ctrl+1` .. `Ctrl+0`); the tools after the tenth have none.
+    pub fn key(self) -> Option<usize> {
+        let i = self as usize;
+        (i < 10).then_some((i + 1) % 10)
     }
 
     /// The click that completes the piece by itself; None: Enter finishes it.
     fn auto_points(self) -> Option<usize> {
         match self {
-            Kind::Block | Kind::Plant | Kind::Cloud | Kind::Object => Some(1),
+            Kind::Block | Kind::Plant | Kind::Cloud | Kind::Object | Kind::Lamp | Kind::Cover => Some(1),
             Kind::Wall => Some(2),
             Kind::Patch => Some(4),
             Kind::Skirt => Some(0),
@@ -79,7 +102,7 @@ impl Kind {
     fn min_points(self) -> usize {
         match self {
             Kind::Ground | Kind::Patch | Kind::Water => 3,
-            Kind::Hill | Kind::Wall => 2,
+            Kind::Hill | Kind::Wall | Kind::Cliff => 2,
             _ => 1,
         }
     }
@@ -96,7 +119,164 @@ fn kind_of(p: &Piece) -> Kind {
         Shape::Plant { .. } | Shape::Model { .. } => Kind::Plant,
         Shape::Cloud { .. } => Kind::Cloud,
         Shape::Object { .. } | Shape::Stamp { .. } => Kind::Object,
+        Shape::Lamp { .. } => Kind::Lamp,
+        Shape::Hide { .. } => Kind::Hide,
+        Shape::Cover { .. } => Kind::Cover,
+        Shape::Cliff { .. } => Kind::Cliff,
     }
+}
+
+/// The lamp tool (#673): what the next planted post gets, and how a Row (phase 2) spreads them along the road.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LampTool {
+    pub height: f32,
+    pub rgb: [f32; 3],
+    pub gain: f32,
+    /// the light's lean, cone and halo (#687)
+    pub beam: fill::LampBeam,
+    /// hold the strip's LIGHT popup open (a headless shot: `--world-tool lamp-light`)
+    pub light_open: bool,
+    /// Row mode: two clicks plant a row of posts along the road between them (false: one post per click)
+    pub row: bool,
+    pub side: LampSide,
+    /// metres between two posts of a row along the road edge (the row's ends both get one, so it is evened out)
+    pub spacing: f32,
+    /// metres from the road edge out to a row's posts
+    pub setback: f32,
+}
+
+/// A row's spacing and setback when the tool starts [design choice, #673 phase 2].
+pub const LAMP_SPACING: f32 = 30.0;
+pub const LAMP_SETBACK: f32 = 1.5;
+
+impl Default for LampTool {
+    fn default() -> Self {
+        LampTool { height: fill::LAMP_HEIGHT, rgb: fill::LAMP_RGB, gain: 1.0, beam: fill::LampBeam::default(), light_open: false, row: false, side: LampSide::Near, spacing: LAMP_SPACING, setback: LAMP_SETBACK }
+    }
+}
+
+/// Which side of the road a lamp row stands on (left / right as the cars drive, the AI line's direction).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LampSide {
+    /// the side of the row's first click
+    Near,
+    Left,
+    Right,
+    Both,
+}
+
+impl LampSide {
+    pub const ALL: [LampSide; 4] = [LampSide::Near, LampSide::Left, LampSide::Right, LampSide::Both];
+}
+
+/// A row longer than this many posts is refused (a click pair that spans most of the track by mistake).
+const LAMP_ROW_MAX: usize = 400;
+
+/// How far (m) from the road a planted lamp still turns its arm to it; past it the arm keeps the tool's last yaw.
+const LAMP_ROAD_REACH: f32 = 60.0;
+
+/// The yaw (degrees, `fill::lamp_dir`) that points a lamp arm at `foot` to the nearest point of the road's line (`road`:
+/// AI nodes as (centre, left edge, right edge), game space). None: no road within `LAMP_ROAD_REACH`, or `foot` on it.
+pub fn lamp_yaw_to_road(foot: Vec3, road: &[(Vec3, Vec3, Vec3)]) -> Option<f32> {
+    let (d, _, q) = nearest_on_road(foot, road)?;
+    if !(0.5..=LAMP_ROAD_REACH).contains(&d) {
+        return None;
+    }
+    let to = q - glam::Vec2::new(foot.x, foot.z);
+    Some(to.x.atan2(to.y).to_degrees())
+}
+
+/// The point of the road's centre line (`road`, a closed loop of AI nodes) nearest `p` seen from above: its distance, its
+/// place as a node index + the fraction to the next node, and the point (x, z). None without a road.
+fn nearest_on_road(p: Vec3, road: &[(Vec3, Vec3, Vec3)]) -> Option<(f32, f32, glam::Vec2)> {
+    let flat = |v: Vec3| glam::Vec2::new(v.x, v.z);
+    let f = flat(p);
+    let mut best: Option<(f32, f32, glam::Vec2)> = None;
+    let n = road.len();
+    for i in 0..n {
+        let (a, b) = (flat(road[i].0), flat(road[(i + 1) % n].0));
+        let ab = b - a;
+        let t = if ab.length_squared() > 1e-6 { ((f - a).dot(ab) / ab.length_squared()).clamp(0.0, 1.0) } else { 0.0 };
+        let q = a + ab * t;
+        let d = q.distance(f);
+        if best.is_none_or(|(bd, _, _)| d < bd) {
+            best = Some((d, i as f32 + t, q));
+        }
+    }
+    best
+}
+
+/// The road at place `s` (node index + fraction, wrapping round the loop): centre, left and right edge, interpolated.
+fn road_at(road: &[(Vec3, Vec3, Vec3)], s: f32) -> (Vec3, Vec3, Vec3) {
+    let n = road.len();
+    let s = s.rem_euclid(n as f32);
+    let i = (s.floor() as usize).min(n - 1);
+    let (a, b, t) = (road[i], road[(i + 1) % n], s - i as f32);
+    (a.0.lerp(b.0, t), a.1.lerp(b.1, t), a.2.lerp(b.2, t))
+}
+
+/// A row of lamp posts (#673 phase 2) along the road between the clicks `a` and `b` (game space; the shorter way round the
+/// loop), `setback` m outside the `side` edge(s), evened out to about `spacing` m apart with a post at each end, every arm
+/// turned to the road. Each post: its foot (y = the road edge's height) and yaw (degrees, `fill::lamp_dir`).
+pub fn lamp_row(a: Vec3, b: Vec3, road: &[(Vec3, Vec3, Vec3)], side: LampSide, spacing: f32, setback: f32) -> Result<Vec<(Vec3, f32)>, String> {
+    let n = road.len();
+    let (Some((da, sa, _)), Some((db, sb, _))) = (nearest_on_road(a, road), nearest_on_road(b, road)) else {
+        return Err("no road on this track (it needs a race)".into());
+    };
+    if da.max(db) > LAMP_ROAD_REACH {
+        return Err(format!("click both ends within {LAMP_ROAD_REACH:.0} m of the road"));
+    }
+    // the places along the loop from sa to sb: both ends and every node between, the shorter way round
+    let fwd = (sb - sa).rem_euclid(n as f32);
+    let (dir, len) = if fwd <= n as f32 * 0.5 { (1.0, fwd) } else { (-1.0, n as f32 - fwd) };
+    let mut places = vec![sa];
+    let mut k = if dir > 0.0 { sa.floor() + 1.0 } else { sa.ceil() - 1.0 };
+    while (k - sa) * dir < len - 1e-4 {
+        places.push(k);
+        k += dir;
+    }
+    places.push(sa + dir * len);
+    // the near side: where the first click lies from the centre line, against the right edge's direction
+    let (c, _, r) = road_at(road, sa);
+    let right_of_road = (a - c).with_y(0.0).dot((r - c).with_y(0.0)) > 0.0;
+    let sides: &[bool] = match side {
+        LampSide::Near => if right_of_road { &[true] } else { &[false] },
+        LampSide::Left => &[false],
+        LampSide::Right => &[true],
+        LampSide::Both => &[false, true],
+    };
+    let mut posts = Vec::new();
+    for &right in sides {
+        // the edge as a line, each point with its outward direction (flat)
+        let edge: Vec<(Vec3, Vec3)> = places
+            .iter()
+            .map(|&s| {
+                let (c, l, r) = road_at(road, s);
+                let e = if right { r } else { l };
+                (e, (e - c).with_y(0.0).normalize_or_zero())
+            })
+            .collect();
+        let steps: Vec<f32> = edge.windows(2).map(|w| w[0].0.with_y(0.0).distance(w[1].0.with_y(0.0))).collect();
+        let total: f32 = steps.iter().sum();
+        let count = (total / spacing.max(1.0)).round().max(1.0) as usize;
+        if posts.len() + count + 1 > LAMP_ROW_MAX {
+            return Err(format!("a row of more than {LAMP_ROW_MAX} posts: click nearer ends or raise the spacing"));
+        }
+        let (mut seg, mut from) = (0, 0.0);
+        for j in 0..=count {
+            let d = total * j as f32 / count as f32;
+            while seg + 1 < steps.len() && from + steps[seg] < d {
+                from += steps[seg];
+                seg += 1;
+            }
+            let (p, q) = (edge[seg], edge[(seg + 1).min(edge.len() - 1)]);
+            let t = if steps.get(seg).is_some_and(|&l| l > 1e-6) { ((d - from) / steps[seg]).clamp(0.0, 1.0) } else { 0.0 };
+            let out = p.1.lerp(q.1, t).normalize_or_zero();
+            let foot = p.0.lerp(q.0, t) + out * setback;
+            posts.push((foot, (-out.x).atan2(-out.z).to_degrees()));
+        }
+    }
+    Ok(posts)
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -118,6 +298,8 @@ pub enum Cmd {
     Gizmo(Mode),
     /// make the selected ground or patch flat at its mean height
     Level,
+    /// #725: tint the selected cliff to the mean colour of this track texture (its place in the texture list)
+    MatchTint(usize),
 }
 
 /// A gizmo drag: the piece as it was, the pivot, and the axis parameter or angle where it was grabbed.
@@ -176,7 +358,8 @@ pub struct Brush {
 
 impl Default for Brush {
     fn default() -> Self {
-        Brush { species: Species::Tree, count: 1, radius: 25.0, scale: 1.0, texture: String::new(), trunk: String::new(), models: Vec::new(), paint: false, spacing: 8.0, random_yaw: true }
+        // the brush starts on a rock at scale 10 (#645); the other species start at 1
+        Brush { species: Species::Rock, count: 1, radius: 25.0, scale: 10.0, texture: String::new(), trunk: String::new(), models: Vec::new(), paint: false, spacing: 8.0, random_yaw: true }
     }
 }
 
@@ -274,6 +457,12 @@ pub struct WorldEdit {
     grass_tex: String,
     /// plant brush: species, plants per click, scatter radius, scale (REMASTER, Kind::Plant)
     pub brush: Brush,
+    /// the lamp tool (#673, Kind::Lamp) and the yaw of the last post planted away from any road
+    pub lamp: LampTool,
+    lamp_yaw: f32,
+    /// the track's AI nodes (centre, left and right road edge; game space) for the lamp tool's aim; set by the viewer when
+    /// the lamp tool is first used (empty: not yet, or no race)
+    pub road: Vec<(Vec3, Vec3, Vec3)>,
     /// the paint stroke in progress (button held): where it last planted
     stroke: Option<Vec3>,
     /// plants of the stroke so far
@@ -281,7 +470,7 @@ pub struct WorldEdit {
     /// panel edit in progress (pointer held): the state before it, pushed to `undo` on release
     edit_base: Option<FillFile>,
     /// layer toggles of the ribbon's View group, indexed by `Kind` (not saved; Water has no outline)
-    pub hidden: [bool; 10],
+    pub hidden: [bool; 15],
     /// pieces hidden by the outliner's eye (not saved); dropped when the piece count changes
     hidden_pieces: Vec<usize>,
     hidden_len: usize,
@@ -304,6 +493,18 @@ pub struct WorldEdit {
     /// the selected stamp as last cut (`refresh_capture`): the box it was cut with, its triangles' edges (game space,
     /// capped at `CAPTURE_EDGES`) and its triangle count
     capture_edges: Option<(fill::Stamp, Vec<[Vec3; 2]>, usize)>,
+    /// REMASTER the selected hide box (#687 phase 2), the edges (game space, at most `CAPTURE_EDGES`) and the count of the
+    /// world triangles it hides (`refresh_capture`)
+    hide_edges: Option<(fill::HideBox, Vec<[Vec3; 2]>, usize)>,
+    /// REMASTER glass (#626 phase 2): the selected `Glass` style (the Glass card, its orange outline); `glass_piece`: the
+    /// card's Scope PIECE is armed, the next click names the selected style's piece
+    glass_sel: Option<usize>,
+    glass_piece: bool,
+    /// the selected style's faces as last outlined (`refresh_glass`): its scope and their edges (game space, capped)
+    glass_edges: Option<(GlassScope, Vec<[Vec3; 2]>)>,
+    /// what a Glass click under the mouse would paint or select (`glass_hover`, the white outline): (texture, owner
+    /// style, Shift), the triangles (sorted) and their edges
+    glass_hover: Option<(GlassHoverKey, Vec<usize>, Vec<[Vec3; 2]>)>,
 }
 
 /// What the structure tool places (#466): a scene object of the track or a copy of a stamp of the file, by name.
@@ -319,11 +520,25 @@ impl Default for Structure {
     }
 }
 
-/// The world triangles the Remaster world draw leaves out (water the surface replaces, tree cards the models replace):
-/// stamps neither cut nor fit them.
+/// The world triangles the Remaster world draw replaces (`Scene::hidden_by_remaster`: water, tree cards): stamps and hide
+/// boxes neither cut nor fit them.
 fn hidden_by_remaster(scene: &Scene) -> impl Fn(usize) -> bool + '_ {
-    move |i| scene.water_hide.get(i).copied().unwrap_or(false) || scene.tree_hide.get(i).copied().unwrap_or(false)
+    move |i| scene.hidden_by_remaster(i)
 }
+
+/// The topmost world triangle over game point (x, z) (headless `--world-capture` / `--world-hide`).
+fn top_tri(scene: &Scene, x: f32, z: f32) -> Option<usize> {
+    let tris: Vec<[[f32; 3]; 3]> = scene.tris.as_chunks::<3>().0.iter().map(|t| [t[0].pos, t[1].pos, t[2].pos]).collect();
+    // view space: z is negated; a point far above, so the nearest in height is the highest
+    // (`pick` falls back to the nearest centroid over a void: a triangle that does not lie over the point is a miss)
+    let over = |t: &[[f32; 3]; 3]| t.iter().map(|p| p[0]).fold(f32::MAX, f32::min) - 1.0 <= x && x <= t.iter().map(|p| p[0]).fold(f32::MIN, f32::max) + 1.0 && t.iter().map(|p| p[2]).fold(f32::MAX, f32::min) - 1.0 <= -z && -z <= t.iter().map(|p| p[2]).fold(f32::MIN, f32::max) + 1.0;
+    crate::procgen::water::pick(&tris, [x, 10_000.0, -z]).filter(|&i| over(&tris[i]))
+}
+
+/// A hide box made where the click finds no separate object (w h d, m) [untuned, design choice: about a lamp post's]
+const HIDE_SIZE: [f32; 3] = [2.0, 4.0, 2.0];
+/// REMASTER a new cover box's size (#649, m: width, height, depth) [design choice: a lane-wide stretch of road under a roof]
+const COVER_SIZE: [f32; 3] = [8.0, 5.0, 8.0];
 
 /// A new stamp box's size (w h d, m) and floor (m) [untuned, design choice]
 const STAMP_SIZE: [f32; 3] = [20.0, 30.0, 20.0];
@@ -331,6 +546,13 @@ const STAMP_FLOOR: f32 = 0.5;
 /// the most triangle edges the selected stamp's highlight draws
 const CAPTURE_EDGES: usize = 20_000;
 const CAPTURED: [f32; 4] = [0.2, 1.0, 0.4, 0.8];
+/// REMASTER glass (#626 phase 2): the faces a Glass click would paint
+const GLASS_HOVER: [f32; 4] = [1.0, 1.0, 1.0, 0.85];
+/// a glass style's scope: texture, piece point and `Max` (`glass::scope`)
+type GlassScope = (String, Option<[f32; 3]>, u8);
+/// what the Glass hover outline was cut for: texture index, owner style, Shift (or Scope PIECE armed), the `Max` a
+/// new style on that face would take
+type GlassHoverKey = (u32, Option<usize>, bool, u8);
 /// a stamp's copies in the structure list, after the scene objects
 const STAMP_MARK: &str = "stamp ";
 
@@ -338,10 +560,10 @@ const STAMP_MARK: &str = "stamp ";
 pub fn handles(p: &Piece, y: f32) -> Vec<Vec3> {
     match &p.shape {
         Shape::Ground { points } => points.iter().map(|&([x, z], h)| Vec3::new(x, h.unwrap_or(y), z)).collect(),
-        Shape::Block { centre, .. } | Shape::Plant { centre, .. } | Shape::Model { centre, .. } | Shape::Object { centre, .. } | Shape::Stamp { centre, .. } | Shape::Cloud { centre, .. } => vec![Vec3::from(*centre)],
+        Shape::Block { centre, .. } | Shape::Plant { centre, .. } | Shape::Model { centre, .. } | Shape::Object { centre, .. } | Shape::Stamp { centre, .. } | Shape::Cloud { centre, .. } | Shape::Hide { centre, .. } | Shape::Cover { centre, .. } | Shape::Lamp { centre, .. } => vec![Vec3::from(*centre)],
         Shape::Wall { from, to, .. } => vec![Vec3::from(*from), Vec3::from(*to)],
         // a draped ridge point has no height of its own: `y` + the hill's height (APPROX; the editor passes the meshed ones, see `WorldEdit::baked`)
-        Shape::Hill { points, height, .. } => points.iter().map(|&([x, z], h)| Vec3::new(x, h.unwrap_or(y + height), z)).collect(),
+        Shape::Hill { points, height, .. } | Shape::Cliff { points, height, .. } => points.iter().map(|&([x, z], h)| Vec3::new(x, h.unwrap_or(y + height), z)).collect(),
         Shape::Patch { verts } => verts.iter().map(|&v| Vec3::from(v)).collect(),
         Shape::Skirt { .. } => Vec::new(),
     }
@@ -357,10 +579,10 @@ pub fn set_handle(p: &mut Piece, i: usize, to: Vec3) {
                 }
             }
         }
-        Shape::Block { centre, .. } | Shape::Plant { centre, .. } | Shape::Model { centre, .. } | Shape::Object { centre, .. } | Shape::Stamp { centre, .. } | Shape::Cloud { centre, .. } if i == 0 => *centre = to.into(),
+        Shape::Block { centre, .. } | Shape::Plant { centre, .. } | Shape::Model { centre, .. } | Shape::Object { centre, .. } | Shape::Stamp { centre, .. } | Shape::Cloud { centre, .. } | Shape::Hide { centre, .. } | Shape::Cover { centre, .. } | Shape::Lamp { centre, .. } if i == 0 => *centre = to.into(),
         Shape::Wall { from, .. } if i == 0 => *from = to.into(),
         Shape::Wall { to: t, .. } if i == 1 => *t = to.into(),
-        Shape::Hill { points, .. } => {
+        Shape::Hill { points, .. } | Shape::Cliff { points, .. } => {
             if let Some(q) = points.get_mut(i) {
                 q.0 = [to.x, to.z];
                 if q.1.is_some() {
@@ -402,6 +624,29 @@ fn outline(p: &Piece, y: f32, objects: &[fill::ObjectInfo], stamps: &[fill::Stam
     match &p.shape {
         Shape::Ground { .. } | Shape::Patch { .. } => vec![(handles(p, y), true)],
         Shape::Hill { .. } => vec![(handles(p, y), false)],
+        // the wall top, a tick from each span's middle towards the side the face looks to, and the scree toe's line (APPROX:
+        // on level ground, the corners unsmoothed) at the height of the foot
+        Shape::Cliff { look, height, .. } => {
+            let top = handles(p, y);
+            let mut out = vec![(top.clone(), false)];
+            let flip = if look.flip { -1.0 } else { 1.0 };
+            let side_at = |i: usize| {
+                let (a, b) = (top[i.saturating_sub(1)], top[(i + 1).min(top.len() - 1)]);
+                let d = (b - a).with_y(0.0).normalize_or_zero();
+                Vec3::new(-d.z, 0.0, d.x) * flip
+            };
+            for w in top.windows(2) {
+                let d = (w[1] - w[0]).with_y(0.0).normalize_or_zero();
+                let mid = (w[0] + w[1]) / 2.0;
+                out.push((vec![mid, mid + Vec3::new(-d.z, 0.0, d.x) * flip * CLIFF_TICK], false));
+            }
+            let toe = top.iter().enumerate().map(|(i, &t)| {
+                let reach = fill::CliffLook::reach(*height, look.talus_of(i));
+                (t + side_at(i) * reach).with_y(t.y - height)
+            }).collect();
+            out.push((toe, false));
+            out
+        }
         Shape::Wall { from, to, height } => {
             let (a, b) = (Vec3::from(*from), Vec3::from(*to));
             let up = Vec3::Y * height;
@@ -438,6 +683,27 @@ fn outline(p: &Piece, y: f32, objects: &[fill::ObjectInfo], stamps: &[fill::Stam
             }
         }
         Shape::Cloud { centre, size, yaw, .. } => cloud_rings(Vec3::from(*centre), Vec3::from(*size) * 0.5, *yaw).into_iter().map(|r| (r, true)).collect(),
+        Shape::Hide { centre, size, yaw } | Shape::Cover { centre, size, yaw, .. } => {
+            let (lo, hi) = (Vec3::new(-size[0] * 0.5, 0.0, -size[2] * 0.5), Vec3::new(size[0] * 0.5, size[1], size[2] * 0.5));
+            let mut out = box_edges(Vec3::from(*centre), lo, hi, 1.0, *yaw);
+            // REMASTER (#649 phase 2): a cover box that casts a shadow has its top crossed out
+            if matches!(p.shape, Shape::Cover { casts: true, .. }) {
+                let top = out[1].0.clone();
+                out.extend([(0, 2), (1, 3)].map(|(a, b)| (vec![top[a], top[b]], false)));
+            }
+            out
+        }
+        Shape::Lamp { centre, yaw, height, beam, .. } => {
+            // the pole up to the model's top and over to its light (#686), a ring round the foot, and the light's aim (#687):
+            // from the head along the beam's axis down to the foot's height
+            let c = Vec3::from(*centre);
+            let head = fill::lamp_head(*centre, *yaw, *height);
+            let top = c + Vec3::Y * (head.y - c.y + 0.1);
+            let ring = (0..12).map(|k| c + Vec3::new((k as f32 / 12.0 * std::f32::consts::TAU).cos(), 0.0, (k as f32 / 12.0 * std::f32::consts::TAU).sin()) * 0.6).collect();
+            let aim = fill::lamp_aim(*yaw, beam.clamped().tilt);
+            let reach = ((head.y - c.y) / (-aim.y).max(0.1)).clamp(0.5, AIM_REACH);
+            vec![(ring, true), (vec![c, top, head], false), (vec![head, head + aim * reach], false)]
+        }
     }
 }
 
@@ -459,11 +725,11 @@ fn ring_mast(c: Vec3, scale: f32, yaw: f32) -> Vec<(Vec<Vec3>, bool)> {
 
 /// A stamp's box in its own frame (game axes, base at 0): x and z centred, y up from the base.
 fn stamp_lo(st: &fill::Stamp) -> Vec3 {
-    Vec3::new(-st.size[0] * 0.5, 0.0, -st.size[2] * 0.5)
+    fill::stamp_box_lo(st)
 }
 
 fn stamp_hi(st: &fill::Stamp) -> Vec3 {
-    Vec3::new(st.size[0] * 0.5, st.size[1], st.size[2] * 0.5)
+    fill::stamp_box_hi(st)
 }
 
 /// The 12 edges (game space) of the box `lo`..`hi` (its own frame) scaled by `scale` and turned `yaw` about `c`, as a
@@ -510,6 +776,8 @@ impl WorldEdit {
     /// The scene was reloaded: drop what was computed from it.
     pub fn scene_changed(&mut self) {
         self.edges = None;
+        // another track's road, if the track changed: the lamp tool asks again
+        self.road.clear();
         self.dirty_mesh = true;
     }
 
@@ -561,6 +829,7 @@ impl WorldEdit {
     /// Esc while drawing cancels the piece; false when there was nothing to cancel.
     pub fn cancel(&mut self) -> bool {
         self.water_split = None;
+        (self.glass_piece, self.glass_hover) = (false, None);
         self.stroke = None;
         self.capture = false;
         self.drawing.take().is_some()
@@ -607,16 +876,16 @@ impl WorldEdit {
 
     /// The meshed ridge heights of hill piece `s`, while they still fit its points.
     fn crest_of(&self, s: usize) -> Option<&[f32]> {
-        let Shape::Hill { points, .. } = &self.file.pieces.get(s)?.shape else { return None };
+        let (Shape::Hill { points, .. } | Shape::Cliff { points, .. }) = &self.file.pieces.get(s)?.shape else { return None };
         self.hill_crest.iter().find(|(i, _)| *i == s).map(|(_, c)| c.as_slice()).filter(|c| c.len() == points.len())
     }
 
     /// Piece `s` as its handles show it: a hill's draped ridge points pinned at their meshed heights
     /// (a pinned point keeps its own); any other piece as it is.
     fn baked<'a>(&self, s: usize, p: &'a Piece) -> Cow<'a, Piece> {
-        let (Some(crest), Shape::Hill { .. }) = (self.crest_of(s), &p.shape) else { return Cow::Borrowed(p) };
+        let (Some(crest), Shape::Hill { .. } | Shape::Cliff { .. }) = (self.crest_of(s), &p.shape) else { return Cow::Borrowed(p) };
         let mut q = p.clone();
-        if let Shape::Hill { points, .. } = &mut q.shape {
+        if let Shape::Hill { points, .. } | Shape::Cliff { points, .. } = &mut q.shape {
             for (pt, &c) in points.iter_mut().zip(crest) {
                 pt.1.get_or_insert(c);
             }
@@ -813,6 +1082,8 @@ impl WorldEdit {
             .filter(|&(i, p)| self.sel != Some(i) && !self.is_hidden(i, p))
             .filter_map(|(i, p)| match p.shape {
                 Shape::Cloud { centre, .. } => Some((i, Vec3::from(centre))),
+                // a hide box (#687) is no surface either: its marker floats at the box's middle
+                Shape::Hide { centre, size, .. } | Shape::Cover { centre, size, .. } => Some((i, Vec3::from(centre) + Vec3::Y * size[1] * 0.5)),
                 _ => None,
             })
             .collect()
@@ -868,7 +1139,7 @@ impl WorldEdit {
     /// act on it; `set_water_piece` takes the result back.
     fn water_piece(&self) -> Option<Piece> {
         let verts: Vec<[f32; 3]> = self.water_points().into_iter().map(Into::into).collect();
-        (!verts.is_empty()).then(|| Piece { shape: Shape::Patch { verts }, texture: String::new(), uv_scale: 0.0 })
+        (!verts.is_empty()).then(|| Piece { shape: Shape::Patch { verts }, texture: String::new(), uv_scale: 0.0, solid: false })
     }
 
     fn set_water_piece(&mut self, p: &Piece) {
@@ -888,7 +1159,7 @@ impl WorldEdit {
     /// `set_stamp_piece` takes the result back.
     fn stamp_piece(&self) -> Option<Piece> {
         let st = &self.file.stamps[self.stamp_active()?];
-        Some(Piece { shape: Shape::Block { centre: st.centre, size: st.size, yaw: st.yaw, pitch: 0.0, roll: 0.0, roof: None }, texture: String::new(), uv_scale: 0.0 })
+        Some(Piece { shape: Shape::Block { centre: st.centre, size: st.size, yaw: st.yaw, pitch: 0.0, roll: 0.0, roof: None }, texture: String::new(), uv_scale: 0.0, solid: false })
     }
 
     fn set_stamp_piece(&mut self, p: &Piece) {
@@ -902,6 +1173,7 @@ impl WorldEdit {
         self.stamp_sel = i.filter(|&i| i < self.file.stamps.len());
         if self.stamp_sel.is_some() {
             (self.sel, self.water_sel, self.sel_handle, self.water_corner, self.hot) = (None, None, None, None, None);
+            (self.glass_sel, self.glass_piece) = (None, false);
         }
     }
 
@@ -910,6 +1182,165 @@ impl WorldEdit {
         self.water_sel = i.filter(|&i| i < self.file.water.len());
         if self.water_sel.is_some() {
             (self.sel, self.stamp_sel, self.sel_handle, self.water_corner, self.hot) = (None, None, None, None, None);
+            (self.glass_sel, self.glass_piece) = (None, false);
+        }
+    }
+
+    /// REMASTER glass (#626 phase 2): select `Glass` style `i` (the Glass card, its outline); a stale index selects nothing.
+    pub fn select_glass(&mut self, i: Option<usize>) {
+        (self.glass_sel, self.glass_piece) = (i.filter(|&i| i < self.file.glass.len()), false);
+        if self.glass_sel.is_some() {
+            (self.sel, self.water_sel, self.stamp_sel, self.sel_handle, self.water_corner, self.hot) = (None, None, None, None, None, None);
+        }
+    }
+
+    /// The Glass tool's click on world triangle `tri` (`Hit::tri`; None: no world face under the mouse). A face that is
+    /// glass already selects its style (Shift on a texture-wide one adds a piece style instead); any other face is painted:
+    /// its texture everywhere, with Shift only its connected piece; a flat-colour face always only its piece's faces up
+    /// to `Max` bright, raised to take the clicked one (#626 phase 4). With Scope PIECE armed it names the selected style's
+    /// piece. Every change is one undo step.
+    pub fn glass_click(&mut self, scene: &Scene, tri: Option<usize>, shift: bool) {
+        let Some(ti) = tri else {
+            self.note = "glass: no world face under the mouse".into();
+            return;
+        };
+        let Some(name) = face_texture(scene, ti) else {
+            self.note = "glass: no world face under the mouse".into();
+            return;
+        };
+        let c = tri_centre(scene, ti);
+        if std::mem::take(&mut self.glass_piece) {
+            let Some(k) = self.glass_sel.filter(|&k| k < self.file.glass.len()) else { return };
+            if !same_texture(&self.file.glass[k].name, &name) {
+                self.note = format!("glass: that face is {name}, not {}", self.file.glass[k].name);
+                return;
+            }
+            self.commit();
+            self.file.glass[k].piece = Some(c);
+            self.note = format!("glass: {name} on this piece only");
+            return;
+        }
+        let owner = glass::owner(scene, ti).filter(|&k| k < self.file.glass.len());
+        match owner.filter(|&k| !(shift && self.file.glass[k].piece.is_none())) {
+            Some(k) => {
+                self.select_glass(Some(k));
+                self.note = format!("glass: selected {}", glass_label(&self.file.glass[k]));
+            }
+            None if self.file.glass.len() >= glass::MAX_STYLES => self.note = format!("glass: at most {} styles", glass::MAX_STYLES),
+            None => {
+                self.commit();
+                let st = new_glass(scene, ti, &name, shift);
+                self.note = if glass::is_flat(&name) {
+                    format!("glass: painted this building's flat faces up to brightness {}", st.max)
+                } else if shift {
+                    format!("glass: painted this piece of {name}")
+                } else {
+                    format!("glass: painted every {name} face")
+                };
+                self.file.glass.push(st);
+                self.select_glass(Some(self.file.glass.len() - 1));
+            }
+        }
+    }
+
+    /// The Hide tool's click (#687 phase 2) on world triangle `tri` (`Hit::tri`; None: no world face) at the game point `at`:
+    /// a face that a shown hide box hides already selects that box; any other face gets a new box fitted round its object
+    /// (`fill::fit_stamp`, the stamp capture's fit), or a `HIDE_SIZE` box standing on `at` when the face is not a separate
+    /// object (the ground sheet, a void). The box is selected, the tool stays armed. One undo step.
+    pub fn hide_click(&mut self, scene: &Scene, tri: Option<usize>, at: Vec3) {
+        if let Some(t) = tri.filter(|&t| scene.fill_hide.get(t).copied().unwrap_or(false)) {
+            let c = tri_centre(scene, t);
+            let owner = self.file.pieces.iter().enumerate().find(|&(i, p)| !self.is_hidden(i, p) && matches!(p.shape, Shape::Hide { centre, size, yaw } if fill::HideBox { centre, size, yaw }.hides(Vec3::from(c))));
+            if let Some((i, _)) = owner {
+                (self.sel, self.sel_handle) = (Some(i), None);
+                self.note = "hide: selected the box that hides this".into();
+                return;
+            }
+        }
+        let fit = tri.and_then(|t| fill::fit_stamp(&scene.tris, &hidden_by_remaster(scene), t));
+        self.commit();
+        let (centre, size, yaw) = fit.as_ref().map_or((at.into(), HIDE_SIZE, 0.0), |f| (f.centre, f.size, f.yaw));
+        self.file.pieces.push(Piece { shape: Shape::Hide { centre, size, yaw }, texture: String::new(), uv_scale: DEFAULT_UV, solid: false });
+        (self.sel, self.sel_handle) = (Some(self.file.pieces.len() - 1), None);
+        self.note = match fit {
+            Some(f) => format!("hide: box fitted round the object ({} parts, {} tris); trim it with the gizmos", f.parts, f.tris),
+            None => format!("hide: no separate object under the click (bare ground or a void): default {} x {} x {} m box, size it with the gizmos", HIDE_SIZE[0], HIDE_SIZE[1], HIDE_SIZE[2]),
+        };
+    }
+
+    /// Headless `--world-hide X Z`: arm the Hide tool and click the topmost world triangle over game point (x, z).
+    pub fn hide_top(&mut self, scene: &Scene, x: f32, z: f32) {
+        (self.water_split, self.capture, self.drawing) = (None, false, Some((Kind::Hide, Vec::new())));
+        let tri = top_tri(scene, x, z);
+        let at = tri.map_or(Vec3::new(x, 0.0, z), |t| Vec3::from(tri_centre(scene, t)));
+        self.hide_click(scene, tri, at);
+    }
+
+    /// REMASTER (#649) the headless twin of a Cover click (`--world-cover`): a new box with these settings on the topmost
+    /// world triangle over game point (x, z), selected. One undo step.
+    pub fn cover_top(&mut self, scene: &Scene, x: f32, z: f32, rain: fill::CoverRain, shade: fill::CoverShade) {
+        let at = top_tri(scene, x, z).map_or(Vec3::new(x, 0.0, z), |t| Vec3::from(tri_centre(scene, t)));
+        self.commit();
+        self.file.pieces.push(Piece { shape: Shape::Cover { centre: at.into(), size: COVER_SIZE, yaw: 0.0, rain, shade, casts: false }, texture: String::new(), uv_scale: DEFAULT_UV, solid: false });
+        self.sel = Some(self.file.pieces.len() - 1);
+        self.note = "added cover".into();
+    }
+
+    /// The style (its scope) a Glass click on world triangle `ti` would paint or select (`glass_click`'s rule).
+    fn glass_target(&self, scene: &Scene, ti: usize, shift: bool) -> Option<GlassStyle> {
+        if self.glass_piece {
+            return self.glass_sel.and_then(|k| self.file.glass.get(k)).map(|st| GlassStyle { piece: Some(tri_centre(scene, ti)), ..st.clone() });
+        }
+        let owner = glass::owner(scene, ti).and_then(|k| self.file.glass.get(k));
+        match owner.filter(|st| !(shift && st.piece.is_none())) {
+            Some(st) => Some(st.clone()),
+            None => face_texture(scene, ti).map(|n| new_glass(scene, ti, &n, shift)),
+        }
+    }
+
+    /// The Glass tool's hover (the viewer calls it as the mouse moves): the faces a click on `tri` would paint or select,
+    /// outlined in white; cut again only when the mouse leaves them or the key (texture, owner, Shift) changes.
+    pub fn glass_hover(&mut self, scene: &Scene, tri: Option<usize>, shift: bool) {
+        let Some(ti) = tri.filter(|_| self.armed() == Some(Kind::Glass)) else {
+            self.glass_hover = None;
+            return;
+        };
+        let tex = scene.world_tri_texture.get(ti).copied().unwrap_or(u32::MAX);
+        let max = if tex == u32::MAX { glass::brightness(scene, ti).max(glass::FLAT_MAX) } else { glass::FLAT_MAX };
+        let key = (tex, glass::owner(scene, ti).filter(|&k| k < self.file.glass.len()), shift || self.glass_piece, max);
+        if self.glass_hover.as_ref().is_some_and(|(k, tris, _)| *k == key && tris.binary_search(&ti).is_ok()) {
+            return;
+        }
+        let Some(st) = self.glass_target(scene, ti, shift) else {
+            self.glass_hover = None;
+            return;
+        };
+        let mut tris = glass::scope(scene, &st);
+        tris.sort_unstable();
+        let edges = tri_edges(scene, &tris);
+        self.glass_hover = Some((key, tris, edges));
+    }
+
+    /// Outline the selected glass style's faces again when its scope changed (the viewer calls it each frame).
+    pub fn refresh_glass(&mut self, scene: &Scene) {
+        let Some(st) = self.glass_sel.and_then(|k| self.file.glass.get(k)) else {
+            self.glass_edges = None;
+            return;
+        };
+        let key = (st.name.clone(), st.piece, st.max);
+        if self.glass_edges.as_ref().is_some_and(|(k, _)| *k == key) {
+            return;
+        }
+        let tris = glass::scope(scene, st);
+        self.glass_edges = Some((key, tri_edges(scene, &tris)));
+    }
+
+    fn remove_glass(&mut self, k: usize) {
+        if k < self.file.glass.len() {
+            self.commit();
+            self.file.glass.remove(k);
+            (self.glass_sel, self.glass_piece) = (None, false);
+            self.note = "glass: style removed".into();
         }
     }
 
@@ -921,6 +1352,7 @@ impl WorldEdit {
     /// Cut the selected stamp again when its box changed since the last cut (the highlight); the viewer calls it each
     /// frame with the scene.
     pub fn refresh_capture(&mut self, scene: &Scene) {
+        self.refresh_hide(scene);
         let Some(st) = self.stamp_active().map(|i| self.file.stamps[i].clone()) else {
             self.capture_edges = None;
             return;
@@ -934,6 +1366,32 @@ impl WorldEdit {
         let g: Vec<Vec3> = placed.iter().map(|v| Vec3::from(v.pos) * FLIP).collect();
         let edges = g.as_chunks::<3>().0.iter().flat_map(|t| [[t[0], t[1]], [t[1], t[2]], [t[2], t[0]]]).take(CAPTURE_EDGES).collect();
         self.capture_edges = Some((st, edges, local.len() / 3));
+    }
+
+    /// The selected hide box's triangles again when the box changed since the last cut (#687 phase 2): what it hides (water
+    /// and tree cards the Remaster draw leaves out anyway do not count).
+    fn refresh_hide(&mut self, scene: &Scene) {
+        let Some(b) = self.sel_hide() else {
+            self.hide_edges = None;
+            return;
+        };
+        if self.hide_edges.as_ref().is_some_and(|(c, _, _)| *c == b) {
+            return;
+        }
+        let at = |m: &[bool], i: usize| m.get(i).copied().unwrap_or(false);
+        let tris: Vec<usize> = b.tris(&scene.tris).into_iter().filter(|&i| !at(&scene.water_hide, i) && !at(&scene.tree_hide, i)).collect();
+        let g = |k: usize| Vec3::from(scene.tris[k].pos) * FLIP;
+        let edges = tris.iter().flat_map(|&i| [[g(3 * i), g(3 * i + 1)], [g(3 * i + 1), g(3 * i + 2)], [g(3 * i + 2), g(3 * i)]]).take(CAPTURE_EDGES).collect();
+        self.hide_edges = Some((b, edges, tris.len()));
+    }
+
+    /// The selected piece's box when it is a shown hide box.
+    fn sel_hide(&self) -> Option<fill::HideBox> {
+        let (i, p) = self.sel.and_then(|i| self.file.pieces.get(i).map(|p| (i, p)))?;
+        match p.shape {
+            Shape::Hide { centre, size, yaw } if !self.is_hidden(i, p) => Some(fill::HideBox { centre, size, yaw }),
+            _ => None,
+        }
     }
 
     /// The selected water body's area points, game space at its level (empty: none selected, or a texture body).
@@ -966,7 +1424,7 @@ impl WorldEdit {
         if let Some(piece) = self.file.pieces.get_mut(s) {
             // the mouse hits the ground, not the crest: a pinned hill point keeps its height (the gizmo and the panel change it)
             let to = match &piece.shape {
-                Shape::Hill { points, .. } => points.get(i).and_then(|q| q.1).map_or(p, |y| p.with_y(y)),
+                Shape::Hill { points, .. } | Shape::Cliff { points, .. } => points.get(i).and_then(|q| q.1).map_or(p, |y| p.with_y(y)),
                 _ => p,
             };
             set_handle(piece, i, to);
@@ -1003,17 +1461,29 @@ impl WorldEdit {
             self.note = "split a water piece".into();
             return;
         }
-        let Some((kind, pts)) = &mut self.drawing else { return };
+        let Some(kind) = self.armed() else { return };
+        let auto = self.auto_points(kind);
+        let Some((_, pts)) = &mut self.drawing else { return };
         pts.push(p);
         self.work_y = p.y;
-        if Some(pts.len()) == kind.auto_points() {
+        // `>=`: a lamp row's first click stays when the tool is switched to Click
+        if auto.is_some_and(|n| pts.len() >= n) {
             self.finish(scene, ground);
+        }
+    }
+
+    /// `Kind::auto_points` with the tool's state: a lamp Row takes two clicks.
+    fn auto_points(&self, kind: Kind) -> Option<usize> {
+        if kind == Kind::Lamp && self.lamp.row {
+            Some(2)
+        } else {
+            kind.auto_points()
         }
     }
 
     fn finish(&mut self, scene: &Scene, ground: &Ground) {
         let Some((kind, pts)) = self.drawing.take() else { return };
-        if pts.len() < kind.min_points().min(kind.auto_points().unwrap_or(usize::MAX)) {
+        if pts.len() < kind.min_points().min(self.auto_points(kind).unwrap_or(usize::MAX)) {
             self.drawing = Some((kind, pts));
             self.note = format!("{} needs {} points", kind.name(), kind.min_points());
             return;
@@ -1037,6 +1507,13 @@ impl WorldEdit {
             self.place_object_at(pts[0]);
             return;
         }
+        if kind == Kind::Lamp {
+            match pts[..] {
+                [a, .., b] if self.lamp.row => self.place_lamp_row(a, b, ground),
+                _ => self.place_lamp_at(pts[pts.len() - 1]),
+            }
+            return;
+        }
         if kind == Kind::Water {
             // an area at the clicked points' mean height, lifted so the surface clears the grass (design choice:
             // at ground height the pond is invisible); still water until the style is changed
@@ -1053,15 +1530,27 @@ impl WorldEdit {
             Kind::Block => Shape::Block { centre: pts[0].into(), size: [20.0, 30.0, 20.0], yaw: 0.0, pitch: 0.0, roll: 0.0, roof: None },
             Kind::Wall => Shape::Wall { from: pts[0].into(), to: pts[1].into(), height: 20.0 },
             Kind::Hill => Shape::Hill { points: pts.iter().map(|v| (xz(v), None)).collect(), height: 15.0, width: 40.0, base: 0.0 },
+            // each new cliff its own relief
+            Kind::Cliff => Shape::Cliff { points: pts.iter().map(|v| (xz(v), None)).collect(), height: fill::CLIFF_HEIGHT, base: 0.0, look: fill::CliffLook { seed: self.file.pieces.len() as u32 * 7 + 1, ..Default::default() } },
             Kind::Patch => Shape::Patch { verts: pts.iter().map(|&v| v.into()).collect() },
             Kind::Skirt => Shape::Skirt { radius: 1500.0, drop: 30.0 },
             // sitting on the clicked ground: the centre half its height up
             Kind::Cloud => Shape::Cloud { centre: (pts[0] + Vec3::Y * fill::CLOUD_SIZE[1] * 0.5).into(), size: fill::CLOUD_SIZE, yaw: 0.0, density: fill::CLOUD_DENSITY },
-            Kind::Water | Kind::Plant | Kind::Object => return,
+            // standing on the clicked point; a new box keeps the rain off (the common fix), the shade on the automatic gate
+            Kind::Cover => Shape::Cover { centre: pts[0].into(), size: COVER_SIZE, yaw: 0.0, rain: fill::CoverRain::Covered, shade: fill::CoverShade::Auto, casts: false },
+            Kind::Water | Kind::Plant | Kind::Object | Kind::Lamp | Kind::Glass | Kind::Hide => return,
         };
         self.commit();
-        let texture = if kind == Kind::Cloud { String::new() } else { self.default_texture(scene) };
-        self.file.pieces.push(Piece { shape, texture, uv_scale: DEFAULT_UV });
+        let texture = match kind {
+            Kind::Cloud | Kind::Cover => String::new(),
+            // the cliff material's rock (#725 phase 2); without it the track's own cliff stone (a tiling one first), else
+            // the usual default
+            Kind::Cliff if scene.cliff_layer.is_some() => crate::scene::FILL_MATERIALS[0].to_string(),
+            Kind::Cliff => fill::plant_textures(fill::Species::Rock, scene).into_iter().min_by_key(|t| fill::plant_tex(t).is_some_and(|e| e.leaf.is_some())).unwrap_or_else(|| self.default_texture(scene)),
+            _ => self.default_texture(scene),
+        };
+        let uv_scale = if kind == Kind::Cliff && scene.cliff_layer.is_some() { fill::CLIFF_UV_SCALE } else { DEFAULT_UV };
+        self.file.pieces.push(Piece { shape, texture, uv_scale, solid: false });
         self.sel = Some(self.file.pieces.len() - 1);
         self.note = format!("added {}", kind.name());
     }
@@ -1087,10 +1576,94 @@ impl WorldEdit {
             }
         };
         self.commit();
-        let label = piece_meta(&Piece { shape: shape.clone(), texture: String::new(), uv_scale: DEFAULT_UV });
-        self.file.pieces.push(Piece { shape, texture: String::new(), uv_scale: DEFAULT_UV });
+        let label = piece_meta(&Piece { shape: shape.clone(), texture: String::new(), uv_scale: DEFAULT_UV, solid: false });
+        self.file.pieces.push(Piece { shape, texture: String::new(), uv_scale: DEFAULT_UV, solid: false });
         (self.sel, self.stamp_sel) = (Some(self.file.pieces.len() - 1), None);
         self.note = format!("placed {label} (Esc ends)");
+    }
+
+    /// One lamp click at `at` (game space, #673): a post standing there, its arm turned to the nearest road (else as the last
+    /// one), selected; the tool stays armed for more. One undo step.
+    fn place_lamp_at(&mut self, at: Vec3) {
+        self.drawing = Some((Kind::Lamp, Vec::new()));
+        let yaw = lamp_yaw_to_road(at, &self.road).unwrap_or(self.lamp_yaw);
+        self.lamp_yaw = yaw;
+        let t = &self.lamp;
+        let shape = Shape::Lamp { centre: at.into(), yaw: (yaw * 10.0).round() / 10.0, height: t.height, arm: fill::LAMP_ARM, rgb: t.rgb, gain: t.gain, beam: t.beam };
+        self.commit();
+        self.file.pieces.push(Piece { shape, texture: String::new(), uv_scale: DEFAULT_UV, solid: false });
+        (self.sel, self.stamp_sel) = (Some(self.file.pieces.len() - 1), None);
+        self.note = if self.road.is_empty() { "planted a lamp post (no road: arm as the last)".into() } else { "planted a lamp post".into() };
+    }
+
+    /// A lamp Row's second click (#673 phase 2): posts along the road from `a` to `b` (`lamp_row`), each foot dropped onto the
+    /// ground, the last one selected; the tool stays armed for the next row. One undo step.
+    fn place_lamp_row(&mut self, a: Vec3, b: Vec3, ground: &Ground) {
+        self.drawing = Some((Kind::Lamp, Vec::new()));
+        let t = self.lamp.clone();
+        let posts = match lamp_row(a, b, &self.road, t.side, t.spacing, t.setback) {
+            Ok(p) => p,
+            Err(e) => {
+                self.note = e;
+                return;
+            }
+        };
+        let cm = |v: f32| (v * 100.0).round() / 100.0;
+        self.commit();
+        for &(foot, yaw) in &posts {
+            let y = ground(foot).unwrap_or(foot.y - 0.25);
+            let centre = [cm(foot.x), cm(y), cm(foot.z)];
+            let shape = Shape::Lamp { centre, yaw: (yaw * 10.0).round() / 10.0, height: t.height, arm: fill::LAMP_ARM, rgb: t.rgb, gain: t.gain, beam: t.beam };
+            self.file.pieces.push(Piece { shape, texture: String::new(), uv_scale: DEFAULT_UV, solid: false });
+        }
+        self.lamp_yaw = posts.last().map_or(self.lamp_yaw, |p| p.1);
+        (self.sel, self.stamp_sel) = (Some(self.file.pieces.len() - 1), None);
+        self.note = format!("planted a row of {} lamp posts", posts.len());
+    }
+
+    /// The lamp tool's options strip (#673): what the next post gets.
+    pub fn lamp_ui(&mut self, ui: &mut Ui) {
+        use glass_ui::{cap_label, num_w, seg, vsep, SegOpt};
+        let t = &mut self.lamp;
+        let mode = seg(ui, &[SegOpt { icon: "", text: "CLICK" }, SegOpt { icon: "", text: "ROW" }], usize::from(t.row), None);
+        if let Some(i) = mode {
+            t.row = i == 1;
+        }
+        let row = t.row;
+        if row {
+            cap_label(ui, "side").on_hover_text("which side of the road the row stands on: the side of your first click, the left or right edge as the cars drive, or both");
+            let names = ["Near", "Left", "Right", "Both"];
+            if let Some(i) = glass_ui::choice_dropdown(ui, 84.0, "Lamp side", &names, LampSide::ALL.iter().position(|s| *s == t.side).unwrap_or(0)) {
+                t.side = LampSide::ALL[i];
+            }
+            cap_label(ui, "spacing").on_hover_text("metres between two posts along the road edge; evened out so both ends of the row get a post");
+            num_w(ui, 70.0, &mut t.spacing, 0.5, Some(5.0..=200.0), " m");
+            cap_label(ui, "setback").on_hover_text("how far outside the road edge the posts stand");
+            num_w(ui, 70.0, &mut t.setback, 0.1, Some(0.0..=20.0), " m");
+        }
+        vsep(ui, 24.0);
+        cap_label(ui, "height").on_hover_text("the post's height above the ground (a taller post gets a longer pole); the light reaches further from a taller post");
+        let low = (crate::procgen::streetlamp::height() * 10.0).ceil() / 10.0;
+        num_w(ui, 70.0, &mut t.height, 0.1, Some(low..=20.0), " m");
+        cap_label(ui, "colour").on_hover_text("the colour of the light");
+        let mut c = t.rgb.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+        if glass_ui::swatch_only(ui, &mut c) {
+            t.rgb = c.map(|v| v as f32 / 255.0);
+        }
+        // Brightness and the light's lean, cone and halo (#687) in a popup, so the Row strip fits a 1920 px window (#688)
+        let (beam, gain, hold, auto) = (&mut t.beam, &mut t.gain, t.light_open, crate::scene::lamp_range(crate::procgen::streetlamp::head_height(t.height)));
+        let modified = *beam != fill::LampBeam::default() || *gain != 1.0;
+        glass_ui::popup_btn(ui, "light", modified, hold, 280.0, |ui| {
+            glass_ui::prow(ui, "Brightness", *gain != 1.0, None, |ui| {
+                glass_ui::num_field(ui, gain, 0.05, Some(0.0..=4.0), false).on_hover_text("the light's strength (1 = as bright as the original tracks' street lamps)");
+            });
+            beam_rows(ui, beam, auto);
+        })
+        .on_hover_text("the light's brightness, reach, lean, cone and halo: Brightness, Range, Tilt, Spread, Halo, Halo size");
+        if row != self.lamp.row {
+            // the switch also tells the status line what the next click does
+            self.note = if self.lamp.row { "click where the row starts beside the road, then where it ends".into() } else { "click beside the road, again for more".into() };
+        }
     }
 
     /// "New stamp"'s click at `at` (game space): a stamp box standing there, a fresh name, selected; the tool is done.
@@ -1118,11 +1691,7 @@ impl WorldEdit {
     /// Headless `--world-capture X Z`: arm "New stamp" and click the topmost world triangle over game point (x, z).
     pub fn capture_top(&mut self, scene: &Scene, x: f32, z: f32) {
         self.start_capture();
-        let tris: Vec<[[f32; 3]; 3]> = scene.tris.as_chunks::<3>().0.iter().map(|t| [t[0].pos, t[1].pos, t[2].pos]).collect();
-        // view space: z is negated; a point far above, so the nearest in height is the highest
-        // (`pick` falls back to the nearest centroid over a void: a triangle that does not lie over the point is a miss)
-        let over = |t: &[[f32; 3]; 3]| t.iter().map(|p| p[0]).fold(f32::MAX, f32::min) - 1.0 <= x && x <= t.iter().map(|p| p[0]).fold(f32::MIN, f32::max) + 1.0 && t.iter().map(|p| p[2]).fold(f32::MAX, f32::min) - 1.0 <= -z && -z <= t.iter().map(|p| p[2]).fold(f32::MIN, f32::max) + 1.0;
-        let tri = crate::procgen::water::pick(&tris, [x, 10_000.0, -z]).filter(|&i| over(&tris[i]));
+        let tri = top_tri(scene, x, z);
         self.set_capture_fit(scene, tri);
         self.place_object_at(Vec3::new(x, 0.0, z));
     }
@@ -1227,7 +1796,7 @@ impl WorldEdit {
                 Shape::Model { .. } => String::new(),
                 _ => fallback.clone(),
             };
-            self.file.pieces.push(Piece { shape, texture, uv_scale: DEFAULT_UV });
+            self.file.pieces.push(Piece { shape, texture, uv_scale: DEFAULT_UV, solid: false });
         }
         self.sel = Some(self.file.pieces.len() - 1);
         self.dirty_mesh = true;
@@ -1270,7 +1839,11 @@ impl WorldEdit {
                 }
             }
             Cmd::Delete => {
-                if let Some(i) = self.stamp_active() {
+                // the selected glass style while painting glass, or when no piece or stamp is selected (#626 phase 2)
+                let glass = self.glass_sel.filter(|_| self.armed() == Some(Kind::Glass) || (self.sel.is_none() && self.stamp_active().is_none()));
+                if let Some(k) = glass {
+                    self.remove_glass(k);
+                } else if let Some(i) = self.stamp_active() {
                     self.delete_stamp(i);
                 } else if let Some(s) = self.sel.filter(|&s| s < self.file.pieces.len()) {
                     self.commit();
@@ -1292,7 +1865,7 @@ impl WorldEdit {
             Cmd::Generate => {
                 if !self.file.pieces.is_empty() && !self.confirm_gen {
                     self.confirm_gen = true;
-                    self.note = "Generate replaces every piece (water, grass and stamps stay): again to confirm".into();
+                    self.note = "Generate replaces every piece (water, grass, stamps and glass stay): again to confirm".into();
                     return;
                 }
                 self.confirm_gen = false;
@@ -1301,10 +1874,11 @@ impl WorldEdit {
                 let stamps = std::mem::take(&mut self.file.stamps);
                 let grass = std::mem::take(&mut self.file.grass);
                 let grass_none = self.file.grass_none;
+                let glass = std::mem::take(&mut self.file.glass);
                 self.file = fill::auto(scene, self.file.seed.max(1));
-                (self.file.water, self.file.stamps, self.file.grass, self.file.grass_none) = (water, stamps, grass, grass_none);
+                (self.file.water, self.file.stamps, self.file.grass, self.file.grass_none, self.file.glass) = (water, stamps, grass, grass_none, glass);
                 self.sel = None;
-                self.note = format!("generated {} pieces (kept water, grass and stamps)", self.file.pieces.len());
+                self.note = format!("generated {} pieces (kept water, grass, stamps and glass)", self.file.pieces.len());
             }
             Cmd::Holes => {
                 self.holes ^= true;
@@ -1323,10 +1897,16 @@ impl WorldEdit {
                 self.water_split = None;
                 self.capture = false;
                 self.drawing = Some((kind, Vec::new()));
-                self.note = match kind.auto_points() {
+                self.note = match self.auto_points(kind) {
+                    _ if kind == Kind::Glass => "click a window to paint it glass".into(),
+                    _ if kind == Kind::Hide => "click an original object to hide it (Remaster, World fill), again for more, Esc ends".into(),
+                    _ if kind == Kind::Cover => "click the road to place a cover box".into(),
+                    _ if kind == Kind::Cliff => "click points along the cliff top, Enter finishes; the face looks left of the way you draw".into(),
                     Some(0) => String::new(),
                     Some(1) if kind == Kind::Plant => "click to plant, again for more, Esc ends".into(),
                     Some(1) if kind == Kind::Object => "click to place the object, again for more, Esc ends".into(),
+                    Some(1) if kind == Kind::Lamp => "click beside the road, again for more".into(),
+                    Some(2) if kind == Kind::Lamp => "click where the row starts beside the road, then where it ends".into(),
                     Some(1) => format!("click to place the {}", kind.name()),
                     Some(n) => format!("click {n} points"),
                     None => "click points, Enter finishes, Backspace removes the last".into(),
@@ -1349,6 +1929,21 @@ impl WorldEdit {
                     self.note = format!("levelled at y {y:.1}");
                 }
             }
+            Cmd::MatchTint(i) => {
+                let Some(s) = self.sel.filter(|&s| s < self.file.pieces.len()) else { return };
+                let Some(name) = scene.world_textures_sorted.get(i) else { return };
+                let Some(tint) = fill::match_tint(scene, name) else {
+                    self.note = format!("{name} is not drawn on this track: nothing to match");
+                    return;
+                };
+                if matches!(&self.file.pieces[s].shape, Shape::Cliff { look, .. } if look.tint != tint) {
+                    self.commit();
+                    if let Shape::Cliff { look, .. } = &mut self.file.pieces[s].shape {
+                        look.tint = tint;
+                    }
+                }
+                self.note = format!("tint matched to {name}: {:.2} {:.2} {:.2}", tint[0], tint[1], tint[2]);
+            }
             Cmd::Finish => self.finish(scene, &|_| None),
             Cmd::Back => {
                 if let Some((_, pts)) = &mut self.drawing {
@@ -1365,14 +1960,16 @@ impl WorldEdit {
                 continue;
             }
             let sel = self.sel == Some(i);
-            let c = if sel { SELECTED } else { OTHER };
+            let c = if sel { SELECTED } else if fill::is_solid(p) { SOLID } else { OTHER };
             let shown = self.baked(i, p);
             for (pts, closed) in outline(&shown, self.work_y, &self.objects, &self.file.stamps) {
                 g.polyline(&pts, closed, c, sel);
             }
-            if let (false, Shape::Cloud { centre, .. }) = (sel, &p.shape) {
+            match (sel, &p.shape) {
                 // the marker that selects it (`cloud_markers`)
-                g.cross(Vec3::from(*centre), 3.0, c, true);
+                (false, Shape::Cloud { centre, .. }) => g.cross(Vec3::from(*centre), 3.0, c, true),
+                (false, Shape::Hide { centre, size, .. } | Shape::Cover { centre, size, .. }) => g.cross(Vec3::from(*centre) + Vec3::Y * size[1] * 0.5, 1.0, c, true),
+                _ => {}
             }
             if sel {
                 for h in handles(&shown, self.work_y) {
@@ -1424,6 +2021,26 @@ impl WorldEdit {
             });
             g.label(c + Vec3::Y * st.size[1], n.map_or(format!("stamp {}", st.name), |n| format!("stamp {}: {n} tris", st.name)), SELECTED);
         }
+        // REMASTER the selected hide box (#687 phase 2): the triangles it hides
+        if let (Some(b), Some((cut, e, n))) = (self.sel_hide(), &self.hide_edges) {
+            if *cut == b {
+                for [a, b] in e {
+                    g.line(*a, *b, CAPTURED, false);
+                }
+                g.label(Vec3::from(b.centre) + Vec3::Y * b.size[1], format!("hide: {n} tris"), SELECTED);
+            }
+        }
+        // REMASTER glass (#626 phase 2): the selected style's faces, and what a click would paint
+        if let Some((_, e)) = &self.glass_edges {
+            for [a, b] in e {
+                g.line(*a, *b, SELECTED, false);
+            }
+        }
+        if let (Some(Kind::Glass), Some((_, _, e))) = (self.armed(), &self.glass_hover) {
+            for [a, b] in e {
+                g.line(*a, *b, GLASS_HOVER, false);
+            }
+        }
         if let Some((c, r, drop, floor)) = self.skirt_target() {
             fill_gizmo::skirt_draw(g, c, r, floor, drop, self.hot, eye);
         }
@@ -1463,9 +2080,19 @@ impl WorldEdit {
         if let Some(p) = self.sel.and_then(|s| self.file.pieces.get_mut(s)) {
             let cmds = &mut self.cmds;
             let (objects, stamps) = (&self.objects, &self.file.stamps);
-            section(ui, ic::BOX, "Piece", false, |ui| piece_fields(ui, p, textures, objects, stamps, &crest, cmds));
+            let hid = self.hide_edges.as_ref().map(|e| e.2);
+            section(ui, ic::BOX, "Piece", false, |ui| {
+                piece_fields(ui, p, textures, objects, stamps, &crest, cmds);
+                // REMASTER (#687 phase 2): what the selected hide box takes out of the world (`refresh_hide`)
+                if let (Shape::Hide { .. }, Some(n)) = (&p.shape, hid) {
+                    glass_ui::prow(ui, "Hides", false, None, |ui| {
+                        ui.label(egui::RichText::new(format!("{n} world tris")).font(egui::FontId::monospace(13.0)).color(crate::theme::WHITE));
+                    });
+                }
+            });
         }
         self.water_ui(ui, textures);
+        self.glass_ui(ui);
         self.grass_ui(ui, textures);
         self.stamps_ui(ui);
         // a field edit is one undo step: taken when the pointer is released
@@ -1493,17 +2120,31 @@ impl WorldEdit {
                 }
             } else if let Some((Kind::Object, _)) = &self.drawing {
                 if self.capture { "*NEW STAMP* [LMB] a building: the box fits round it [Esc] cancel".to_string() } else { "*STRUCTURE* [LMB] place [Shift] snap [Esc] end".to_string() }
+            } else if let Some((Kind::Lamp, pts)) = &self.drawing {
+                if !self.lamp.row {
+                    "*LAMP POST* [LMB] plant, arm to the road [Shift] snap [Esc] end".to_string()
+                } else if pts.is_empty() {
+                    "*LAMP ROW* [LMB] where the row starts, beside the road [Shift] snap [Esc] end".to_string()
+                } else {
+                    "*LAMP ROW* [LMB] where the row ends [Backspace] drop the start [Esc] end".to_string()
+                }
+            } else if let Some((Kind::Glass, _)) = &self.drawing {
+                if self.glass_piece { "*GLASS PIECE* [LMB] the piece the selected style keeps [Esc] cancel".to_string() } else { "*GLASS* [LMB] paint a texture, or select its glass [Shift] this piece only [Del] remove [Esc] end".to_string() }
+            } else if let Some((Kind::Cover, _)) = &self.drawing {
+                "*COVER* [LMB] the road: a cover box there [Esc] cancel".to_string()
+            } else if let Some((Kind::Hide, _)) = &self.drawing {
+                "*HIDE* [LMB] an object: a box fits round it, or select the box that hides it [Del] remove [Esc] end".to_string()
             } else if let Some((k, pts)) = &self.drawing {
                 format!("*{}* {} points [LMB] add [Enter] finish [Backspace] drop last [Shift] snap [Esc] cancel", k.name().to_uppercase(), pts.len())
             } else {
                 "*SELECT* [LMB] pick a piece or handle, drag to move [Shift] snap to a vertex [RMB] look".to_string()
             }
         } else if free {
-            "[WASD] move [Q][E] down / up [Shift] fast [RMB] look [P] pause".to_string()
+            "[WASD] move [Q][E] down / up [Shift] fast [RMB] look [Space] pause".to_string()
         } else if race {
-            "[Arrows] drive [V] camera [R] respawn [Tab] free cam [P] pause [F3] telemetry".to_string()
+            "[Arrows] drive [V] camera [R] respawn [Tab] free cam [Space] pause [F3] telemetry".to_string()
         } else {
-            "[Tab] free cam [P] pause [F3] telemetry".to_string()
+            "[Tab] free cam [Space] pause [F3] telemetry".to_string()
         })
     }
 
@@ -1528,7 +2169,13 @@ impl WorldEdit {
             let names: Vec<String> = Species::ALL.iter().map(|sp| sp.name().to_uppercase()).collect();
             let opts: Vec<SegOpt> = Species::ALL.iter().zip(&names).map(|(sp, n)| SegOpt { icon: species_icon(*sp), text: n }).collect();
             if let Some(i) = seg(ui, &opts, Species::ALL.iter().position(|s| *s == b.species).unwrap_or(0), None) {
-                b.species = Species::ALL[i];
+                // a rock is big: its default scale is 10, a plant's 1 (only moved while still at the old default)
+                let (was, now) = (b.species, Species::ALL[i]);
+                let dflt = |sp: Species| if sp == Species::Rock { 10.0 } else { 1.0 };
+                if (b.scale - dflt(was)).abs() < 1e-3 {
+                    b.scale = dflt(now);
+                }
+                b.species = now;
             }
         });
         cap_label(ui, "model").on_hover_text("tick one or more models of the tree pack instead of a generated plant: each plant picks one ticked entry at random (a family then picks one of its members)");
@@ -1708,6 +2355,76 @@ impl WorldEdit {
         self.stroke = None;
         self.drawing = None;
         self.capture = false;
+    }
+
+    /// REMASTER glass curtain walls (#626 phase 2, procgen/glass.rs): the `Glass` styles the Glass tool painted, and the
+    /// selected one's look (live: the viewer's `glass_sync`). Undo through the panel's edit diff.
+    fn glass_ui(&mut self, ui: &mut Ui) {
+        let d = GlassStyle::new("");
+        let sel = self.glass_sel.filter(|&k| k < self.file.glass.len());
+        let changed = sel.and_then(|k| self.file.glass.get(k)).is_some_and(|st| GlassStyle { name: String::new(), piece: None, ..st.clone() } != d);
+        let reset = section(ui, ic::APP, &format!("Glass ({})", self.file.glass.len()), changed, |ui| {
+            if self.file.glass.is_empty() {
+                glass_ui::caption(ui, "arm Glass in the palette and click a window (Remaster)");
+                return;
+            }
+            let labels: Vec<String> = self.file.glass.iter().enumerate().map(|(i, st)| format!("{i}: {}", glass_label(st))).collect();
+            let names: Vec<&str> = std::iter::once("(none)").chain(labels.iter().map(String::as_str)).collect();
+            glass_ui::prow(ui, "Style", false, None, |ui| {
+                if let Some(to) = glass_ui::choice_dropdown(ui, 250.0, "Glass style", &names, sel.map_or(0, |k| k + 1)) {
+                    self.select_glass(to.checked_sub(1));
+                }
+            });
+            let Some(k) = sel else { return };
+            glass_ui::text_prow(ui, "Texture", &self.file.glass[k].name);
+            let piece = self.file.glass[k].piece.is_some();
+            glass_ui::prow(ui, "Scope", false, None, |ui| {
+                let opts = [glass_ui::SegOpt { icon: "", text: "ALL" }, glass_ui::SegOpt { icon: "", text: "PIECE" }];
+                match glass_ui::seg(ui, &opts, usize::from(piece || self.glass_piece), None) {
+                    Some(0) => {
+                        self.file.glass[k].piece = None;
+                        self.glass_piece = false;
+                    }
+                    Some(_) if !piece => {
+                        // the next click names the piece (the tool stays armed after it)
+                        self.glass_piece = true;
+                        self.drawing = Some((Kind::Glass, Vec::new()));
+                        self.note = format!("glass: click the piece of {} to keep, Esc cancels", self.file.glass[k].name);
+                    }
+                    _ => {}
+                }
+            });
+            if action(ui, ic::TRASH, "REMOVE GLASS", true, "takes this glass style out of the file: the faces show their texture again") {
+                self.remove_glass(k);
+                return;
+            }
+            let st = &mut self.file.glass[k];
+            // whole panes (the line takes any number from 1 to 256)
+            let mut grid = st.grid.map(|v| v.round() as u32);
+            glass_ui::slider_row_d(ui, "Grid across (panes across one repeat of the texture)", &mut grid[0], 1..=64, d.grid[0] as u32);
+            glass_ui::slider_row_d(ui, "Grid down (panes down one repeat of the texture)", &mut grid[1], 1..=64, d.grid[1] as u32);
+            if grid != st.grid.map(|v| v.round() as u32) {
+                st.grid = grid.map(|v| v as f32);
+            }
+            glass_ui::slider_row_d(ui, "Frame (mullion width against the atlas's own)", &mut st.frame, 0.25..=4.0, d.frame);
+            glass_ui::prow(ui, "Tint", st.tint != d.tint, None, |ui| {
+                let mut g = Vec3::from(st.tint);
+                glass_ui::vec3_field(ui, &mut g, 0.01, Some(Vec3::from(d.tint)));
+                st.tint = g.clamp(Vec3::ZERO, Vec3::splat(2.0)).into();
+            });
+            glass_ui::slider_row_d(ui, "Reflect (reflectance head-on)", &mut st.reflect, 0.0..=1.0, d.reflect);
+            glass_ui::slider_row_d(ui, "Bow (how far each pane tilts, radians)", &mut st.bow, 0.0..=0.2, d.bow);
+            let (lo, hi) = glass::REACH_RANGE;
+            glass_ui::slider_row_d(ui, "Reach (m: glass farther than this from the car mirrors the sky only)", &mut st.reach, lo..=hi, d.reach);
+            if glass::is_flat(&st.name) {
+                let mut max = u32::from(st.max);
+                glass_ui::slider_row_d(ui, "Max brightness (flat faces brighter than this stay as they are)", &mut max, 0..=255, u32::from(d.max));
+                st.max = max.min(255) as u8;
+            }
+        });
+        if let (true, Some(st)) = (reset, sel.and_then(|k| self.file.glass.get_mut(k))) {
+            *st = GlassStyle { name: st.name.clone(), piece: st.piece, ..d };
+        }
     }
 
     /// REMASTER water (procgen/water.rs): textures marked as water and drawn areas, with their look. Glass rows like the
@@ -1916,7 +2633,7 @@ impl WorldEdit {
         let mut focus = None;
         egui::ScrollArea::vertical().max_height(300.0).auto_shrink([false, true]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            for kind in Kind::ALL.into_iter().filter(|k| *k != Kind::Water) {
+            for kind in Kind::ALL.into_iter().filter(|k| !matches!(k, Kind::Water | Kind::Glass)) {
                 let rows: Vec<usize> = (0..self.file.pieces.len())
                     .filter(|&i| {
                         let p = &self.file.pieces[i];
@@ -1971,6 +2688,7 @@ fn piece_meta(p: &Piece) -> String {
         Shape::Block { size, .. } => format!("{:.0} × {:.0} m", size[0], size[2]),
         Shape::Wall { from, to, .. } => format!("{:.0} m", Vec3::from(*from).distance(Vec3::from(*to))),
         Shape::Hill { height, width, .. } => format!("{width:.0} × {height:.0} m"),
+        Shape::Cliff { points, height, .. } => format!("{:.0} × {height:.0} m", points.windows(2).map(|w| glam::Vec2::from(w[0].0).distance(glam::Vec2::from(w[1].0))).sum::<f32>()),
         Shape::Ground { points } => format!("{} points", points.len()),
         Shape::Patch { verts } => format!("{} vertices", verts.len()),
         Shape::Skirt { radius, .. } => format!("r {radius:.0} m"),
@@ -1978,12 +2696,45 @@ fn piece_meta(p: &Piece) -> String {
         Shape::Model { name, .. } | Shape::Object { name, .. } => name.clone(),
         Shape::Stamp { name, .. } => format!("{STAMP_MARK}{name}"),
         Shape::Cloud { size, density, .. } => format!("{:.0} × {:.0} × {:.0} m, {density}", size[0], size[1], size[2]),
+        Shape::Lamp { height, .. } => format!("{height:.1} m"),
+        Shape::Hide { size, .. } => format!("{:.1} × {:.1} × {:.1} m", size[0], size[1], size[2]),
+        Shape::Cover { size, rain, shade, casts, .. } => format!("{:.1} × {:.1} × {:.1} m, rain {}, shade {}{}", size[0], size[1], size[2], rain.word(), shade.word(), if *casts { ", casts shadow" } else { "" }),
     }
 }
 
 /// The outliner / palette icon of a kind.
 pub fn kind_icon(k: Kind) -> &'static str {
-    [ic::GRID, ic::BOX, ic::WALL, ic::MOUNTAIN, ic::SPLINE, ic::FENCE, ic::WAVES, ic::TREE, ic::CLOUD, ic::BUILDING][k as usize]
+    [ic::GRID, ic::BOX, ic::WALL, ic::MOUNTAIN, ic::SPLINE, ic::FENCE, ic::WAVES, ic::TREE, ic::CLOUD, ic::BUILDING, ic::STREET_LAMP, ic::APP, ic::EYE_OFF, ic::UMBRELLA, ic::MOUNTAIN_SNOW][k as usize]
+}
+
+/// REMASTER the cover box's two overrides (#649) as segmented rows and its "Casts shadow" check, each with the changed dot
+/// when not at its default (Auto / off).
+fn cover_rows(ui: &mut egui::Ui, rain: &mut fill::CoverRain, shade: &mut fill::CoverShade, casts: &mut bool) {
+    use glass_ui::SegOpt;
+    const RAIN_HOVER: &str = "Rain inside the box: AUTO = the automatic shelter test, COVERED = dry (no drops, no wet road, the lens dries, the rain sound muffles), OPEN = rain as in the open";
+    const SHADE_HOVER: &str = "The world's sun shade inside the box: AUTO = the automatic cover test, ON = the real sun shadows also under cover, OFF = the 1998 light (no shade from the sun shadows)";
+    const CASTS_HOVER: &str = "The box throws a real sun shadow on the world and the cars and is itself never seen. Only with real shadows (in the game: Shadows on Real; in motorview: Shadows on the Render tab and in the Car group of the Remaster tab), near the camera, and not at night (nor on tracks 1, 3, 7, 8 at their own hour); under cover the world shows it only with Shade ON";
+    glass_ui::prow(ui, "Rain", *rain != fill::CoverRain::Auto, None, |ui| {
+        let opts = [SegOpt { icon: "", text: "AUTO" }, SegOpt { icon: "", text: "COVERED" }, SegOpt { icon: "", text: "OPEN" }];
+        let at = fill::CoverRain::ALL.iter().position(|r| r == rain).unwrap_or(0);
+        let r = ui.scope(|ui| glass_ui::seg(ui, &opts, at, None));
+        r.response.on_hover_text(RAIN_HOVER);
+        if let Some(i) = r.inner {
+            *rain = fill::CoverRain::ALL[i];
+        }
+    });
+    glass_ui::prow(ui, "Shade", *shade != fill::CoverShade::Auto, None, |ui| {
+        let opts = [SegOpt { icon: "", text: "AUTO" }, SegOpt { icon: "", text: "ON" }, SegOpt { icon: "", text: "OFF" }];
+        let at = fill::CoverShade::ALL.iter().position(|r| r == shade).unwrap_or(0);
+        let r = ui.scope(|ui| glass_ui::seg(ui, &opts, at, None));
+        r.response.on_hover_text(SHADE_HOVER);
+        if let Some(i) = r.inner {
+            *shade = fill::CoverShade::ALL[i];
+        }
+    });
+    glass_ui::prow(ui, "Casts shadow", *casts, None, |ui| {
+        ui.checkbox(casts, "").on_hover_text(CASTS_HOVER);
+    });
 }
 
 fn species_icon(sp: Species) -> &'static str {
@@ -2009,6 +2760,53 @@ fn action(ui: &mut Ui, icon: &str, text: &str, enabled: bool, tip: &str) -> bool
     ui.add_enabled_ui(enabled, |ui| glass_ui::req_button(ui, icon, text, false).on_hover_text(tip).clicked()).inner
 }
 
+/// REMASTER glass: world triangle `ti`'s centre in game space (a `Piece` point: `water::pick` falls back to the nearest
+/// centre on a wall, so it names exactly that triangle)
+fn tri_centre(scene: &Scene, ti: usize) -> [f32; 3] {
+    let c = scene.tris.get(ti * 3..ti * 3 + 3).map_or(Vec3::ZERO, |t| t.iter().map(|v| Vec3::from(v.pos)).sum::<Vec3>() / 3.0);
+    (c * FLIP).into()
+}
+
+/// REMASTER glass: world triangle `ti`'s texture name, `untextured` for a flat-colour face; None: not a world face.
+fn face_texture(scene: &Scene, ti: usize) -> Option<String> {
+    match *scene.world_tri_texture.get(ti)? {
+        u32::MAX => Some("untextured".into()),
+        t => scene.world_textures.get(t as usize).cloned(),
+    }
+}
+
+/// The style a first Glass click on world triangle `ti` (texture `name`) adds: the whole texture, with Shift its piece;
+/// a flat-colour face always its piece, `Max` raised to take that face (#626 phase 4).
+fn new_glass(scene: &Scene, ti: usize, name: &str, shift: bool) -> GlassStyle {
+    let st = GlassStyle::new(name);
+    let flat = glass::is_flat(name);
+    let max = if flat { st.max.max(glass::brightness(scene, ti)) } else { st.max };
+    GlassStyle { piece: (shift || flat).then(|| tri_centre(scene, ti)), max, ..st }
+}
+
+/// The edges of world triangles `tris` in game space, capped at `CAPTURE_EDGES` (the glass outlines).
+fn tri_edges(scene: &Scene, tris: &[usize]) -> Vec<[Vec3; 2]> {
+    tris.iter()
+        .filter_map(|&ti| scene.tris.get(ti * 3..ti * 3 + 3))
+        .flat_map(|t| {
+            let p = [0, 1, 2].map(|k| Vec3::from(t[k].pos) * FLIP);
+            [[p[0], p[1]], [p[1], p[2]], [p[2], p[0]]]
+        })
+        .take(CAPTURE_EDGES)
+        .collect()
+}
+
+/// Two world texture names are the same texture (case-insensitive, with or without `.iff`, as `water::texture_ids`).
+fn same_texture(a: &str, b: &str) -> bool {
+    let stem = |n: &str| n.strip_suffix(".iff").or_else(|| n.strip_suffix(".IFF")).unwrap_or(n).to_ascii_lowercase();
+    stem(a) == stem(b)
+}
+
+/// A glass style's name in the card and the notes: its texture, and "piece" when it keeps to one.
+fn glass_label(st: &GlassStyle) -> String {
+    if st.piece.is_some() { format!("{} \u{b7} piece", st.name) } else { st.name.clone() }
+}
+
 /// A colour row (0..1 floats; the swatch edits 8-bit, so a value only changes when the swatch does).
 fn colour_row(ui: &mut Ui, label: &str, c: &mut [f32; 3]) {
     glass_ui::prow(ui, label, false, None, |ui| {
@@ -2032,6 +2830,38 @@ fn texture_row(ui: &mut Ui, label: &str, cur: &mut String, textures: &[String], 
     });
 }
 
+/// The longest the lamp outline's aim line reaches from the head (m) [design choice, #687].
+const AIM_REACH: f32 = 20.0;
+
+/// The lamp beam's rows (#687) of the piece dock and of the lamp strip's LIGHT popup, each with the changed dot when it differs from the default.
+fn beam_rows(ui: &mut Ui, b: &mut fill::LampBeam, auto: f32) {
+    let d = fill::LampBeam::default();
+    let (lo, hi) = fill::LAMP_SPREAD_RANGE;
+    let (slo, shi) = fill::LAMP_HALO_SIZE_RANGE;
+    let row = |ui: &mut Ui, label: &str, hover: &str, v: &mut f32, def: f32, speed: f32, range: std::ops::RangeInclusive<f32>, unit: Option<&str>| {
+        glass_ui::prow(ui, label, *v != def, unit, |ui| {
+            glass_ui::num_field(ui, v, speed, Some(range), false).on_hover_text(hover);
+        });
+    };
+    // Range: the post's height gives the reach until one is set (0 = back to that)
+    glass_ui::prow(ui, "Range", b.range > 0.0, Some("m"), |ui| {
+        let mut v = if b.range > 0.0 { b.range } else { (auto * 10.0).round() / 10.0 };
+        if glass_ui::num_field(ui, &mut v, 0.5, Some(0.0..=fill::LAMP_RANGE_SET_MAX), false).on_hover_text(RANGE_HOVER).changed() {
+            b.range = if v < 1.0 { 0.0 } else { v };
+        }
+    });
+    row(ui, "Tilt", TILT_HOVER, &mut b.tilt, d.tilt, 0.5, 0.0..=fill::LAMP_TILT_MAX, Some("°"));
+    row(ui, "Spread", SPREAD_HOVER, &mut b.spread, d.spread, 0.5, lo..=hi, Some("°"));
+    row(ui, "Halo", HALO_HOVER, &mut b.halo, d.halo, 0.05, 0.0..=5.0, None);
+    row(ui, "Halo size", HALO_SIZE_HOVER, &mut b.halo_size, d.halo_size, 0.05, slo..=shi, None);
+}
+
+const RANGE_HOVER: &str = "how far the light reaches from the lamp, up to 250 m (until set, the reach the post's height gives; 0 = back to that)";
+const TILT_HOVER: &str = "how far the light leans from straight down towards where the arm points (0° = straight down)";
+const SPREAD_HOVER: &str = "how wide the light's cone opens: its half-angle (65° = as the original tracks' lamps)";
+const HALO_HOVER: &str = "the brightness of the glow round the lamp's head (1 = as before, 0 = no glow)";
+const HALO_SIZE_HOVER: &str = "the size of the glow round the lamp's head (1 = as before)";
+
 /// One number row of the piece fields.
 fn num_row(ui: &mut Ui, label: &str, v: &mut f32, speed: f32, unit: Option<&str>) {
     glass_ui::prow(ui, label, false, unit, |ui| {
@@ -2048,6 +2878,107 @@ fn xyz_row(ui: &mut Ui, label: &str, v: &mut [f32; 3]) {
     });
 }
 
+/// The length (m) of a cliff outline's ticks towards its face.
+const CLIFF_TICK: f32 = 6.0;
+
+/// REMASTER the cliff's panel rows (#725): its size, its look (each with the changed dot), then its points, each with
+/// its own talus once "Talus per point" is on. `crest`: the meshed wall-top heights (the `y` switch pins a point there).
+#[allow(clippy::too_many_arguments)]
+/// The cliff's colour rows (#725 phase 2). `Tint` multiplies the rock's colour and may brighten it, so it is edited as a
+/// hue (the tint over its largest part) and a Brightness (that part, up to `fill::TINT_MAX`); the `.fill` keeps
+/// `Tint r g b`. Match track sets it from a texture of the track (`Cmd::MatchTint`, `fill::match_tint`): the choice
+/// starts at a tiling rock of the track and is kept for the session.
+fn cliff_tint_rows(ui: &mut Ui, look: &mut fill::CliffLook, textures: &[String], cmds: &mut Vec<Cmd>) {
+    let changed = look.tint != fill::CliffLook::default().tint;
+    let gain = look.tint.iter().copied().fold(0.0f32, f32::max);
+    let k = if gain > 1e-4 { gain } else { 1.0 };
+    glass_ui::prow(ui, "Tint", changed, None, |ui| {
+        let mut rgb = look.tint.map(|x| ((x / k).clamp(0.0, 1.0) * 255.0).round() as u8);
+        if glass_ui::swatch_field(ui, &mut rgb) {
+            look.tint = rgb.map(|x| x as f32 / 255.0 * k);
+        }
+    });
+    let mut b = gain;
+    if glass_ui::slider_row_d(ui, "Brightness", &mut b, 0.1..=fill::TINT_MAX, 1.0) {
+        look.tint = if gain > 1e-4 { look.tint.map(|x| x * b / gain) } else { [b; 3] };
+    }
+    let id = egui::Id::unique("world cliff match texture");
+    let mut from: String = ui.data(|m| m.get_temp(id)).unwrap_or_default();
+    if !textures.contains(&from) {
+        let rock = |t: &&String| fill::plant_tex(t).is_some_and(|e| e.species == fill::Species::Rock && e.leaf.is_none());
+        from = textures.iter().find(rock).or(textures.first()).cloned().unwrap_or_default();
+    }
+    texture_row(ui, "Match to", &mut from, textures, None);
+    glass_ui::prow(ui, "", false, None, |ui| {
+        let tip = "set Tint so the cliff rock's mean colour is this track texture's (the scree follows); adjust Brightness after";
+        if glass_ui::text_btn(ui, ic::PIPETTE, "Match track", false).on_hover_text(tip).clicked() {
+            if let Some(i) = textures.iter().position(|t| *t == from) {
+                cmds.push(Cmd::MatchTint(i));
+            }
+        }
+    });
+    ui.data_mut(|m| m.insert_temp(id, from));
+}
+
+fn cliff_rows(ui: &mut Ui, points: &mut [([f32; 2], Option<f32>)], height: &mut f32, base: &mut f32, look: &mut fill::CliffLook, textures: &[String], crest: &[f32]) {
+    let d = fill::CliffLook::default();
+    glass_ui::slider_row_d(ui, "Height", height, 2.0..=150.0, fill::CLIFF_HEIGHT);
+    // the scree toe and the back slope's foot above the ground (negative = buried); the wall top does not move
+    num_row(ui, "Base", base, 0.5, Some("m"));
+    glass_ui::slider_row_d(ui, "Depth", &mut look.depth, 1.0..=120.0, d.depth);
+    let per_point = !look.talus_at.is_empty();
+    if !per_point {
+        glass_ui::slider_row_d(ui, "Talus", &mut look.talus, 0.0..=fill::CLIFF_TALUS_MAX, d.talus);
+    }
+    glass_ui::prow(ui, "Talus per point", per_point, None, |ui| {
+        let mut on = per_point;
+        if ui.checkbox(&mut on, "").on_hover_text("give each point its own talus (how high the scree reaches), blended along the cliff").changed() {
+            look.talus_at = if on { vec![look.talus; points.len()] } else { Vec::new() };
+        }
+    });
+    glass_ui::slider_row_d(ui, "Rough", &mut look.rough, 0.0..=2.0, d.rough);
+    glass_ui::slider_row_d(ui, "Strata", &mut look.strata, 1.0..=20.0, d.strata);
+    glass_ui::slider_row_d(ui, "Rubble", &mut look.rubble, 0.0..=2.0, d.rubble);
+    glass_ui::slider_row_d(ui, "Rubble size", &mut look.rubble_size, 0.2..=3.0, d.rubble_size);
+    glass_ui::prow(ui, "Seed", false, None, |ui| {
+        if glass_ui::ibtn(ui, ic::DICES, false).on_hover_text("a new relief and rubble").clicked() {
+            look.seed = look.seed.wrapping_mul(1_103_515_245).wrapping_add(12_345) % 100_000;
+        }
+        let mut v = look.seed as f32;
+        glass_ui::num_w(ui, 70.0, &mut v, 1.0, None, "");
+        look.seed = v.clamp(0.0, 9_999_999.0) as u32;
+    });
+    glass_ui::prow(ui, "Flip face", look.flip, None, |ui| {
+        ui.checkbox(&mut look.flip, "").on_hover_text("the face looks to the other side of the line (the ticks show which)");
+    });
+    glass_ui::slider_row_d(ui, "Taper", &mut look.taper, 0.0..=60.0, d.taper);
+    let mut top = look.top.clone().unwrap_or_default();
+    texture_row(ui, "Top", &mut top, textures, Some("(rock)"));
+    look.top = (!top.is_empty()).then_some(top);
+    let n = points.len();
+    for (i, (xz, y)) in points.iter_mut().enumerate() {
+        // right to left: the own talus, the crest height, its switch, then the two coordinates
+        glass_ui::prow(ui, &format!("Point {i}"), false, None, |ui| {
+            if let Some(t) = look.talus_at.get_mut(i) {
+                glass_ui::num_w(ui, 44.0, t, 0.01, None, "");
+                *t = t.clamp(0.0, fill::CLIFF_TALUS_MAX);
+            }
+            if let Some(h) = y {
+                glass_ui::num_w(ui, 56.0, h, 0.5, None, "");
+            }
+            let mut fixed = y.is_some();
+            if ui.checkbox(&mut fixed, "y").changed() {
+                *y = fixed.then(|| crest.get(i).copied().unwrap_or(0.0));
+            }
+            glass_ui::num_w(ui, 56.0, &mut xz[1], 0.5, None, "");
+            glass_ui::num_w(ui, 56.0, &mut xz[0], 0.5, None, "");
+        });
+    }
+    if !look.talus_at.is_empty() {
+        look.talus_at.resize(n, look.talus);
+    }
+}
+
 /// `crest`: a hill's meshed ridge heights (the `y` switch pins a point where it is now).
 fn piece_fields(ui: &mut Ui, p: &mut Piece, textures: &[String], objects: &[fill::ObjectInfo], stamps: &[fill::Stamp], crest: &[f32], cmds: &mut Vec<Cmd>) {
     ui.spacing_mut().item_spacing.y = 2.0;
@@ -2058,7 +2989,7 @@ fn piece_fields(ui: &mut Ui, p: &mut Piece, textures: &[String], objects: &[fill
     if matches!(p.shape, Shape::Ground { .. } | Shape::Patch { .. }) && ui.button("Level (make planar)").on_hover_text("every point to the mean height").clicked() {
         cmds.push(Cmd::Level);
     }
-    if !matches!(p.shape, Shape::Model { .. } | Shape::Object { .. } | Shape::Stamp { .. } | Shape::Cloud { .. }) {
+    if !matches!(p.shape, Shape::Model { .. } | Shape::Object { .. } | Shape::Stamp { .. } | Shape::Cloud { .. } | Shape::Lamp { .. } | Shape::Hide { .. } | Shape::Cover { .. }) {
         texture_row(ui, "Texture", &mut p.texture, textures, None);
         num_row(ui, "UV scale", &mut p.uv_scale, 0.1, None);
     }
@@ -2113,6 +3044,10 @@ fn piece_fields(ui: &mut Ui, p: &mut Piece, textures: &[String], objects: &[fill
                     glass_ui::num_w(ui, 56.0, &mut xz[0], 0.5, None, "");
                 });
             }
+        }
+        Shape::Cliff { points, height, base, look } => {
+            cliff_tint_rows(ui, look, textures, cmds);
+            cliff_rows(ui, points, height, base, look, textures, crest);
         }
         Shape::Patch { verts } => {
             for (i, v) in verts.iter_mut().enumerate() {
@@ -2176,6 +3111,37 @@ fn piece_fields(ui: &mut Ui, p: &mut Piece, textures: &[String], objects: &[fill
                 *v = v.max(1.0);
             }
         }
+        Shape::Hide { centre, size, yaw } => {
+            xyz_row(ui, "Base", centre);
+            xyz_row(ui, "Size w h d", size);
+            num_row(ui, "Yaw", yaw, 1.0, Some("°"));
+            for v in size.iter_mut() {
+                *v = v.max(0.1);
+            }
+        }
+        Shape::Cover { centre, size, yaw, rain, shade, casts } => {
+            xyz_row(ui, "Base", centre);
+            xyz_row(ui, "Size w h d", size);
+            num_row(ui, "Yaw", yaw, 1.0, Some("°"));
+            for v in size.iter_mut() {
+                *v = v.max(0.1);
+            }
+            cover_rows(ui, rain, shade, casts);
+        }
+        Shape::Lamp { centre, yaw, height, rgb, gain, beam, .. } => {
+            xyz_row(ui, "Base", centre);
+            num_row(ui, "Yaw", yaw, 1.0, Some("°"));
+            num_row(ui, "Height", height, 0.1, Some("m"));
+            glass_ui::prow(ui, "Colour", false, None, |ui| {
+                let mut c = rgb.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+                if glass_ui::swatch_field(ui, &mut c) {
+                    *rgb = c.map(|v| v as f32 / 255.0);
+                }
+            });
+            num_row(ui, "Brightness", gain, 0.05, None);
+            beam_rows(ui, beam, crate::scene::lamp_range(crate::procgen::streetlamp::head_height(*height)));
+            (*height, *gain) = (height.max(0.5), gain.max(0.0));
+        }
         Shape::Skirt { radius, drop } => {
             num_row(ui, "Radius", radius, 5.0, Some("m"));
             num_row(ui, "Drop", drop, 0.5, Some("m"));
@@ -2201,11 +3167,125 @@ fn piece_fields(ui: &mut Ui, p: &mut Piece, textures: &[String], objects: &[fill
             }
         }
     }
+    solid_switch(ui, p, objects, stamps);
+}
+
+/// REMASTER (#674 phase 3): the "Solid" switch of a block, wall, structure or stamp copy (a lamp post is always solid;
+/// the other kinds are never), and a warning when the piece stands too low to stop a car. Applies from the next track load.
+fn solid_switch(ui: &mut Ui, p: &mut Piece, objects: &[fill::ObjectInfo], stamps: &[fill::Stamp]) {
+    if !matches!(p.shape, Shape::Block { .. } | Shape::Wall { .. } | Shape::Object { .. } | Shape::Stamp { .. }) {
+        return;
+    }
+    if glass_ui::row_check(ui, ic::WALL, "Solid", "", p.solid) {
+        p.solid = !p.solid;
+    }
+    if p.solid {
+        ui.label(egui::RichText::new("Cars hit it in a Remaster race with World fill on, from the next track load").small().color(crate::theme::DIM));
+        match fill::piece_solid(p, objects, stamps) {
+            Some(motor_sim::solids::Solid::Box { half, .. }) if half.y * 2.0 < fill::SOLID_MIN_HEIGHT => {
+                ui.label(egui::RichText::new(format!("{} lower than {} m: a car drives over it", ic::WARN, fill::SOLID_MIN_HEIGHT)).color(crate::theme::WHITE));
+            }
+            Some(_) => {}
+            None => {
+                ui.label(egui::RichText::new(format!("{} nothing to collide with (no such object / stamp, or no size)", ic::WARN)).color(crate::theme::WHITE));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the cars hit is what the editor draws (#674 phase 3): the eight corners of a block's, a structure's and a stamp
+    /// copy's solid box are the corners of its outline; a wall's slab holds the outline's quad.
+    #[test]
+    fn solid_boxes_match_the_outlines() {
+        let objects = [fill::ObjectInfo { name: "Je_tower".into(), lo: Vec3::new(-2.0, 0.0, -3.0), hi: Vec3::new(2.0, 10.0, 3.0) }];
+        let text = "Piece block Texture A Centre 1 2 3 Size 4 6 8 Yaw 30 Pitch 10 Roll 5 Solid\n\
+                    Piece object Name Je_tower Centre 10 1 20 Scale 1.5 Yaw 70 Solid\n\
+                    Piece stamp Name hall Centre -5 0 8 Scale 2 Yaw 40 Solid\n\
+                    Piece wall Texture A From 0 1 0 To 3 3 10 Height 4 Solid\n\
+                    Stamp hall Centre 0 0 0 Size 4 5 6 Yaw 0\n";
+        let (f, w) = fill::from_text(text);
+        assert!(w.is_empty(), "{w:?}");
+        for (i, p) in f.pieces.iter().enumerate() {
+            let motor_sim::solids::Solid::Box { base, half, rot } = fill::piece_solid(p, &objects, &f.stamps).unwrap_or_else(|| panic!("piece {i}")) else { panic!() };
+            let lines = outline(p, 0.0, &objects, &f.stamps);
+            let drawn: Vec<Vec3> = lines.iter().flat_map(|(pts, _)| pts.iter().copied()).collect();
+            if let Shape::Wall { .. } = p.shape {
+                // each outline corner lies inside the slab
+                for q in &drawn {
+                    let l = rot.inverse() * (*q - base);
+                    assert!(l.x.abs() < half.x + 1e-3 && l.z.abs() < half.z + 1e-3 && l.y > -1e-3 && l.y < 2.0 * half.y + 1e-3, "wall corner {q} -> {l}");
+                }
+                continue;
+            }
+            for (sx, sy, sz) in (0..8).map(|k| ((k & 1) as f32, ((k >> 1) & 1) as f32, ((k >> 2) & 1) as f32)) {
+                let c = base + rot * Vec3::new((sx * 2.0 - 1.0) * half.x, sy * 2.0 * half.y, (sz * 2.0 - 1.0) * half.z);
+                assert!(drawn.iter().any(|d| d.distance(c) < 1e-3), "piece {i}: corner {c} is not drawn");
+            }
+        }
+    }
+
+    #[test]
+    fn lamp_arm_turns_to_the_nearest_road_point() {
+        // a straight road along +z at x = 0
+        let road: Vec<(Vec3, Vec3, Vec3)> = (0..5).map(|i| {
+            let c = Vec3::new(0.0, 0.0, i as f32 * 20.0);
+            (c, c - Vec3::X * 5.0, c + Vec3::X * 5.0)
+        }).collect();
+        // a post on the +x side points its arm along -x (yaw -90), one on the -x side along +x (yaw 90)
+        let yaw = lamp_yaw_to_road(Vec3::new(8.0, 0.0, 30.0), &road).unwrap();
+        assert!((fill::lamp_dir(yaw) - Vec3::NEG_X).length() < 1e-4, "{yaw}");
+        let yaw = lamp_yaw_to_road(Vec3::new(-8.0, 0.0, 30.0), &road).unwrap();
+        assert!((fill::lamp_dir(yaw) - Vec3::X).length() < 1e-4, "{yaw}");
+        // far from the road, on it, or without a road: no aim
+        assert_eq!(lamp_yaw_to_road(Vec3::new(500.0, 0.0, 30.0), &road), None);
+        assert_eq!(lamp_yaw_to_road(Vec3::new(0.0, 0.0, 30.0), &road), None);
+        assert_eq!(lamp_yaw_to_road(Vec3::ZERO, &[]), None);
+    }
+
+    #[test]
+    fn lamp_row_spaces_posts_along_the_chosen_edge() {
+        // a straight road along +z at x = 0, 10 m wide, a node every 10 m; its right edge (as the cars drive +z) at x = +5
+        let road: Vec<(Vec3, Vec3, Vec3)> = (0..101)
+            .map(|i| {
+                let c = Vec3::new(0.0, 2.0, i as f32 * 10.0);
+                (c, c - Vec3::X * 5.0, c + Vec3::X * 5.0)
+            })
+            .collect();
+        let (a, b) = (Vec3::new(-8.0, 0.0, 203.0), Vec3::new(-9.0, 0.0, 500.0));
+        // near = the left (first click at x < 0): 297 m / 30 -> 10 gaps, 11 posts 1.5 m outside x = -5, arms along +x
+        let row = lamp_row(a, b, &road, LampSide::Near, 30.0, 1.5).unwrap();
+        assert_eq!(row.len(), 11);
+        for (k, (foot, yaw)) in row.iter().enumerate() {
+            assert!((foot.x + 6.5).abs() < 1e-3 && (foot.y - 2.0).abs() < 1e-4, "{foot}");
+            assert!((foot.z - (203.0 + 29.7 * k as f32)).abs() < 1e-2, "{k}: {foot}");
+            assert!((fill::lamp_dir(*yaw) - Vec3::X).length() < 1e-4, "{yaw}");
+        }
+        // clicked the other way round: the same row, walked backwards
+        let back = lamp_row(b, a, &road, LampSide::Left, 30.0, 1.5).unwrap();
+        assert_eq!(back.len(), 11);
+        assert!((back[0].0.z - 500.0).abs() < 1e-2 && (back[10].0.z - 203.0).abs() < 1e-2);
+        // right: x = +6.5, arms along -x; both: the two rows
+        let right = lamp_row(a, b, &road, LampSide::Right, 30.0, 1.5).unwrap();
+        assert!(right.iter().all(|(f, y)| (f.x - 6.5).abs() < 1e-3 && (fill::lamp_dir(*y) - Vec3::NEG_X).length() < 1e-4));
+        assert_eq!(lamp_row(a, b, &road, LampSide::Both, 30.0, 1.5).unwrap().len(), 22);
+        // a short row still gets both ends; too far from the road, no road, too many posts: refused
+        assert_eq!(lamp_row(Vec3::new(-8.0, 0.0, 100.0), Vec3::new(-8.0, 0.0, 105.0), &road, LampSide::Near, 30.0, 1.5).unwrap().len(), 2);
+        assert!(lamp_row(Vec3::new(-200.0, 0.0, 100.0), b, &road, LampSide::Near, 30.0, 1.5).is_err());
+        assert!(lamp_row(a, b, &[], LampSide::Near, 30.0, 1.5).is_err());
+        assert!(lamp_row(Vec3::new(-8.0, 0.0, 0.0), Vec3::new(-8.0, 0.0, 495.0), &road, LampSide::Both, 1.0, 1.5).is_err());
+    }
+
+    #[test]
+    fn every_tool_after_the_tenth_has_no_ctrl_key() {
+        assert_eq!(Kind::Ground.key(), Some(1));
+        assert_eq!(Kind::Object.key(), Some(0));
+        assert_eq!(Kind::Lamp.key(), None);
+        assert_eq!(Kind::ALL.iter().map(|k| k.name()).collect::<std::collections::HashSet<_>>().len(), Kind::ALL.len());
+    }
 
     #[test]
     fn stroke_stamps_every_spacing_and_restarts_on_a_jump() {
@@ -2276,6 +3356,189 @@ mod tests {
 
     /// "New stamp": the click adds a box with a fresh name there, selects it (no piece), disarms; one undo step. A
     /// copy placed afterwards faces like the source (the stamp's yaw).
+    /// #626 phase 2: the Glass tool's clicks on Atlantika's REFGLAS: paint the texture, click it again = select (no new
+    /// style), Shift = a piece style over it, Delete removes the selected one; each change one undo step. The viewer's
+    /// `glass_sync` is `glass::retag` here. Skipped without the install.
+    /// The Hide tool (#687 phase 2) on RedRock's first lamp post: a click on the post fits a box round it that hides the
+    /// post's triangles but not the ground and takes its halo; a click on a hidden triangle selects that box; each new box
+    /// one undo step; a click on bare ground gives the default box. Skipped without the install.
+    #[test]
+    fn hide_clicks_fit_select_and_default() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../installed_game");
+        if !root.join("Game").exists() {
+            eprintln!("skipped: no installed_game next to the workspace");
+            return;
+        }
+        let mut s = crate::scene::load(&root, 1, &[], &[]).unwrap();
+        let halo = (s.world_halos[0].p0 + s.world_halos[0].p1) * 0.5;
+        // the post: a world triangle within 1.5 m (in plan) under the halo, not the ground sheet (the fit finds it)
+        let n = s.tris.len() / 3;
+        let post = (0..n)
+            .filter(|&i| {
+                let c = Vec3::from(tri_centre(&s, i));
+                let h = halo * FLIP;
+                (c.x - h.x).hypot(c.z - h.z) < 1.5 && c.y < h.y && c.y > h.y - 6.0
+            })
+            .find(|&i| fill::fit_stamp(&s.tris, &|_| false, i).is_some())
+            .expect("a lamp post under the first halo");
+        let mut e = WorldEdit { drawing: Some((Kind::Hide, Vec::new())), ..Default::default() };
+        e.hide_click(&s, Some(post), Vec3::from(tri_centre(&s, post)));
+        assert_eq!((e.file.pieces.len(), e.sel, e.undo.len()), (1, Some(0), 1), "{}", e.note);
+        let Shape::Hide { centre, size, yaw } = e.file.pieces[0].shape else { panic!() };
+        let b = fill::HideBox { centre, size, yaw };
+        assert!(size[0] < 6.0 && size[2] < 6.0, "a post, not a building: {size:?}");
+        assert!(fill::hide_point(&[b], halo), "the halo goes with its post: box {b:?}, halo {:?}", halo * FLIP);
+        s.hide_boxes = vec![b];
+        s.fill_hide = fill::hide_mask(&s.tris, &s.hide_boxes);
+        assert!(s.fill_hide[post]);
+        let hidden = s.fill_hide.iter().filter(|&&h| h).count();
+        assert!(hidden < 400, "{hidden} triangles hidden");
+        e.refresh_capture(&s);
+        assert_eq!(e.hide_edges.as_ref().map(|h| h.2), Some(hidden));
+        // a click on the hidden post selects its box
+        e.sel = None;
+        e.hide_click(&s, Some(post), Vec3::ZERO);
+        assert_eq!((e.file.pieces.len(), e.sel, e.undo.len()), (1, Some(0), 1));
+        // the ground sheet: the default box on the click point
+        let ground = (0..n).find(|&i| !s.fill_hide[i] && fill::fit_stamp(&s.tris, &hidden_by_remaster(&s), i).is_none()).expect("a ground sheet triangle");
+        e.hide_click(&s, Some(ground), Vec3::new(1.0, 2.0, 3.0));
+        assert_eq!((e.file.pieces.len(), e.sel, e.undo.len()), (2, Some(1), 2));
+        assert_eq!(e.file.pieces[1].shape, Shape::Hide { centre: [1.0, 2.0, 3.0], size: HIDE_SIZE, yaw: 0.0 });
+    }
+
+    /// #699: a hide box over NeoCity's lamp arm (its pool light inside) re-bakes the corners the pool reached
+    /// (`Scene::set_hide` -> `hide_bake`, read by `Scene::corner`), a fill patch under the pool copies them, and an empty
+    /// list leaves the world and the fill as baked. Skipped without the install.
+    #[test]
+    fn hide_rebakes_what_the_fill_copies() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../installed_game");
+        if !root.join("Game").exists() {
+            eprintln!("skipped: no installed_game next to the workspace");
+            return;
+        }
+        let mut s = crate::scene::load(&root, 3, &[], &[]).unwrap();
+        s.set_hide(Vec::new());
+        let t = top_tri(&s, -310.99, -58.75).expect("the lamp arm");
+        let mut e = WorldEdit { drawing: Some((Kind::Hide, Vec::new())), ..Default::default() };
+        e.hide_click(&s, Some(t), Vec3::from(tri_centre(&s, t)));
+        let boxes = fill::hides_where(&e.file, &|_| true);
+        assert_eq!(boxes.len(), 1, "{}", e.note);
+        let pools = s.split.as_ref().expect("NeoCity has a light split").pools();
+        let off = fill::pool_off(&boxes, &pools);
+        let p = pools[off.iter().position(|&o| o).expect("the arm's pool is in its box")].pos;
+        // a 4 m patch on the ground under the pool (game coordinates)
+        let y = s.ground_y(p.x, p.z, p.y).expect("ground under the pool") + 0.02;
+        let (x, z) = (p.x, -p.z);
+        let tex = s.world_tri_texture.iter().find_map(|&i| s.world_textures.get(i as usize)).expect("a textured world triangle");
+        let line = |a: f32, b: f32| format!("Vertex {} {y} {}", x + a, z + b);
+        let (file, bad) = fill::from_text(&format!("Piece patch Texture {tex} {} {} {} {}\n", line(-2.0, -2.0), line(2.0, -2.0), line(2.0, 2.0), line(-2.0, 2.0)));
+        assert!(bad.is_empty(), "{bad:?}");
+        let before = fill::mesh(&file, &s);
+        assert!(!before.0.is_empty());
+        s.set_hide(boxes);
+        assert!(s.fill_hide.iter().any(|&h| h) && !s.hide_bake.is_empty());
+        for (&i, &(k, b)) in &s.hide_bake {
+            let (c, share) = s.corner(i as usize);
+            let w = s.tris[i as usize].color;
+            // (#691 phase B: the lift scaled with the colour)
+            let lift = crate::lightsplit::scale_lift(s.world_lift.get(i as usize).copied().unwrap_or(crate::lightsplit::NO_LIFT), k);
+            assert_eq!((c, share), ([w[0] * k[0], w[1] * k[1], w[2] * k[2], w[3]], crate::lightsplit::copy_light(b, lift)), "corner {i}");
+        }
+        let far = (0..s.tris.len()).find(|&i| !s.hide_bake.contains_key(&(i as u32))).unwrap();
+        let lift = s.world_lift.get(far).copied().unwrap_or(crate::lightsplit::NO_LIFT);
+        assert_eq!(s.corner(far), (s.tris[far].color, crate::lightsplit::copy_light(s.world_shares[far], lift)));
+        let after = fill::mesh(&file, &s);
+        assert_eq!(before.0.len(), after.0.len());
+        assert_ne!(before.1, after.1, "the patch under the pool copies the re-baked shares");
+        s.set_hide(Vec::new());
+        assert!(s.fill_hide.is_empty() && s.hide_bake.is_empty());
+        let back = fill::mesh(&file, &s);
+        assert_eq!(back.1, before.1);
+        assert!(back.0.iter().zip(&before.0).all(|(a, b)| a.color == b.color));
+    }
+
+    /// #687 phase 3: a hide box fitted round a lamp post of RuhrStadt (its posts have collision) becomes a race cut
+    /// (`fill::race_solids` -> `Race::set_solids`): side rays into the post pass, the ground under it stays. Skipped
+    /// without the install.
+    #[test]
+    fn a_hidden_post_is_not_solid_in_a_race() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../installed_game");
+        if !root.join("Game").exists() {
+            eprintln!("skipped: no installed_game next to the workspace");
+            return;
+        }
+        let s = crate::scene::load(&root, 7, &[], &[]).unwrap();
+        let plain = motor_sim::world::World::load(&root, 7).unwrap();
+        let n = s.tris.len() / 3;
+        let rays = |c: Vec3| (0..16).map(move |k| {
+            let a = k as f32 * std::f32::consts::TAU / 16.0;
+            (c + Vec3::new(a.cos() * 4.0, 0.8, a.sin() * 4.0), c + Vec3::Y * 0.8)
+        });
+        // the first halo's post that a side ray hits
+        let (post, centre) = s.world_halos.iter().find_map(|h| {
+            let hh = (h.p0 + h.p1) * 0.5 * FLIP;
+            let t = (0..n).filter(|&i| {
+                let c = Vec3::from(tri_centre(&s, i));
+                (c.x - hh.x).hypot(c.z - hh.z) < 1.5 && c.y < hh.y && c.y > hh.y - 6.0
+            }).find(|&i| fill::fit_stamp(&s.tris, &|_| false, i).is_some_and(|f| f.size[0] < 6.0 && f.size[2] < 6.0))?;
+            let c = Vec3::from(fill::fit_stamp(&s.tris, &|_| false, t).unwrap().centre);
+            rays(c).any(|(a, b)| plain.raycast(a, b).is_some_and(|h| h.normal.y.abs() < 0.5)).then_some((t, c))
+        }).expect("a solid lamp post on RuhrStadt");
+        let mut e = WorldEdit { drawing: Some((Kind::Hide, Vec::new())), ..Default::default() };
+        e.hide_click(&s, Some(post), Vec3::from(tri_centre(&s, post)));
+        let list = fill::solids(&e.file, &[]);
+        assert!(matches!(list.as_slice(), [motor_sim::solids::Solid::Cut { .. }]), "{list:?}");
+        let mut race = motor_sim::session::Race::load(&root, 7, &[1], Some(0), Some(1)).unwrap();
+        race.set_solids(list);
+        let w = &race.world;
+        let walls = rays(centre).filter(|&(a, b)| plain.raycast(a, b).is_some_and(|h| h.normal.y.abs() < 0.5)).count();
+        let through = rays(centre).filter(|&(a, b)| w.raycast(a, b).is_none_or(|h| h.normal.y.abs() >= 0.7)).count();
+        assert!(walls > 0 && through == 16, "{through} of 16 side rays pass ({walls} hit the post before)");
+        let down = |w: &motor_sim::world::World| w.raycast(centre + Vec3::Y * 8.0, centre - Vec3::Y * 4.0).map(|h| h.point);
+        assert!(down(&plain).is_some());
+        // straight down onto the post's top (a floor-like face) or the ground: never through to nothing
+        assert!(down(w).is_some(), "the ground under the post went");
+    }
+
+    #[test]
+    fn glass_clicks_paint_select_and_remove() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../installed_game");
+        if !root.join("Game").exists() {
+            eprintln!("skipped: no installed_game next to the workspace");
+            return;
+        }
+        let mut s = crate::scene::load(&root, 4, &[], &[]).unwrap();
+        let refglas = s.world_textures.iter().position(|n| same_texture(n, "REFGLAS")).unwrap() as u32;
+        let ti = s.world_tri_texture.iter().position(|&t| t == refglas).unwrap();
+        let mut e = WorldEdit { drawing: Some((Kind::Glass, Vec::new())), ..Default::default() };
+        e.glass_click(&s, Some(ti), false);
+        assert_eq!((e.file.glass.len(), e.file.glass[0].piece, e.glass_sel, e.undo.len()), (1, None, Some(0), 1));
+        glass::retag(&e.file.glass, &mut s);
+        e.select_glass(None);
+        e.glass_click(&s, Some(ti), false);
+        assert_eq!((e.file.glass.len(), e.glass_sel, e.undo.len()), (1, Some(0), 1));
+        e.glass_click(&s, Some(ti), true);
+        assert_eq!((e.file.glass.len(), e.glass_sel, e.undo.len()), (2, Some(1), 2));
+        assert_eq!(e.file.glass[1].piece, Some(tri_centre(&s, ti)));
+        glass::retag(&e.file.glass, &mut s);
+        // the piece style owns its faces now: a plain click selects it
+        e.glass_click(&s, Some(ti), false);
+        assert_eq!(e.glass_sel, Some(1));
+        e.glass_hover(&s, Some(ti), false);
+        let hover = e.glass_hover.as_ref().map(|(_, t, _)| t.len()).unwrap();
+        assert!(hover > 0 && hover < s.world_tri_texture.iter().filter(|&&t| t == refglas).count());
+        e.run(Cmd::Delete, &s, &[]);
+        assert_eq!((e.file.glass.len(), e.glass_sel, e.undo.len()), (1, None, 3));
+        e.glass_click(&s, None, false);
+        assert_eq!(e.file.glass.len(), 1);
+        // #626 phase 4: a flat-colour face paints its piece only (no Shift needed), `Max` the default
+        let flat = (0..s.world_tri_texture.len()).find(|&ti| s.world_tri_texture[ti] == u32::MAX && glass::brightness(&s, ti) <= glass::FLAT_MAX).unwrap();
+        e.glass_click(&s, Some(flat), false);
+        let st = e.file.glass.last().unwrap();
+        assert_eq!((st.name.as_str(), st.piece, st.max), ("untextured", Some(tri_centre(&s, flat)), glass::FLAT_MAX));
+        assert!(glass::scope(&s, st).contains(&flat));
+    }
+
     #[test]
     fn a_capture_click_adds_a_stamp_and_copies_face_like_it() {
         let mut e = WorldEdit { drawing: Some((Kind::Object, Vec::new())), ..Default::default() };
@@ -2341,7 +3604,7 @@ mod tests {
         e.drag = Some(0);
         e.drag_to(Vec3::new(-1.0, 4.0, 7.0));
         assert_eq!(e.file.stamps[0].centre, [-1.0, 4.0, 7.0]);
-        e.file.pieces.push(Piece { shape: Shape::Stamp { name: "tower1".into(), centre: [0.0; 3], scale: 1.0, yaw: 0.0 }, texture: String::new(), uv_scale: DEFAULT_UV });
+        e.file.pieces.push(Piece { shape: Shape::Stamp { name: "tower1".into(), centre: [0.0; 3], scale: 1.0, yaw: 0.0 }, texture: String::new(), uv_scale: DEFAULT_UV, solid: false });
         e.piece_press(0, Vec3::ZERO, (0.0, 0.0));
         assert_eq!((e.stamp_active(), e.sel), (None, Some(0)));
     }
@@ -2352,7 +3615,7 @@ mod tests {
     fn stamp_rename_and_remove_take_the_copies_along() {
         let mut e = WorldEdit::default();
         e.file.stamps.extend([stamp("tower1"), stamp("hall")]);
-        let copy = |n: &str| Piece { shape: Shape::Stamp { name: n.into(), centre: [0.0; 3], scale: 1.0, yaw: 0.0 }, texture: String::new(), uv_scale: DEFAULT_UV };
+        let copy = |n: &str| Piece { shape: Shape::Stamp { name: n.into(), centre: [0.0; 3], scale: 1.0, yaw: 0.0 }, texture: String::new(), uv_scale: DEFAULT_UV, solid: false };
         e.file.pieces.extend([copy("tower1"), copy("hall"), copy("TOWER1")]);
         e.structure = Structure::Stamp("tower1".into());
         e.rename_stamp(0, " big tower ");
@@ -2378,7 +3641,7 @@ mod tests {
         let local = vec![fill::test_vertex([-4.0, 0.0, -3.0]), fill::test_vertex([4.0, 0.0, 3.0]), fill::test_vertex([4.0, 20.0, -3.0])];
         for yaw in [0.0f32, 90.0, 33.0] {
             let (c, scale) = (Vec3::new(5.0, 7.0, -3.0), 2.0);
-            let p = Piece { shape: Shape::Stamp { name: "TOWER1".into(), centre: c.into(), scale, yaw }, texture: String::new(), uv_scale: DEFAULT_UV };
+            let p = Piece { shape: Shape::Stamp { name: "TOWER1".into(), centre: c.into(), scale, yaw }, texture: String::new(), uv_scale: DEFAULT_UV, solid: false };
             let boxed = outline(&p, 0.0, &[], std::slice::from_ref(&st));
             assert_eq!(boxed.len(), 6);
             let corners: Vec<Vec3> = boxed.iter().flat_map(|(pts, _)| pts.iter().copied()).collect();
@@ -2390,7 +3653,7 @@ mod tests {
             }
         }
         // a stamp the file lacks: the ring and the mast
-        let p = Piece { shape: Shape::Stamp { name: "gone".into(), centre: [0.0; 3], scale: 1.0, yaw: 0.0 }, texture: String::new(), uv_scale: DEFAULT_UV };
+        let p = Piece { shape: Shape::Stamp { name: "gone".into(), centre: [0.0; 3], scale: 1.0, yaw: 0.0 }, texture: String::new(), uv_scale: DEFAULT_UV, solid: false };
         assert_eq!(outline(&p, 0.0, &[], std::slice::from_ref(&st)).len(), 2);
     }
 

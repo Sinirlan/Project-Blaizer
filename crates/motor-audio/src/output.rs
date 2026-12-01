@@ -69,6 +69,7 @@ pub fn start(device: Option<&str>, mixer: &Arc<Mutex<Mixer>>) -> Result<Stream, 
     let config: StreamConfig = config.into();
     if let Ok(mut m) = mixer.lock() {
         m.out_rate = config.sample_rate;
+        m.out_channels = config.channels;
     }
     let stream = match format {
         SampleFormat::F32 => build::<f32>(&device, config, mixer.clone()),
@@ -97,7 +98,7 @@ fn build<T: SizedSample + FromSample<f32>>(device: &cpal::Device, config: Stream
                     *o = T::from_sample(*s);
                 }
             },
-            |e| eprintln!("audio stream: {e}"),
+            |e| log::error!(target: "audio", "stream: {e}"),
             None,
         )
         .map_err(|e| e.to_string())

@@ -1,6 +1,6 @@
 //! Race session for the viewer: wraps `motor_sim::Race`, the player's slot and render transforms.
 
-use crate::render::{Camera, TrailStamp, TRAIL_RELAX};
+use crate::render::{Camera, TrailStamp, FILM_REFILL, TRAIL_RELAX};
 use crate::scene::{Vertex, CAR_MESHES, WHEEL_X_SCALE};
 use glam::{Mat3, Mat4, Quat, Vec2, Vec3};
 use motor_data::cfg::Motion;
@@ -19,6 +19,47 @@ motor_tune::tunable! {
     /// unit: m
     /// area: Camera & drive/Effects
     ENV_PROBE_HEIGHT: f32 = 0.6;
+    /// Time step of the wheel spin-blur level (the turn per step picks the blurred alloy).
+    /// CLASSIC 0x40ca90 uses the frame dt; a fixed step looks like the original on its own hardware at
+    /// any frame rate [design choice, #77].
+    /// range: 0.005..0.1
+    /// unit: s
+    /// area: Graphics/Effects
+    WHEEL_BLUR_DT: f32 = 1.0 / 30.0;
+    /// REMASTER: the spoke blur disc's opacity at full blur (#77 phase 2, `procgen::rimblur`) [design choice].
+    /// range: 0..1
+    /// area: Graphics/Effects
+    WHEEL_DISC_MAX: f32 = 0.9;
+    /// REMASTER: the blur measure (the turn per `WHEEL_BLUR_DT` over 0.8, 1 = the original's level 3) where the
+    /// spoke blur disc starts to fade in [design choice].
+    /// range: 0..0.9
+    /// area: Graphics/Effects
+    WHEEL_DISC_FROM: f32 = 0.15;
+}
+
+/// Wheel `w`'s contact point at the drawn pose `v`, game space.
+pub fn wheel_contact_at(p: &motor_sim::car::CarParams, v: &motor_sim::session::ViewPose, w: usize) -> Vec3 {
+    v.pos + v.rot * Session::wheel_at(p, v.wheel_ext[w], w, 0.0).1
+}
+
+/// CLASSIC (0x40ca90): the spin-blur level of a wheel pair turning at `rate` rad/s over `dt`:
+/// trunc(|rate|·dt·3/0.8), 3 above 0.8 (the wheel objects `_OBJ0..3`, whose alloys are the blurred ones).
+pub fn wheel_blur_level(rate: f32, dt: f32) -> u8 {
+    blur_level(rate.abs() * dt)
+}
+
+/// CLASSIC (0x40ca90): the spin-blur level 0..3 of a wheel pair that turns `x` = |rate|·dt radians in a step.
+pub fn blur_level(x: f32) -> u8 {
+    if x > 0.8 { 3 } else { (x * 3.0 / 0.8) as u8 }
+}
+
+/// REMASTER (#77 phase 2): the spoke blur disc's opacity for a wheel pair that turns `x` radians per
+/// `WHEEL_BLUR_DT`: a smooth ramp from `WHEEL_DISC_FROM` to the original's level 3 (x = 0.8), up to
+/// `WHEEL_DISC_MAX`; 0 = no disc drawn [design choice: smooth, the rim is 3D, steps would pop].
+pub fn wheel_disc_strength(x: f32) -> f32 {
+    let from = WHEEL_DISC_FROM.get().min(0.99);
+    let t = ((x / 0.8 - from) / (1.0 - from)).clamp(0.0, 1.0);
+    WHEEL_DISC_MAX.get() * t * t * (3.0 - 2.0 * t)
 }
 
 /// Game space (left-handed) -> view space (right-handed): negate z.
@@ -91,6 +132,27 @@ motor_tune::tunable! {
     /// range: 0..1
     /// area: Camera & drive/Effects
     SHADOW_ALPHA: f32 = 0.6;
+    /// REMASTER (#718, design choice): the glow of a weekly run's best-lap ghosts (LEADER, MY BEST), as a gain on the
+    /// hologram (`Frame::ghost_tint` w); 1 = the full hologram of the other ghosts.
+    /// range: 0..1
+    /// area: Camera & drive/Effects
+    pub DAILY_GHOST_GLOW: f32 = 0.25;
+    /// #718 phase 2 (design choice): a weekly run's other player is solid out to this distance from the followed car (or
+    /// the camera, the nearer of the two), then dissolves (`net_fade`).
+    /// range: 0..20
+    /// unit: m
+    /// area: Camera & drive/Effects
+    pub NET_FADE_NEAR: f32 = 3.0;
+    /// #718 phase 2: ... and is solid again from this distance on (`net_fade`).
+    /// range: 0..40
+    /// unit: m
+    /// area: Camera & drive/Effects
+    pub NET_FADE_FAR: f32 = 10.0;
+    /// #718 phase 2: the share of a weekly run's other player dithered away at `NET_FADE_NEAR` and nearer; over 0.5 it
+    /// also casts no shadow (renderer `Frame::car_fade`).
+    /// range: 0..1
+    /// area: Camera & drive/Effects
+    pub NET_FADE_MAX: f32 = 0.85;
     /// Ground plane rays for the blob shadow start this far above the shadow points (0x438308).
     /// range: 0..5
     /// unit: m
@@ -298,6 +360,31 @@ motor_tune::tunable! {
     /// unit: rad
     /// area: Camera & drive/Chase camera
     ORBIT_HOLD: f32 = 20.0 * PI / 180.0;
+    /// Active pause (F8) free look [design choice]: how fast the right stick, held at full
+    /// deflection, turns the chase camera round the car (left / right) and tilts it (up / down).
+    /// The camera stays where the stick leaves it.
+    /// range: 0.2..8
+    /// unit: rad/s
+    /// area: Camera & drive/Chase camera
+    ORBIT_TURN_RATE: f32 = 2.5;
+    /// Active pause (F8) free look [design choice]: turn per mouse count while the right mouse
+    /// button is held (the same turn and tilt as the right stick).
+    /// range: 0.0005..0.03
+    /// unit: rad/count
+    /// area: Camera & drive/Chase camera
+    ORBIT_MOUSE: f32 = 0.006;
+    /// Active pause (F8) free look [design choice]: the lowest the chase eye may tilt, as its
+    /// elevation above the look-at point (the car's height), so it never goes under the road.
+    /// range: -0.5..0.5
+    /// unit: rad
+    /// area: Camera & drive/Chase camera
+    ORBIT_TILT_MIN: f32 = 3.0 * PI / 180.0;
+    /// Active pause (F8) free look [design choice]: the highest the chase eye may tilt (straight
+    /// over the car is pi/2).
+    /// range: 0.2..1.5707964
+    /// unit: rad
+    /// area: Camera & drive/Chase camera
+    ORBIT_TILT_MAX: f32 = 80.0 * PI / 180.0;
     /// Chase eye pull-in [design choice]: the gap kept in front of a wall.
     /// range: 0..3
     /// unit: m
@@ -425,6 +512,21 @@ struct PropTint {
     tint: [f32; 3],
 }
 
+/// REMASTER (#757) a rigged model posed this frame (`Session::prop_rig_poses`): its host scene object, its first part
+/// mesh, the rig, its parts' model matrices (view space), the Tilt share and the host motion's lowest y (the pad).
+struct RigPose {
+    host: usize,
+    first: usize,
+    rig: &'static str,
+    parts: Vec<Mat4>,
+    tilt: f32,
+    floor: Option<f32>,
+}
+
+/// REMASTER rain (#641 phase 2) [APPROX, design choice]: how fast the lens's shelter (`Session::shelter_open`) follows the
+/// cover at the camera, per second: a tunnel mouth passes in about a second.
+pub const SHELTER_EASE: f32 = 1.0;
+
 pub struct Session {
     pub race: Race,
     /// slot whose car the camera follows
@@ -443,8 +545,15 @@ pub struct Session {
     pub pull_in: bool,
     /// free-look stick, -1..1 (x right, y up); chase cameras only
     pub free_look: Vec2,
-    /// eased free-look (yaw, pitch), radians
+    /// eased free-look yaw, radians
     orbit: f32,
+    /// active pause (F8): the right stick and the right-mouse drag turn the chase camera and it stays
+    /// where it is left (set each frame by the game); off: free look points the camera and eases back
+    pub orbit_hold: bool,
+    /// the right-mouse drag of this frame, mouse counts (x right, y down); consumed by the camera
+    pub orbit_drag: Vec2,
+    /// free-look tilt held in active pause, radians added to the eye's elevation (+ = higher)
+    tilt: f32,
     /// chase eye distance from the look-at point after the wall pull-in, metres
     cam_dist: Option<f32>,
     /// final chase eye offset from the car (orbit and pull-in applied), game space
@@ -456,6 +565,10 @@ pub struct Session {
     /// per racer: wheel roll angle (radians)
     /// wheel roll angles per car: front pair, rear pair (P[0xdc] / P[0xe0], 0x40ca90)
     spin: Vec<[f32; 2]>,
+    /// CLASSIC Glenz odometer per car (3.1 object `+0xe4`, `odometer_step`) and the drawn position it last
+    /// measured from (`+0xe8`; None until the first step)
+    odo: Vec<f32>,
+    odo_last: Vec<Option<Vec3>>,
     /// skid marks per racer and wheel: the committed segments of the strips, oldest first, at most
     /// `SKID_RING` (the original's ring of 50 per wheel)
     skids: Vec<[std::collections::VecDeque<SkidSeg>; 4]>,
@@ -467,6 +580,9 @@ pub struct Session {
     pub fx: crate::fx::Effects,
     /// `Data/Finish/finish.mot`, the podium emblem's path in camera space
     finish_motion: Option<Motion>,
+    /// DEBUG (#719, motorview `--emblem P[@S]`): show the podium emblem of place `.0` (0 = 1st) at `.1` seconds after a
+    /// pretend finish, whoever has finished
+    pub force_emblem: Option<(usize, f32)>,
     /// DEBUG timeline (#60): the frames stepped so far and keyframes, for seeking (motorview;
     /// the game does not record one)
     pub timeline: Option<crate::timeline::Timeline>,
@@ -477,6 +593,26 @@ pub struct Session {
     /// time, oldest first (`Frame::trail`), and per racer where and when it was last stamped
     trail: std::collections::VecDeque<TrailStamp>,
     trail_last: Vec<(Vec3, f32)>,
+    /// REMASTER rain (#201 phase 4): the tyres' tracks in the wet road's water film of the last `FILM_REFILL` seconds, oldest
+    /// first (`Frame::film`; a dry race has none), and per racer and wheel where and when it was last stamped
+    film: std::collections::VecDeque<TrailStamp>,
+    film_last: Vec<[(Vec3, f32); 4]>,
+    /// REMASTER rain (#201 phase 5): every racer's wet paint and mud (`grime.rs`, `Frame::car_grime`)
+    pub grime: crate::grime::Grime,
+    /// REMASTER rain (#201 phase 6): how wet the camera's lens is (`lens_wet`, `Frame::lens`)
+    pub lens: crate::grime::Lens,
+    /// REMASTER rain (#641 phase 2): the probe source (a BVH of the world) the camera's shelter is cast from; the GPU's
+    /// probe bake shares it. None in menus, ghost windows and where nothing set it: the camera counts as in the open.
+    pub shelter: Option<std::sync::Arc<crate::probes::BakeSource>>,
+    /// REMASTER rain (#641 phase 2) [APPROX, design choice]: how open to the rain the camera is, 1 in the open, 0 under a
+    /// roof or in a tunnel: the cast's value (`BakeSource::shelter_at`) eased at `SHELTER_EASE` per second so the lens's
+    /// floor does not jump at a tunnel's mouth.
+    pub shelter_open: f32,
+    /// REMASTER cover boxes (#649): the fill's overrides of the shelter test for the lens drops and the rain sound
+    /// (`shelter_at`); the game sets them at load with the world fill on, the viewer from the scene and the World Editor
+    pub covers: Vec<crate::procgen::fill::Cover>,
+    /// REMASTER rain (#201 phase 7): `--lightning T` = one extra strike at race time T, straight ahead of the camera
+    pub lightning_force: Option<f32>,
     /// CLASSIC centreline tint of every scene object (`prop_tints`): where it was last sampled, the
     /// tracker's key hint and the value
     prop_tint: std::cell::RefCell<Vec<PropTint>>,
@@ -507,6 +643,26 @@ motor_tune::tunable! {
     /// unit: s
     /// area: Camera & drive/Effects
     TRAIL_TAIL_MAX: f32 = 0.25;
+    /// REMASTER rain: a wheel on wet paved road stamps the next piece of its track in the water film once it has moved this far [design choice].
+    /// range: 0.1..10
+    /// unit: m
+    /// area: Camera & drive/Effects
+    FILM_STEP_M: f32 = 2.0;
+    /// REMASTER rain: ... or once this long has passed since its last stamp [design choice].
+    /// range: 0.01..1
+    /// unit: s
+    /// area: Camera & drive/Effects
+    FILM_STEP_S: f32 = 0.1;
+    /// REMASTER rain: a wheel's track starts afresh (no piece back to its last stamp) after this long off wet road or in the air [design choice].
+    /// range: 0.05..2
+    /// unit: s
+    /// area: Camera & drive/Effects
+    FILM_GAP_S: f32 = 0.5;
+    /// REMASTER rain: half the width of a tyre's track in the water film [design choice].
+    /// range: 0.03..0.5
+    /// unit: m
+    /// area: Camera & drive/Effects
+    FILM_HALF: f32 = 0.20;
     /// The finish emblem's motion is read with this many frames per second (0x44b62f → 0x456be4) [O].
     /// range: 10..240
     /// unit: frames/s
@@ -517,6 +673,33 @@ motor_tune::tunable! {
     /// unit: rad
     /// area: Camera & drive/Effects
     WHEEL_STEER: f32 = 0.7;
+    /// CHEAT greatscott (#712, our design): a hovering car is drawn this far above where it rides (the physics stays on the
+    /// road), times the gulliver size.
+    /// range: 0..1
+    /// unit: m
+    /// area: Camera & drive/Hover cheat
+    HOVER_LIFT: f32 = 0.25;
+    /// CHEAT greatscott: the height of the slow float up and down about `HOVER_LIFT` (each car on its own phase).
+    /// range: 0..0.3
+    /// unit: m
+    /// area: Camera & drive/Hover cheat
+    HOVER_BOB: f32 = 0.05;
+    /// CHEAT greatscott: the float's rate.
+    /// range: 0.05..3
+    /// unit: Hz
+    /// area: Camera & drive/Hover cheat
+    HOVER_BOB_HZ: f32 = 0.6;
+    /// CHEAT greatscott: a folded wheel moves in under the car by this share of its radius (0: the flat disc's centre
+    /// where the hub was).
+    /// range: 0..1.5
+    /// area: Camera & drive/Hover cheat
+    HOVER_TUCK: f32 = 0.25;
+    /// CHEAT greatscott: a folded wheel's lower face sits this far above the tyre's ground point (before `HOVER_LIFT`),
+    /// times the gulliver size: clear air under it.
+    /// range: 0..0.5
+    /// unit: m
+    /// area: Camera & drive/Hover cheat
+    HOVER_WHEEL_RISE: f32 = 0.1;
 }
 
 /// motorview cine (#423): `Session::play_to` seeks rather than steps a recording forward by more than this, seconds
@@ -800,6 +983,20 @@ fn ignition_eye(prev: Option<Vec3>, pos: Vec3, rot: Mat3, dt: f32) -> Vec3 {
     }
 }
 
+/// The eye offset `off` raised by `tilt` radians of elevation about the look-at offset `look` (the distance kept, the
+/// heading kept; active pause free look).
+fn tilted(off: Vec3, look: Vec3, tilt: f32) -> Vec3 {
+    let v = off - look;
+    let (len, h) = (v.length(), Vec2::new(v.x, v.z));
+    let hl = h.length();
+    if len < 1e-4 || hl < 1e-4 {
+        return off;
+    }
+    let e = v.y.atan2(hl) + tilt;
+    let hd = h / hl;
+    look + Vec3::new(hd.x * e.cos(), e.sin(), hd.y * e.cos()) * len
+}
+
 /// APPROX: pull the eye in along the ray from the look-at point when the track's collision
 /// mesh is in the way (visual-only geometry is not tested). The COL ray is one-sided, so it hits
 /// the faces of walls, ground and ceilings that face the track. Returns the eye offset from
@@ -930,10 +1127,20 @@ impl Session {
         if !catchup {
             race.ai_vector[10] = 0.0;
         }
-        let focus = player.unwrap_or(cars.len() - 1);
+        Ok(Self::around(root, race, cars, player.unwrap_or(cars.len() - 1)))
+    }
+
+    /// A network race (#7): slot `me` is the local car, every other slot a network car (`Race::load_net`).
+    pub fn for_net(root: &Path, track: u32, cars: &[u32], me: usize, laps: Option<u32>, drivers: Option<&[Driver]>) -> Result<Session, String> {
+        let race = Race::load_net(root, track, cars, me, laps, drivers)?;
+        Ok(Self::around(root, race, cars, me))
+    }
+
+    /// The session around a loaded race, following car `focus`.
+    fn around(root: &Path, race: Race, cars: &[u32], focus: usize) -> Session {
         let shadow_points = cars.iter().map(|&c| shadow_points(root, c)).collect();
         let n = cars.len();
-        Ok(Session {
+        Session {
             race,
             focus,
             eye: None,
@@ -944,11 +1151,16 @@ impl Session {
             free_look: Vec2::ZERO,
             pull_in: true,
             orbit: 0.0,
+            orbit_hold: false,
+            orbit_drag: Vec2::ZERO,
+            tilt: 0.0,
             cam_dist: None,
             cam_off: None,
             shadow_points,
             wheels: vec![([0.15; 4], 0.35); n],
             spin: vec![[0.0; 2]; n],
+            odo: vec![0.0; n],
+            odo_last: vec![None; n],
             skids: (0..n).map(|_| Default::default()).collect(),
             skid_head: vec![[None; 4]; n],
             tyre_layer: None,
@@ -956,6 +1168,14 @@ impl Session {
             setup: None,
             trail: std::collections::VecDeque::new(),
             trail_last: vec![(Vec3::ZERO, f32::NEG_INFINITY); n],
+            film: std::collections::VecDeque::new(),
+            film_last: vec![[(Vec3::ZERO, f32::NEG_INFINITY); 4]; n],
+            grime: Default::default(),
+            lens: Default::default(),
+            shelter: None,
+            shelter_open: 1.0,
+            covers: Vec::new(),
+            lightning_force: None,
             prop_tint: Default::default(),
             light_walls: vec![Default::default(); n],
             light_head: vec![None; n],
@@ -966,7 +1186,8 @@ impl Session {
                 .ok()
                 .and_then(|b| motor_data::tbl::load(&b, None).ok())
                 .and_then(|t| motor_data::cfg::parse_lwmo(&t.data).ok()),
-        })
+            force_emblem: None,
+        }
     }
 
     /// The race a recording was made in, ready for its first frame (`Recording::load_race`, with
@@ -976,9 +1197,19 @@ impl Session {
         // MHR2 names the driver of each slot; MHR1 has the fixed line-up of the first 8 profiles
         let drivers = rec.drivers(root);
         let mut sess = Self::with_field(root, h.track, &h.cars, h.player, h.row, Some(h.laps), h.catchup, drivers.as_deref())?;
+        // #201: the weather first, as the live race (`Recording::load_race` the same): a wet race runs its grid drop again
+        sess.race.set_weather(h.weather);
+        // #736: a file of before it drove the wet road under cover wet too
+        sess.race.set_shelter_grip(h.shelter);
+        // #674: the static solids the run had (its MHR4 trailer), before the AI style plans round them
+        if !rec.solids.is_empty() {
+            sess.race.set_solids(rec.solids.clone());
+        }
         if h.rules != Rules::Normal {
             sess.race.set_rules(h.rules);
         }
+        // #577: the AI style the run was made with
+        sess.race.set_ai_style(h.ai_style);
         if let Some(r) = h.player.and_then(|p| sess.race.racers.get_mut(p)) {
             r.car.manual = h.manual;
         }
@@ -1049,7 +1280,7 @@ impl Session {
     pub fn cycle_focus(&mut self) {
         self.focus = (self.focus + 1) % self.race.racers.len().max(1);
         self.eye = None;
-        (self.orbit, self.cam_dist, self.cam_off) = (0.0, None, None);
+        (self.orbit, self.tilt, self.cam_dist, self.cam_off) = (0.0, 0.0, None, None);
     }
 
     /// DEBUG: start recording the timeline from the race as it is now (#60).
@@ -1074,7 +1305,15 @@ impl Session {
         };
         self.sim_secs += dt;
         self.record_trail();
+        self.record_film();
+        self.grime.step(dt, self.sim_secs, &self.race);
         self.follow(dt);
+        // after `follow`: the camera is where this step leaves it
+        let speed = self.race.racers.get(self.focus).map_or(0.0, |r| r.car.world_vel().length());
+        self.step_shelter(dt);
+        // the rain's floor of the lens follows the cover at the camera (#641 phase 2); spray still wets it
+        let floor = crate::grime::Lens::floor(self.cam, self.race.weather()) * self.shelter_open;
+        self.lens.step(dt, self.camera_spray(), floor, speed);
         for (i, r) in self.race.racers.iter().enumerate() {
             let radius = self.wheels.get(i).map_or(0.35, |w| w.1).max(0.1) * r.car.p.scale;
             let k = self.spin_scale(radius);
@@ -1082,8 +1321,11 @@ impl Session {
                 *a = (*a + rate * k * dt) % std::f32::consts::TAU;
             }
         }
+        self.unspin_hovering();
+        self.step_odometers();
         self.lay_skids();
         self.raise_light_walls();
+        let noise = (self.fx.remaster && self.race.world.wet && self.fx.puddles > 0.0).then(crate::procgen::road::PuddleNoise::current);
         let cars: Vec<_> = self
             .race
             .racers
@@ -1094,12 +1336,39 @@ impl Session {
                 let radius = radius * r.car.p.scale;
                 let v = self.race.view_pose(i);
                 let ground = |w| v.pos + v.rot * Self::wheel_at(&r.car.p, v.wheel_ext[w], w, radius).1;
-                (&r.car, v, [ground(2), ground(3)])
+                let ground = [ground(0), ground(1), ground(2), ground(3)];
+                // REMASTER rain (#656): how much each wheel stands in a puddle drawn on the wet road (the front wheels' spray);
+                // nothing is computed in a dry race or in Classic
+                let mut puddle = [0.0; 4];
+                if let Some(k) = &noise {
+                    let mut hint = None;
+                    for (w, out) in puddle.iter_mut().enumerate() {
+                        if let Some((_, ny)) = r.car.wheel_ground[w].filter(|_| r.car.wheel_contact[w]) {
+                            let road = crate::procgen::road::road_at(&self.race.line, ground[w], &mut hint);
+                            *out = crate::procgen::road::puddle_at(k, self.fx.puddles, self.race.line.length, ground[w] * Vec3::new(1.0, 1.0, -1.0), ny, road);
+                        }
+                    }
+                }
+                (&r.car, v, ground, puddle)
             })
             .collect();
         let skip = self.hides_car().then_some(self.focus);
         self.fx.bubbles = self.underwater();
         self.fx.step(dt, &self.race.world, &cars, skip);
+    }
+
+    /// CLASSIC Glenz odometers (3.1 `0x4501fc`, once per drawn frame for every car): Δ = the drawn position
+    /// (`view_pose`, game space) minus the last one, odo ± √|Δ| signed by Δ · forward, wrapped by ±100 when
+    /// outside (-100, 100]. Per drawn frame as the original, so the streaks slide faster above 30 fps [O, #549:
+    /// the user's choice].
+    fn step_odometers(&mut self) {
+        let Session { race, odo, odo_last, .. } = self;
+        for (i, (o, last)) in odo.iter_mut().zip(odo_last.iter_mut()).enumerate().take(race.racers.len()) {
+            let v = race.view_pose(i);
+            if let Some(l) = last.replace(v.pos) {
+                *o = odometer_step(*o, v.pos - l, v.rot * Vec3::Z);
+            }
+        }
     }
 
     /// REMASTER grass trail (#158): a footprint per racer with a wheel on a grass or gravel
@@ -1112,7 +1381,9 @@ impl Session {
         let Session { race, trail, trail_last, .. } = self;
         let (step_m, step_s, tail_max) = (TRAIL_STEP_M.get(), TRAIL_STEP_S.get(), TRAIL_TAIL_MAX.get().max(0.0));
         for (i, (r, last)) in race.racers.iter().zip(trail_last.iter_mut()).enumerate() {
-            let on = r.car.wheel_mat.iter().flatten().any(|&m| race.world.materials.get(m).is_some_and(|m| matches!(m.contact_anim, 2 | 3)));
+            // REMASTER #560: a network car skips the car step, so its wheels' ground is looked up here
+            let mats = if r.net.is_some() { r.car.ground_mats(&race.world) } else { r.car.wheel_mat };
+            let on = mats.iter().flatten().any(|&m| race.world.materials.get(m).is_some_and(motor_sim::world::Material::soft));
             // #374: where the car is drawn
             let v = race.view_pose(i);
             let pos = v.pos * FLIP;
@@ -1132,10 +1403,64 @@ impl Session {
         }
     }
 
+    /// REMASTER rain (#201 phase 4) [design choice]: in a wet race every wheel in contact with a paved surface
+    /// (`Material::paved`) squeezes the water film: once it has moved `FILM_STEP_M` or `FILM_STEP_S` since its last stamp
+    /// it stamps the piece of road back to that one (a capsule `FILM_HALF` wide: `vel` x `tail` is the piece, so the
+    /// stamps join exactly); after `FILM_GAP_S` off wet road or in the air a track starts with a dot. Stamps older than
+    /// `FILM_REFILL` drop off. View space, as the grass trail. A dry race records none.
+    fn record_film(&mut self) {
+        let now = self.sim_secs;
+        let Session { race, film, film_last, .. } = self;
+        if race.world.wet {
+            let (step_m, step_s, gap, half) = (FILM_STEP_M.get().max(0.05), FILM_STEP_S.get().max(0.005), FILM_GAP_S.get(), FILM_HALF.get().max(0.01));
+            for (i, (r, last)) in race.racers.iter().zip(film_last.iter_mut()).enumerate() {
+                // REMASTER #560: a network car skips the car step, so its wheels' ground is looked up here
+                let net = r.net.is_some();
+                let mats = if net { r.car.ground_mats(&race.world) } else { r.car.wheel_mat };
+                let v = race.view_pose(i);
+                for (w, last) in last.iter_mut().enumerate() {
+                    let on = (net || r.car.wheel_contact[w]) && mats[w].and_then(|m| race.world.materials.get(m)).is_some_and(|m| m.paved);
+                    if !on {
+                        continue;
+                    }
+                    let at = wheel_contact_at(&r.car.p, &v, w);
+                    // #736: the road under cover is dry: no tyre track in a film that is not there
+                    if crate::fx::wet_road_open(&race.world, at) <= 0.0 {
+                        continue;
+                    }
+                    let pos = at * FLIP;
+                    let joined = last.1.is_finite() && now - last.1 <= gap && now >= last.1;
+                    if joined && pos.distance(last.0) < step_m && now - last.1 < step_s {
+                        continue;
+                    }
+                    let tail = if joined { now - last.1 } else { 0.0 };
+                    let vel = if tail > 0.0 { (pos - last.0) / tail } else { Vec3::ZERO };
+                    *last = (pos, now);
+                    film.push_back(TrailStamp { pos: [pos.x, pos.z], fwd: [0.0, 1.0], half: [half; 2], vel: [vel.x, vel.z], time: now, tail, _pad: [0.0; 2] });
+                }
+            }
+        }
+        while film.front().is_some_and(|t| t.time < now - FILM_REFILL.get()) {
+            film.pop_front();
+        }
+    }
+
+    /// The tyre tracks in the water film (headless checks, `--dump`): the stamps kept and the grass trail's footprints.
+    pub fn film_stamps(&self) -> (usize, usize) {
+        (self.film.len(), self.trail.len())
+    }
+
     /// Camera only, the race standing still (the game's F8 freeze): the chase eye keeps easing
-    /// and free look keeps orbiting [design choice].
+    /// and free look keeps working: the stick and the right-mouse drag turn it and it holds there
+    /// (`orbit_hold`) [design choice].
     pub fn step_camera(&mut self, dt: f32) {
         self.follow(dt);
+    }
+
+    /// Headless shots (`--orbit`): put the active-pause free look at `yaw` (round the car, + = its left side) and `tilt`
+    /// (+ = the eye higher) radians; the camera holds there while `orbit_hold` is set.
+    pub fn set_orbit(&mut self, yaw: f32, tilt: f32) {
+        (self.orbit, self.tilt) = (yaw, tilt);
     }
 
     /// DEBUG rewind: go back `dt` seconds of simulated time (to the nearest recorded step);
@@ -1162,7 +1487,14 @@ impl Session {
         for l in self.trail_last.iter_mut().filter(|l| l.1 > now) {
             l.1 = f32::NEG_INFINITY;
         }
+        while self.film.back().is_some_and(|t| t.time > now) {
+            self.film.pop_back();
+        }
+        self.film_last.iter_mut().flatten().for_each(|l| l.1 = f32::NEG_INFINITY);
+        self.grime.seek(now);
         self.clear_light_walls();
+        // a seek is no drive: the Glenz odometers measure again from where the cars are now
+        self.odo_last.fill(None);
         for (i, r) in self.race.racers.iter().enumerate() {
             let radius = self.wheels.get(i).map_or(0.35, |w| w.1).max(0.1) * r.car.p.scale;
             let k = self.spin_scale(radius);
@@ -1170,6 +1502,7 @@ impl Session {
                 *a = (*a + rate * k * moved) % std::f32::consts::TAU;
             }
         }
+        self.unspin_hovering();
         self.eye = None;
         self.follow(moved.abs().min(0.1));
         Some(moved as f64)
@@ -1185,6 +1518,8 @@ impl Session {
         self.skid_head.iter_mut().flatten().for_each(|h| *h = None);
         self.trail.clear();
         self.trail_last.iter_mut().for_each(|l| l.1 = f32::NEG_INFINITY);
+        self.film.clear();
+        self.film_last.iter_mut().flatten().for_each(|l| l.1 = f32::NEG_INFINITY);
         self.clear_light_walls();
         self.follow(1.0 / 60.0);
     }
@@ -1195,6 +1530,8 @@ impl Session {
             Some(t) => t.restart(&mut self.race),
             None => self.race.restart(),
         }
+        self.grime.clean();
+        self.lens.clean();
     }
 
     /// DEBUG (#60 phase 2): the run as a repro file: `setup` plus every recorded frame, with the
@@ -1209,17 +1546,27 @@ impl Session {
         }
         let (race_ms, best_lap_ms) = t.at_end(&mut self.race, |r| r.racers.iter().find(|x| x.human).map_or((None, None), |h| (h.progress.finished_ms, h.progress.best_lap_ms)));
         (header.race_ms, header.best_lap_ms) = (race_ms, best_lap_ms);
-        Ok(Recording { header, frames: t.frames().to_vec() })
+        Ok(Recording { header, frames: t.frames().to_vec(), solids: self.race.solids().to_vec() })
     }
 
     /// Tyre half-widths and radius per racer, from the loaded scene.
     pub fn set_wheels(&mut self, scene: &crate::scene::Scene) {
         self.fx.layers = scene.fx.clone();
+        self.fx.puddles = scene.puddles();
         self.tyre_layer = scene.tyre_layer;
         for (i, dst) in self.wheels.iter_mut().enumerate() {
             if let (Some(hw), Some(h)) = (scene.wheel_half_width.get(i), scene.wheel_hubs.get(i)) {
                 *dst = (*hw, h.1);
             }
+        }
+    }
+
+    /// `set_wheels` for one racer, from plain data: the tyre half-widths and the radius of its car as the scene holds
+    /// them (`Scene::wheel_half_width`, `Scene::wheel_hubs`). The menu drive's session (#571) is built on a worker
+    /// without the scene, and its one racer is car k of the menu scene, not car 0.
+    pub fn set_wheel(&mut self, racer: usize, half_width: [f32; 4], radius: f32) {
+        if let Some(w) = self.wheels.get_mut(racer) {
+            *w = (half_width, radius);
         }
     }
 
@@ -1280,6 +1627,11 @@ impl Session {
         // CHEAT ramlosa / h2o (0x44667a, #317): every ring is cleared every frame, so there are no marks
         if self.underwater() {
             self.skids.iter_mut().flatten().for_each(std::collections::VecDeque::clear);
+            self.skid_head.iter_mut().flatten().for_each(|h| *h = None);
+            return;
+        }
+        // CHEAT greatscott (#712): a hovering car marks nothing (the marks laid before stay)
+        if self.race.world.hover {
             self.skid_head.iter_mut().flatten().for_each(|h| *h = None);
             return;
         }
@@ -1471,20 +1823,41 @@ impl Session {
     fn place_eye(&mut self, off: Vec3, dt: f32) {
         let chase = matches!(self.cam, CamMode::Chase | CamMode::FarChase);
         let stick = if chase && !self.look_back { self.free_look.clamp(Vec2::NEG_ONE, Vec2::ONE) } else { Vec2::ZERO };
-        // the stick points the camera: up looks ahead (eye behind the car), down looks back
-        // (eye in front), right shows the car's left side; up to ORBIT_HOLD off straight up
-        // the eye stays behind
-        let target = if stick == Vec2::ZERO { 0.0 } else {
-            let a = stick.x.atan2(stick.y);
-            if a.abs() <= ORBIT_HOLD.get() { 0.0 } else { a }
-        };
-        let d = (target - self.orbit + PI).rem_euclid(TAU) - PI;
-        self.orbit = (self.orbit + d * (1.0 - (-ORBIT_RATE.get() * dt).exp()) + PI).rem_euclid(TAU) - PI;
-        let off = Quat::from_rotation_y(self.orbit) * off;
+        let drag = std::mem::take(&mut self.orbit_drag);
         let (origin, t) = (self.view_origin().0, self.tune_now());
         let look = match (self.cam, self.look_back) {
             (CamMode::FarChase, false) => t.far_look,
             _ => t.chase_look,
+        };
+        let hold = self.orbit_hold && chase && !self.look_back;
+        let off = if hold {
+            // design choice (Classic and Remaster alike): F8 active pause. The stick turns the camera (right = round to the car's
+            // left side, up = the eye lower, looking up at the car) and the camera stays where it is left; the right-mouse
+            // drag does the same per count (mouse up = stick up). Tilt is the eye's elevation above the look point, kept within its limits.
+            let turn = stick * (ORBIT_TURN_RATE.get() * dt) + Vec2::new(drag.x, -drag.y) * ORBIT_MOUSE.get();
+            self.orbit = (self.orbit + turn.x + PI).rem_euclid(TAU) - PI;
+            let v = off - look;
+            let h = Vec2::new(v.x, v.z).length();
+            let e0 = v.y.atan2(h);
+            let (lo, hi) = ((ORBIT_TILT_MIN.get() - e0).min(0.0), (ORBIT_TILT_MAX.get() - e0).max(0.0));
+            self.tilt = (self.tilt - turn.y).clamp(lo, hi);
+            let off = Quat::from_rotation_y(self.orbit) * off;
+            if self.tilt == 0.0 { off } else { tilted(off, look, self.tilt) }
+        } else {
+            // the stick points the camera: up looks ahead (eye behind the car), down looks back
+            // (eye in front), right shows the car's left side; up to ORBIT_HOLD off straight up
+            // the eye stays behind
+            let target = if stick == Vec2::ZERO { 0.0 } else {
+                let a = stick.x.atan2(stick.y);
+                if a.abs() <= ORBIT_HOLD.get() { 0.0 } else { a }
+            };
+            let k = 1.0 - (-ORBIT_RATE.get() * dt).exp();
+            let d = (target - self.orbit + PI).rem_euclid(TAU) - PI;
+            self.orbit = (self.orbit + d * k + PI).rem_euclid(TAU) - PI;
+            // a tilt left from active pause eases back with the yaw
+            self.tilt = if self.tilt.abs() < 1e-4 { 0.0 } else { self.tilt * (1.0 - k) };
+            let off = Quat::from_rotation_y(self.orbit) * off;
+            if self.tilt == 0.0 { off } else { tilted(off, look, self.tilt) }
         };
         self.cam_off = Some(pull_eye(&self.race.world, origin, off, look, &t, self.pull_in, &mut self.cam_dist, dt));
     }
@@ -1673,36 +2046,79 @@ impl Session {
     pub fn models_hiding(&self, hide: Option<usize>) -> Vec<(usize, Mat4)> {
         let mut out = Vec::new();
         // Knockout: eliminated cars are gone from the track
-        for (i, r) in self.race.racers.iter().enumerate().filter(|&(i, r)| Some(i) != hide && r.progress.eliminated_ms.is_none()) {
+        for (i, r) in self.race.racers.iter().enumerate().filter(|&(i, r)| Some(i) != hide && !r.absent()) {
             let car = &r.car;
             let (_, radius) = self.wheels[i];
             // #374: where the car is drawn (a remote car: its latest pose)
             let v = self.race.view_pose(i);
+            let at = out.len();
+            let hover = self.hover_of(i);
             if r.remote {
                 // a remote racer keeps its full-size parameters: shrunk as a recorded pose
                 let scale = self.race.car_scale.0;
                 out.push((i * CAR_MESHES, Self::body_model(&car.p, v.pos, v.rot, &v.wheel_ext, scale)));
-                out.extend(Self::wheel_models(&car.p, v.pos, v.rot, &v.wheel_ext, v.steer_smooth, self.spin[i], radius, i * CAR_MESHES, scale));
-                continue;
+                out.extend(Self::wheel_models(&car.p, v.pos, v.rot, &v.wheel_ext, v.steer_smooth, self.spin[i], radius, i * CAR_MESHES, scale, hover.map(|h| h.1)));
+            } else {
+                let hover_w = hover.map(|h| h.1.map(|hw| hw * car.p.scale));
+                out.push((i * CAR_MESHES, self.model_of(i)));
+                out.extend(Self::wheel_models(&car.p, v.pos, v.rot, &v.wheel_ext, v.steer_smooth, self.spin[i], radius * car.p.scale, i * CAR_MESHES, 1.0, hover_w));
             }
-            out.push((i * CAR_MESHES, self.model_of(i)));
-            out.extend(Self::wheel_models(&car.p, v.pos, v.rot, &v.wheel_ext, v.steer_smooth, self.spin[i], radius * car.p.scale, i * CAR_MESHES, 1.0));
+            if let Some((lift, _)) = hover {
+                Self::lift(&mut out[at..], v.rot, lift);
+            }
         }
         out
     }
 
+    /// CHEAT greatscott (#712, our design): how high car `slot` floats above where it rides (`HOVER_LIFT` and the
+    /// bob on the race clock, which stands still while the race is paused) and its tyre half-widths; None while the
+    /// cars don't hover (`Race::hover`).
+    fn hover_of(&self, slot: usize) -> Option<(f32, [f32; 4])> {
+        if !self.race.world.hover {
+            return None;
+        }
+        let t = (self.race.clock_ms * 1e-3) as f32 - self.race.countdown;
+        // a golden-angle phase per car: the field doesn't float in step
+        let bob = (std::f32::consts::TAU * HOVER_BOB_HZ.get() * t + slot as f32 * 2.399).sin();
+        let lift = (HOVER_LIFT.get() + HOVER_BOB.get() * bob) * self.race.car_scale.0;
+        Some((lift, self.wheels.get(slot).map_or([0.12; 4], |w| w.0)))
+    }
+
+    /// CHEAT greatscott: the meshes `models` moved up the car's own axis (`rot`, game space) by `lift`.
+    fn lift(models: &mut [(usize, Mat4)], rot: Mat3, lift: f32) {
+        let up = Mat4::from_translation(rot * Vec3::Y * lift * FLIP);
+        models.iter_mut().for_each(|(_, m)| *m = up * *m);
+    }
+
+    /// CHEAT greatscott: a folded wheel does not roll, so the wheel spins (and the calipers' turn back, shader
+    /// `unspin`, and the spin blur) are 0 while the cars hover.
+    fn unspin_hovering(&mut self) {
+        if self.race.world.hover {
+            self.spin.iter_mut().for_each(|s| *s = [0.0; 2]);
+        }
+    }
+
     /// The four wheel meshes after the body at `base` (mesh index, model matrix): in the physics
     /// frame (not the body's ride-height-adjusted one). `radius` is the tyre's at `p.scale`.
+    /// CHEAT greatscott (#712): `hover` (the tyre half-widths at `p.scale`) folds every wheel flat, its outer face down.
     #[allow(clippy::too_many_arguments)]
-    fn wheel_models(p: &motor_sim::car::CarParams, pos: Vec3, rot: Mat3, ext: &[f32; 4], steer_smooth: f32, spin: [f32; 2], radius: f32, base: usize, scale: f32) -> Vec<(usize, Mat4)> {
+    fn wheel_models(p: &motor_sim::car::CarParams, pos: Vec3, rot: Mat3, ext: &[f32; 4], steer_smooth: f32, spin: [f32; 2], radius: f32, base: usize, scale: f32, hover: Option<[f32; 4]>) -> Vec<(usize, Mat4)> {
         let frame = Self::physics_frame(p, pos, rot, ext, scale);
         let steer = steer_smooth * WHEEL_STEER.get();
         (0..4)
             .map(|w| {
-                let (centre, _) = Self::wheel_at(p, ext[w], w, radius);
+                let (centre, contact) = Self::wheel_at(p, ext[w], w, radius);
                 // front wheels (FL, FR) steer; all roll about the axle (view x), forward = -z
                 let yaw = if w < 2 { -steer } else { 0.0 };
-                let m = frame * Mat4::from_translation(centre * FLIP) * Mat4::from_rotation_y(yaw) * Mat4::from_rotation_x(-spin[w / 2]);
+                let m = if let Some(hw) = hover {
+                    // CHEAT greatscott [design choice]: turned a quarter about the car's forward axis (a left wheel's outer
+                    // face, -x, to -y; a right one's +x), the flat disc on the ground point moved in under the car
+                    let side = p.wheels[w].x.signum();
+                    let centre = contact + Vec3::new(-side * HOVER_TUCK.get() * radius, hw[w] + HOVER_WHEEL_RISE.get() * p.scale, 0.0);
+                    frame * Mat4::from_translation(centre * FLIP) * Mat4::from_rotation_y(yaw) * Mat4::from_rotation_z(-side * std::f32::consts::FRAC_PI_2)
+                } else {
+                    frame * Mat4::from_translation(centre * FLIP) * Mat4::from_rotation_y(yaw) * Mat4::from_rotation_x(-spin[w / 2])
+                };
                 (base + 1 + w, Self::sized(m, p.scale))
             })
             .collect()
@@ -1713,32 +2129,132 @@ impl Session {
     pub fn ghost_models(&self, slot: usize, pose: &motor_sim::replay::GhostPose) -> Vec<(usize, Mat4)> {
         // recorded poses are full-size: the full-size parameters, shrunk about the ground [I: a
         // ghost recorded with the cheat on sits low]
-        Self::pose_models(&self.race.racers[slot].car.p.scaled(1.0, 1.0), slot, self.wheels[slot].1, pose, self.race.car_scale.0)
+        let mut out = Self::pose_models(&self.race.racers[slot].car.p.scaled(1.0, 1.0), slot, self.wheels[slot].1, pose, self.race.car_scale.0, self.hover_of(slot).map(|h| h.1));
+        // CHEAT greatscott (#712): the Time Attack ghost hovers with the cars
+        if let Some((lift, _)) = self.hover_of(slot) {
+            Self::lift(&mut out, pose.rot, lift);
+        }
+        out
     }
 
     /// Body and wheels of the car whose meshes start at car slot `slot` (parameters `p`, wheel radius
     /// `radius`) at `pose`, laid out as `models` does. Ghost mode draws the recorded cars with it;
     /// their slots lie past the racers (the scene loads their meshes after the grid's).
-    pub fn pose_models(p: &motor_sim::car::CarParams, slot: usize, radius: f32, pose: &motor_sim::replay::GhostPose, scale: f32) -> Vec<(usize, Mat4)> {
+    /// CHEAT greatscott: `hover` folds the wheels (`wheel_models`; the caller lifts the car).
+    pub fn pose_models(p: &motor_sim::car::CarParams, slot: usize, radius: f32, pose: &motor_sim::replay::GhostPose, scale: f32, hover: Option<[f32; 4]>) -> Vec<(usize, Mat4)> {
         let body = Self::body_model(p, pose.pos, pose.rot, &pose.wheel_ext, scale);
         let spin = [(pose.roll / radius.max(0.1)) % std::f32::consts::TAU; 2];
         let mut out = vec![(slot * CAR_MESHES, body)];
-        out.extend(Self::wheel_models(p, pose.pos, pose.rot, &pose.wheel_ext, pose.steer_smooth, spin, radius, slot * CAR_MESHES, scale));
+        out.extend(Self::wheel_models(p, pose.pos, pose.rot, &pose.wheel_ext, pose.steer_smooth, spin, radius, slot * CAR_MESHES, scale, hover));
         out
     }
 
-    /// (mesh index, model matrix) for every scene object (`Scene::props` order).
+    /// (mesh index, model matrix) for every scene object (`Scene::props` order), then (REMASTER #757) the parts of the
+    /// rigged models that replace some of them (`prop_rig_hosts` order; the renderer draws either those objects or
+    /// their parts, `scene::PropSwap`), posed by their clips at the flight state (`prop_models::flight_clips`).
     pub fn prop_models(&self) -> Vec<(usize, Mat4)> {
+        let props = &self.race.props.props;
+        let mut out: Vec<(usize, Mat4)> = props.iter().map(|p| (p.mesh, Self::prop_model(p))).collect();
+        for r in self.prop_rig_poses() {
+            out.extend(r.parts.into_iter().enumerate().map(|(k, m)| (r.first + k, m)));
+        }
+        out
+    }
+
+    /// A scene object's model matrix (view space).
+    fn prop_model(p: &motor_sim::props::Prop) -> Mat4 {
         let s = Mat3::from_diagonal(FLIP);
-        self.race
-            .props
-            .props
-            .iter()
-            .map(|p| {
-                let q = &p.pose;
-                (p.mesh, Mat4::from_translation(q.pos * FLIP) * Mat4::from_mat3(s * q.rot * s))
+        Mat4::from_translation(p.pose.pos * FLIP) * Mat4::from_mat3(s * p.pose.rot * s)
+    }
+
+    /// REMASTER (#757): per rigged model that replaces a scene object (`prop_rig_hosts` order), its parts posed this
+    /// frame: the clips follow the flight state its motion gives (parked without one, `prop_models::flight_clips`).
+    fn prop_rig_poses(&self) -> Vec<RigPose> {
+        let race_props = &self.race.props;
+        let now = race_props.clock().0;
+        self.prop_rig_hosts()
+            .into_iter()
+            .map(|(host, first, rig)| {
+                let m = Self::prop_model(&race_props.props[host]);
+                let floor = race_props.motion_floor(host);
+                let clips = floor.map_or([("Tilt", 0.0), ("Gear", 0.0)], |floor| crate::prop_models::flight_clips(|t| race_props.pose_at(host, t).map(|p| p.pos), floor, now));
+                let parts = crate::prop_models::part_matrices(rig, &clips).into_iter().map(|part| m * part).collect();
+                RigPose { host, first, rig, parts, tilt: clips[0].1, floor }
             })
             .collect()
+    }
+
+    /// REMASTER (#757 phase 3) the VTOLs' jets (plume and nozzle glow per nacelle, `prop_models::jets`) as sprites drawn
+    /// with the sparks; none in Classic.
+    pub fn jet_sprites(&self) -> Vec<crate::fx::Sprite> {
+        if !self.fx.remaster {
+            return Vec::new();
+        }
+        let race_props = &self.race.props;
+        let now = race_props.clock().0;
+        let mut out = Vec::new();
+        for r in self.prop_rig_poses() {
+            let Some(floor) = r.floor else { continue };
+            let thrust = crate::prop_models::jet_thrust(|t| race_props.pose_at(r.host, t).map(|p| p.pos), floor, now, r.tilt);
+            let ground = floor + crate::prop_models::rig_floor(r.rig);
+            for j in crate::prop_models::jets(r.rig, &r.parts, thrust, ground, now, r.host as f32 * 0.71) {
+                let base = crate::fx::Sprite { pos: j.nozzle, half: [j.width * 0.5; 2], layer: 0.0, color: [1.0; 4], additive: true, mirror: false, lit: false, rot: 0.0, streak: None, ground: 0.0, pull: 0.0, side: 0.0, spray: false, drop: None, jet: None };
+                let jet = |axis| Some(crate::fx::JetSprite { axis, phase: j.phase, thrust: j.thrust });
+                out.push(crate::fx::Sprite { jet: jet(None), ..base });
+                if j.len > 1e-3 {
+                    out.push(crate::fx::Sprite { jet: jet(Some(j.axis * j.len)), ..base });
+                }
+            }
+        }
+        out
+    }
+
+    /// DEBUG (motorview `--dump`, #757 phase 3): per rigged model, its host scene object, position (game axes), Tilt share
+    /// and jet thrust, to aim shots at it.
+    pub fn rig_states(&self) -> Vec<String> {
+        let race_props = &self.race.props;
+        let now = race_props.clock().0;
+        self.prop_rig_poses()
+            .iter()
+            .map(|r| {
+                let p = race_props.props[r.host].pose.pos;
+                let thrust = r.floor.map_or(0.0, |floor| crate::prop_models::jet_thrust(|t| race_props.pose_at(r.host, t).map(|p| p.pos), floor, now, r.tilt));
+                format!("#{} {} ({:.1}, {:.1}, {:.1}) tilt {:.2} thrust {:.2}", r.host, r.rig, p.x, p.y, p.z, r.tilt, thrust)
+            })
+            .collect()
+    }
+
+    /// The particles' sprites (`fx::Effects::sprites`), then (REMASTER #757 phase 3) the VTOLs' jets (`jet_sprites`).
+    pub fn sprites(&self) -> Vec<crate::fx::Sprite> {
+        let mut out = self.fx.sprites();
+        out.extend(self.jet_sprites());
+        out
+    }
+
+    /// REMASTER (#757): per scene object a rigged model replaces (`Props::props` order): (its index, its model's first
+    /// part mesh, the rig). The scene appends the part meshes after the finish emblems, one set per replaced mesh in
+    /// `Props::meshes` order (`scene::load`).
+    fn prop_rig_hosts(&self) -> Vec<(usize, usize, &'static str)> {
+        let props = &self.race.props;
+        let mut first = props.meshes.len() + crate::scene::FINISH_EMBLEMS.len();
+        let sets: Vec<Option<(usize, &'static str)>> = props
+            .meshes
+            .iter()
+            .map(|m| {
+                m.rig.map(|rig| {
+                    let at = first;
+                    first += crate::prop_models::rig_part_count(rig);
+                    (at, rig)
+                })
+            })
+            .collect();
+        props.props.iter().enumerate().filter_map(|(i, p)| sets.get(p.mesh).copied().flatten().map(|(at, rig)| (i, at, rig))).collect()
+    }
+
+    /// Per entry of `prop_models` past the scene objects: the scene object it belongs to (REMASTER #757 parts take
+    /// their host's glow and tint).
+    fn prop_part_hosts(&self) -> Vec<usize> {
+        self.prop_rig_hosts().into_iter().flat_map(|(host, _, rig)| std::iter::repeat_n(host, crate::prop_models::rig_part_count(rig))).collect()
     }
 
     /// CLASSIC podium emblem (0x44b6e8, called from 0x45c4f7) [O]: once the player has
@@ -1748,26 +2264,61 @@ impl Session {
     /// before the last key; the motion ends centred 1.76 ahead of the eye. (mesh, model) as
     /// `prop_models`; the mesh follows the .lws ones (`scene::FINISH_EMBLEMS`).
     pub fn finish_emblem(&self, cam: &Camera) -> Option<(usize, Mat4)> {
+        self.finish_emblem_state(cam).map(|e| (e.prop, e.classic))
+    }
+
+    /// Whose finish the podium emblem shows: the player's car (the followed one without a player). The REMASTER callout
+    /// panels round it (#719) read the same car.
+    pub fn podium_slot(&self) -> usize {
+        self.race.racers.iter().position(|r| r.human).unwrap_or(self.focus)
+    }
+
+    /// The podium emblem of this moment (`finish_emblem`) with what the REMASTER hologram (#719) needs: the place, the
+    /// seconds since the finish and the hologram's rig: level with the world at the `finish.mot` rest point (no `.mot`
+    /// path or rotation in Remaster).
+    pub fn finish_emblem_state(&self, cam: &Camera) -> Option<crate::render::FinishEmblem> {
         let m = self.finish_motion.as_ref()?;
-        let slot = self.race.racers.iter().position(|r| r.human).unwrap_or(self.focus);
-        let at = self.race.racers[slot].progress.finished_ms?;
-        let place = self.race.standings().iter().position(|&s| s == slot).filter(|&p| p < 3)?;
+        let (place, secs) = match self.force_emblem {
+            Some((p, t)) => (p.min(2), t),
+            None => {
+                let slot = self.podium_slot();
+                let at = self.race.racers[slot].progress.finished_ms?;
+                let place = self.race.standings().iter().position(|&s| s == slot).filter(|&p| p < 3)?;
+                (place, ((self.race.clock_ms - at as f64) * 0.001) as f32)
+            }
+        };
         let fps = FINISH_FPS.get();
         let end = m.keys.last()?.frame / fps;
         // `.max(0.0)`: a typed FINISH_FPS that makes the motion shorter than 0.01 s must not make clamp panic
-        let t = (((self.race.clock_ms - at as f64) * 0.001) as f32).clamp(0.0, (end - 0.01).max(0.0));
+        let t = secs.clamp(0.0, (end - 0.01).max(0.0));
         let q = props::Pose::from_channels(&props::evaluate(m, t * fps, false));
         let (f, r) = (cam.forward(), cam.right());
         let cam_to_world = Mat4::from_cols(r.extend(0.0), r.cross(f).extend(0.0), (-f).extend(0.0), cam.pos.extend(1.0));
         let s = Mat3::from_diagonal(FLIP);
-        let model = cam_to_world * Mat4::from_translation(q.pos * FLIP) * Mat4::from_mat3(s * q.rot * s);
-        Some((self.race.props.meshes.len() + place, model))
+        let at = cam_to_world * Mat4::from_translation(q.pos * FLIP);
+        // REMASTER (#719, design choice): the hologram stands at the motion's rest point (its last key) from the start and
+        // spins in there; its frame is level with the world (x the camera's right flattened, y up, z towards the eye),
+        // the camera's own if that is degenerate
+        let rest = props::Pose::from_channels(&props::evaluate(m, (end - 0.01).max(0.0) * fps, false));
+        let flat = Vec3::new(r.x, 0.0, r.z).normalize_or_zero();
+        let (x, y) = if flat == Vec3::ZERO { (r, r.cross(f)) } else { (flat, Vec3::Y) };
+        let h = crate::holo_emblem::HOLO_EMBLEM_HEIGHT.get();
+        Some(crate::render::FinishEmblem {
+            place,
+            secs: secs.max(0.0),
+            prop: self.race.props.meshes.len() + place,
+            classic: at * Mat4::from_mat3(s * q.rot * s),
+            rig: Mat4::from_cols((x * h).extend(0.0), (y * h).extend(0.0), (x.cross(y) * h).extend(0.0), cam_to_world.transform_point3(rest.pos * FLIP).extend(1.0)),
+        })
     }
 
     /// Per scene object (as `prop_models`): its animated scale, which multiplies its halos'
     /// colour (0x4354fc) and leaves the mesh alone.
     pub fn prop_glows(&self) -> Vec<Vec3> {
-        self.race.props.props.iter().map(|p| p.pose.scale).collect()
+        let mut out: Vec<Vec3> = self.race.props.props.iter().map(|p| p.pose.scale).collect();
+        let parts: Vec<Vec3> = self.prop_part_hosts().into_iter().map(|h| out[h]).collect();
+        out.extend(parts);
+        out
     }
 
     /// Factor from `Car::wheel_spin` (rad/s of a 0.5 m wheel: 2 vz, 0x40ca90 has no radius) to the
@@ -1784,6 +2335,24 @@ impl Session {
     /// turns them.
     pub fn wheel_spins(&self) -> &[[f32; 2]] {
         &self.spin
+    }
+
+    /// Per car in grid-slot order: the front and rear wheels' turn per `WHEEL_BLUR_DT` (radians, from the
+    /// drawn roll rate; CLASSIC: `Car::wheel_spin` as is): `blur_level` gives the alloy's spin-blur level,
+    /// `wheel_disc_strength` the REMASTER spoke disc's opacity.
+    pub fn wheel_blurs(&self) -> Vec<[f32; 2]> {
+        let dt = WHEEL_BLUR_DT.get();
+        self.race
+            .racers
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let radius = self.wheels.get(i).map_or(0.35, |w| w.1).max(0.1) * r.car.p.scale;
+                // CHEAT greatscott (#712): a folded wheel does not roll
+                let k = if self.race.world.hover { 0.0 } else { self.spin_scale(radius) };
+                r.car.wheel_spin.map(|rate| (rate * k).abs() * dt)
+            })
+            .collect()
     }
 
     /// CLASSIC: per car in grid-slot order, the centreline's `sx sy sz` at its arc length, which the
@@ -1815,7 +2384,11 @@ impl Session {
             let (key, s) = line.project(pos, if moved < PROP_TINT_JUMP { c.hint } else { None });
             (c.at, c.hint, c.tint) = (Some(pos), Some(key), line.tint_at(s).to_array());
         }
-        cache.iter().map(|c| c.tint).collect()
+        let mut out: Vec<[f32; 3]> = cache.iter().map(|c| c.tint).collect();
+        drop(cache);
+        let parts: Vec<[f32; 3]> = self.prop_part_hosts().into_iter().map(|h| out[h]).collect();
+        out.extend(parts);
+        out
     }
 
     /// Per car in grid-slot order (car mesh index / `CAR_MESHES`): this frame's brake input,
@@ -1846,7 +2419,7 @@ impl Session {
     pub fn shadows_except(&self, skip: &[usize]) -> Vec<Vertex> {
         let skip: Vec<usize> = skip.iter().copied().chain(self.hidden_focus()).collect();
         let mut out = Vec::new();
-        for (i, (r, pts)) in self.race.racers.iter().zip(&self.shadow_points).enumerate().filter(|(i, (r, _))| !skip.contains(i) && r.progress.eliminated_ms.is_none()) {
+        for (i, (r, pts)) in self.race.racers.iter().zip(&self.shadow_points).enumerate().filter(|(i, (r, _))| !skip.contains(i) && !r.absent()) {
             let Some(pts) = pts else { continue };
             let scale = if r.remote { self.race.car_scale.0 } else { r.car.p.scale };
             let v = self.race.view_pose(i);
@@ -1893,6 +2466,11 @@ impl Session {
         (v.pos * FLIP + Vec3::Y * ride, Vec3::new(fwd.x, 0.0, fwd.z).normalize_or(Vec3::NEG_Z))
     }
 
+    /// CLASSIC Glenz odometer per racer (`Frame::car_odo`).
+    pub fn odometers(&self) -> &[f32] {
+        &self.odo
+    }
+
     /// Wheel radius of racer `slot` (from the scene; 0.35 until `set_wheels`).
     pub fn wheel_radius(&self, slot: usize) -> f32 {
         self.wheels.get(slot).map_or(0.35, |w| w.1)
@@ -1903,24 +2481,33 @@ impl Session {
     /// `detailed` the Remaster ones.
     pub fn frame_parts(&self, cam: &Camera, shadows: bool, skids: bool, detailed: bool) -> FrameParts {
         let mut props = self.prop_models();
-        // the followed car's podium emblem once it has finished (as in the game)
-        props.extend(self.finish_emblem(cam));
+        // the followed car's podium emblem once it has finished (as in the game); REMASTER draws it as the hologram
+        // (#719, `emblem`) and leaves this entry out
+        let emblem = self.finish_emblem_state(cam);
+        props.extend(emblem.map(|e| (e.prop, e.classic)));
         FrameParts {
             cars: self.models(),
             shadows: if shadows { self.shadows_except(&[]) } else { Vec::new() },
             skids: if skids { self.skid_marks(detailed) } else { Vec::new() },
             props,
+            emblem,
             glows: self.prop_glows(),
             brakes: self.car_brakes(),
             car_tints: self.car_tints(),
             prop_tints: self.prop_tints(),
             spins: self.wheel_spins().to_vec(),
+            odo: self.odometers().to_vec(),
+            blurs: self.wheel_blurs(),
             motion: self.car_motions(),
             trail: self.trail.iter().copied().collect(),
+            film: self.film.iter().copied().collect(),
+            grime: self.grime.values(),
+            fades: Vec::new(),
             sim_secs: self.sim_secs,
             hidden: self.hidden_bodies(None),
             ghost: Vec::new(),
-            sprites: self.fx.sprites(),
+            ghost_tint: Vec::new(),
+            sprites: self.sprites(),
             env_probe: Some(self.env_probe()),
             frost: None,
             // CLASSIC, CHEAT supercars / grem, ignition / uds: OBJ3 / OBJ2 cars on a black background (0x4392b4, 0x43957c, 0x443a99)
@@ -1929,6 +2516,102 @@ impl Session {
             underwater: self.wobble(),
             tron: self.tron(),
             light_walls: self.light_walls(),
+            cam_vel: self.cam_vel(),
+            lens: Vec::new(),
+            storm: self.storm_clock(),
+        }
+    }
+
+    /// REMASTER rain (#201 phase 7): the clock of this race's storm (`lightning.rs`): the seed from its track and the
+    /// player's car, the race clock with the countdown, and the forced strike. None in a dry race (light rain has a
+    /// rate of 0 in its weather look, so no strikes either).
+    pub fn storm_clock(&self) -> Option<crate::lightning::Clock> {
+        self.race.weather().wet().then(|| {
+            let car = self.race.racers.iter().find(|r| r.human).map_or(0, |r| r.car_id);
+            crate::lightning::Clock { seed: crate::lightning::seed_of(self.race.track, car), t: self.race.since_init_s(), force: self.lightning_force }
+        })
+    }
+
+    /// REMASTER rain (#201 phase 4b): the camera's velocity (view space) for a frame drawn with the clock pinned
+    /// (`Frame::cam_vel`): the followed car's for the views that ride with it, None for the fly-by and the trackside ones.
+    pub fn cam_vel(&self) -> Option<Vec3> {
+        let rides = matches!(self.cam, CamMode::Chase | CamMode::FarChase | CamMode::InCar | CamMode::Bumper) && !self.flying();
+        let r = self.race.racers.get(self.focus).filter(|_| rides)?;
+        Some(r.car.world_vel() * FLIP)
+    }
+
+    /// REMASTER rain (#641 phase 2): hand the session the probe source of the scene `s` (built here) and return it for the
+    /// GPU's probe bake, which shares it.
+    pub fn share_shelter(&mut self, s: &crate::scene::Scene) -> std::sync::Arc<crate::probes::BakeSource> {
+        let src = std::sync::Arc::new(crate::probes::BakeSource::new(s, &self.race.world));
+        self.shelter = Some(src.clone());
+        self.shelter_open = 1.0;
+        self.covers = s.covers.clone();
+        src
+    }
+
+    /// REMASTER Acoustics (#752): the drawn world the sound's probe casts its rays through (the rain shelter's source;
+    /// None before `share_shelter` or the loader set it).
+    pub fn acoustic_source(&self) -> Option<&crate::probes::BakeSource> {
+        self.shelter.as_deref()
+    }
+
+    /// REMASTER rain (#641, #649): how open the view-space point `p` is to the rain (0 covered .. 1 open): the cast of the
+    /// shelter source (1 without one), then the cover boxes (`fill::cover_rain`, the shaders' `cover_mix` on the CPU).
+    pub fn shelter_at(&self, p: Vec3) -> f32 {
+        let auto = self.shelter.as_ref().map_or(1.0, |s| s.shelter_at(p));
+        if self.covers.is_empty() {
+            return auto;
+        }
+        crate::procgen::fill::cover_rain(&self.covers, Vec3::new(p.x, p.y, -p.z), auto)
+    }
+
+    /// REMASTER rain (#641 phase 2): ease `shelter_open` towards the cast at the lens camera. The cast runs only in a wet
+    /// race for a camera that is a lens; any other case reads 1 (the open), so a dry race and the open road are untouched.
+    fn step_shelter(&mut self, dt: f32) {
+        let target = match &self.shelter {
+            Some(_) if self.race.world.wet && self.lens_camera() => self.shelter_at(self.base_camera().pos),
+            _ => 1.0,
+        };
+        let d = SHELTER_EASE * dt;
+        self.shelter_open += (target - self.shelter_open).clamp(-d, d);
+    }
+
+    /// REMASTER rain (#201 phase 6): the camera is a lens that gets wet: the chase, far chase, in-car and bumper views of
+    /// the followed car. Not the fly-by, the TV and goal cameras (a trackside shot is no lens in the rain) or the top-down
+    /// cheat view.
+    fn lens_camera(&self) -> bool {
+        matches!(self.cam, CamMode::Chase | CamMode::FarChase | CamMode::InCar | CamMode::Bumper) && !self.flying() && !self.top_down()
+    }
+
+    /// REMASTER rain (#201 phase 6): how much of another car's spray the camera sits in, 0..1: the strongest of the other
+    /// cars' spray cones at the camera (`grime::spray_cones`; the followed car's own spray falls behind the camera).
+    /// 0 in a dry race and for a camera that is no lens.
+    pub fn camera_spray(&self) -> f32 {
+        if !self.race.world.wet || !self.lens_camera() {
+            return 0.0;
+        }
+        let eye = self.base_camera().pos * FLIP;
+        crate::grime::spray_cones(&self.race).iter().filter(|k| k.car != self.focus).map(|k| k.strength_at_lens(eye)).fold(0.0, f32::max)
+    }
+
+    /// REMASTER rain (#201 phase 6): the lens's wetness for `Frame::lens`: the stepped value while the camera is a lens,
+    /// motorview's `--cam-wet` whatever it is.
+    pub fn lens_wet(&self) -> f32 {
+        match self.lens.force {
+            Some(f) => f,
+            None if self.lens_camera() => self.lens.wet,
+            None => 0.0,
+        }
+    }
+
+    /// REMASTER rain (#201 phase 6c): the drops on the lens for `Frame::lens`: while the camera is a lens, or whatever it is
+    /// with motorview's `--cam-wet`; none on a dry lens.
+    pub fn lens_drops(&self) -> Vec<crate::render::LensDrop> {
+        if self.lens.force.is_some() || self.lens_camera() {
+            self.lens.instances()
+        } else {
+            Vec::new()
         }
     }
 
@@ -1936,13 +2619,18 @@ impl Session {
     /// every press would move the car further ahead of the grid (#301, [design choice]: the
     /// original has no respawn key). Returns whether it respawned.
     pub fn respawn_focus(&mut self) -> bool {
-        if !self.race.started() {
+        self.respawn_slot(self.focus)
+    }
+
+    /// `respawn_focus` for any car: a network race respawns the own car whichever car is followed (#7).
+    pub fn respawn_slot(&mut self, slot: usize) -> bool {
+        if !self.race.started() || slot >= self.race.racers.len() {
             return false;
         }
         if let Some(t) = self.timeline.as_mut() {
-            t.note_respawn(self.focus);
+            t.note_respawn(slot);
         }
-        self.race.respawn(self.focus);
+        self.race.respawn(slot);
         true
     }
 
@@ -1999,20 +2687,34 @@ pub struct FrameParts {
     pub shadows: Vec<Vertex>,
     pub skids: Vec<Vertex>,
     pub props: Vec<(usize, Mat4)>,
+    /// the podium emblem (also in `props`, the CLASSIC `.myo`; REMASTER draws the hologram instead, #719)
+    pub emblem: Option<crate::render::FinishEmblem>,
     pub glows: Vec<Vec3>,
     pub brakes: Vec<f32>,
     /// CLASSIC centreline tint per racer / scene object (`Session::car_tints`, `prop_tints`); empty = 1.0
     pub car_tints: Vec<[f32; 3]>,
     pub prop_tints: Vec<[f32; 3]>,
     pub spins: Vec<[f32; 2]>,
+    /// CLASSIC Glenz odometer per racer (`Session::odometers`)
+    pub odo: Vec<f32>,
+    /// per racer the front and rear wheels' turn per `WHEEL_BLUR_DT` (`Session::wheel_blurs`)
+    pub blurs: Vec<[f32; 2]>,
     /// REMASTER grass: per racer, how it presses the blades
     pub motion: Vec<crate::render::CarMotion>,
     /// REMASTER grass trail: the footprints of the last `TRAIL_RELAX` seconds and the sim clock
     pub trail: Vec<TrailStamp>,
+    /// REMASTER rain (#201 phase 4): the tyre tracks in the water film of the last `FILM_REFILL` seconds
+    pub film: Vec<TrailStamp>,
+    /// REMASTER rain (#201 phases 5, 5b): per racer its wet paint, mud and bead run (`Session::grime`)
+    pub grime: Vec<[f32; 4]>,
+    /// #718 phase 2: per racer how far it is dithered away (0 solid, 1 gone; `net_fade`); empty = every car solid
+    pub fades: Vec<f32>,
     pub sim_secs: f32,
     pub hidden: Vec<(usize, Mat4)>,
     /// Time Attack ghost (`Session::ghost_models`)
     pub ghost: Vec<(usize, Mat4)>,
+    /// REMASTER (#578): the hologram colour of `ghost[k]` (rgb, w = its gain, #718); empty or w = 0 = the cyan at full gain
+    pub ghost_tint: Vec<[f32; 4]>,
     pub sprites: Vec<crate::fx::Sprite>,
     pub env_probe: Option<(Vec3, std::ops::Range<usize>)>,
     /// REMASTER: the scene blurred behind these cards (the Glass pause menu, #300)
@@ -2024,6 +2726,14 @@ pub struct FrameParts {
     pub tron: bool,
     /// CHEAT tribute to tron, REMASTER Neon grid (#320): `Session::light_walls`
     pub light_walls: Vec<Vertex>,
+    /// REMASTER rain (#201 phase 4b): `Session::cam_vel`
+    pub cam_vel: Option<Vec3>,
+    /// REMASTER rain (#201 phases 6, 6c): the drops on the lens, `Session::lens_drops`. Empty here: only the views that are
+    /// the followed car's camera set it (the race, motorview's main view and shots), not a menu car, a ghost window or a Cine
+    /// render.
+    pub lens: Vec<crate::render::LensDrop>,
+    /// REMASTER rain (#201 phase 7): `Session::storm_clock`
+    pub storm: Option<crate::lightning::Clock>,
 }
 
 impl FrameParts {
@@ -2031,16 +2741,23 @@ impl FrameParts {
         let mut f = crate::render::Frame::new(&self.cars, &self.shadows);
         f.skids = &self.skids;
         f.props = &self.props;
+        f.emblem = self.emblem;
         f.prop_glow = &self.glows;
         f.car_brake = &self.brakes;
         f.car_tint = &self.car_tints;
         f.prop_tint = &self.prop_tints;
         f.car_spin = &self.spins;
+        f.car_odo = &self.odo;
+        f.car_blur = &self.blurs;
         f.car_motion = &self.motion;
         f.trail = &self.trail;
+        f.film = &self.film;
+        f.car_grime = &self.grime;
+        f.car_fade = &self.fades;
         f.sim_time = self.sim_secs;
         f.light_cars = &self.hidden;
         f.ghost_cars = &self.ghost;
+        f.ghost_tint = &self.ghost_tint;
         f.sprites = &self.sprites;
         f.env_probe = self.env_probe.clone();
         f.frost = self.frost;
@@ -2049,13 +2766,69 @@ impl FrameParts {
         f.underwater = self.underwater;
         f.tron = self.tron;
         f.light_walls = &self.light_walls;
+        f.cam_vel = self.cam_vel;
+        f.lens = &self.lens;
+        f.storm = self.storm;
         f
+    }
+}
+
+/// #718 phase 2 (design choice): how far a weekly run's other player at `d` metres (from the followed car or the camera,
+/// the nearer) is dithered away: `NET_FADE_MAX` up to `NET_FADE_NEAR`, smoothly back to 0 at `NET_FADE_FAR`.
+pub fn net_fade(d: f32) -> f32 {
+    let (near, far) = (NET_FADE_NEAR.get().max(0.0), NET_FADE_FAR.get());
+    let t = ((d - near) / (far - near).max(1e-3)).clamp(0.0, 1.0);
+    (1.0 - t * t * (3.0 - 2.0 * t)) * NET_FADE_MAX.get().clamp(0.0, 1.0)
+}
+
+/// CLASSIC Glenz: one drawn frame's odometer step (3.1 `0x4501fc`): `d` the move since the last frame, `fwd` the
+/// car's forward axis; odo ± √|d| (the fourth root of |d|², signed by d · fwd), then wrapped by ±100 when outside
+/// (-100, 100].
+pub fn odometer_step(odo: f32, d: Vec3, fwd: Vec3) -> f32 {
+    let step = d.length().sqrt();
+    let o = if d.dot(fwd) < 0.0 { odo - step } else { odo + step };
+    if o > 100.0 {
+        o - 100.0
+    } else if o <= -100.0 {
+        o + 100.0
+    } else {
+        o
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use motor_sim::AiStyle;
+
+    /// #549 CLASSIC Glenz odometer (3.1 0x4501fc): ± √|move| by the direction, wrapped into (-100, 100]
+    #[test]
+    fn odometer_steps_and_wraps() {
+        let (fwd, d) = (Vec3::Z, Vec3::new(0.0, 0.0, 4.0));
+        assert_eq!((odometer_step(0.0, d, fwd), odometer_step(0.0, -d, fwd)), (2.0, -2.0));
+        assert_eq!(odometer_step(99.0, d, fwd), 1.0);
+        assert_eq!(odometer_step(-99.0, -d, fwd), -1.0);
+        assert_eq!(odometer_step(-98.0, -d, fwd), 0.0);
+        assert_eq!(odometer_step(98.0, d, fwd), 100.0);
+    }
+
+    /// #718 phase 2: the most fade up to NET_FADE_NEAR, none from NET_FADE_FAR, falling in between
+    #[test]
+    fn net_fade_ramps_down() {
+        let (near, far, max) = (NET_FADE_NEAR.get(), NET_FADE_FAR.get(), NET_FADE_MAX.get());
+        assert_eq!((net_fade(0.0), net_fade(near), net_fade(far), net_fade(far + 5.0)), (max, max, 0.0, 0.0));
+        let mid = net_fade((near + far) / 2.0);
+        assert!((mid - max / 2.0).abs() < 1e-5 && net_fade(near + 1.0) > mid && mid > net_fade(far - 1.0));
+    }
+
+    /// CLASSIC 0x40ca90: level steps at a turn of 0.8/3, 1.6/3 and 0.8 rad per step, either way round.
+    #[test]
+    fn wheel_blur_level_steps() {
+        let dt = 1.0 / 30.0;
+        let at = |turn: f32| wheel_blur_level(turn / dt, dt);
+        assert_eq!([at(0.0), at(0.26), at(0.27), at(0.53), at(0.54), at(0.79), at(0.81), at(5.0)], [0, 0, 1, 1, 2, 2, 3, 3]);
+        assert_eq!(wheel_blur_level(-0.6 / dt, dt), 2);
+    }
 
     /// Steady driving settles on the target spot (height = local height, pitch term 3 * forward.y);
     /// a turn lags and then catches up; k is clamped at both ends of the frame rate.
@@ -2297,7 +3070,7 @@ mod tests {
             let player = cars.len() - 1;
             let mut s = Session::new(&root, 2, &cars, Some(player), Difficulty::Medium).unwrap();
             let row = AiRow::Difficulty(Difficulty::Medium);
-            s.setup = Some(Header { track: 2, laps: s.race.laps, catchup: true, rules: Rules::Normal, manual: false, row, player: Some(player), cars: cars.clone(), track_name: "Test".into(), nick: String::new(), car_name: String::new(), drivers: Vec::new(), tick_hz: None, race_ms: None, best_lap_ms: None });
+            s.setup = Some(Header { track: 2, laps: s.race.laps, catchup: true, rules: Rules::Normal, manual: false, row, ai_style: AiStyle::Classic, weather: motor_sim::Weather::Dry, shelter: true, player: Some(player), cars: cars.clone(), track_name: "Test".into(), nick: String::new(), car_name: String::new(), drivers: Vec::new(), tick_hz: None, race_ms: None, best_lap_ms: None });
             s.race.set_fixed_tick(tick);
             s.record_timeline();
             // (seconds since the race load, countdown, the drawn poses) at every frame's end; the fly-by is not skipped
@@ -2359,6 +3132,9 @@ mod tests {
             rules: Rules::Normal,
             manual: false,
             row: AiRow::Difficulty(Difficulty::Medium),
+            ai_style: AiStyle::Classic,
+            weather: motor_sim::Weather::Dry,
+            shelter: true,
             player: Some(player),
             cars: cars.clone(),
             track_name: "Test".into(),
@@ -2424,6 +3200,9 @@ mod tests {
             rules: Rules::Normal,
             manual: false,
             row: AiRow::Difficulty(Difficulty::Medium),
+            ai_style: AiStyle::Classic,
+            weather: motor_sim::Weather::Dry,
+            shelter: true,
             player: Some(player),
             cars: cars.clone(),
             track_name: "Test".into(),
@@ -2491,6 +3270,166 @@ mod tests {
             s.step(dt, Input::default());
         }
         check(&s);
+    }
+
+    /// REMASTER rain (#201 phases 4, 4b): a wet race records tyre-film stamps within `FILM_REFILL` of the clock, in time
+    /// order, most of them joined to the wheel's last one, and throws spray (mist and drops) in Remaster only, the drops
+    /// low over the road; a dry race does neither (needs the install).
+    #[test]
+    fn wet_race_stamps_the_film_and_throws_spray() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../installed_game");
+        if !root.exists() {
+            return;
+        }
+        let cars = lineup(2);
+        let run = |weather: motor_sim::session::Weather, remaster: bool| {
+            let mut s = Session::new(&root, 2, &cars, Some(cars.len() - 1), Difficulty::Medium).unwrap();
+            s.race.set_weather(weather);
+            s.race.autopilot = true;
+            s.fx.remaster = remaster;
+            // the highest drop over the road under it, all race long
+            let mut top = 0.0f32;
+            for _ in 0..1500 {
+                s.step(1.0 / 60.0, Input::default());
+                top = s.fx.drop_heights().into_iter().fold(top, f32::max);
+            }
+            (s, top)
+        };
+        let (wet, top) = run(motor_sim::session::Weather::Rain, true);
+        let now = wet.sim_secs;
+        assert!(wet.film.len() > 100, "{} film stamps", wet.film.len());
+        assert!(wet.film.iter().all(|t| t.time >= now - FILM_REFILL.get() && t.time <= now), "stamps outside the refill window");
+        assert!(wet.film.iter().zip(wet.film.iter().skip(1)).all(|(a, b)| a.time <= b.time), "stamps out of order");
+        let joined = wet.film.iter().filter(|t| t.tail > 0.0).count();
+        assert!(joined * 10 > wet.film.len() * 9, "{joined} of {} stamps joined", wet.film.len());
+        assert!(wet.fx.spawned[3] > 0, "no spray mist");
+        assert!(wet.fx.spawned[4] > wet.fx.spawned[3], "fewer drops than mist puffs: {:?}", wet.fx.spawned);
+        // #642: no white tyre smoke on the wet road (the smoke ring also holds dirt, so only the road's share is gone)
+        assert_eq!(wet.fx.spawned[0], 0, "tyre smoke in a wet Remaster race: {:?}", wet.fx.spawned);
+        // the fan stays below the wheel tops
+        assert!(top > 0.1 && top < 0.5, "the highest drop {top:.2} m up");
+        let (classic, _) = run(motor_sim::session::Weather::Rain, false);
+        assert_eq!(classic.fx.spawned[3..], [0, 0], "spray in Classic");
+        let (dry, _) = run(motor_sim::session::Weather::Dry, true);
+        assert!(dry.film.is_empty());
+        assert_eq!(dry.fx.spawned[3..], [0, 0]);
+    }
+
+    /// REMASTER rain (#201 phase 5): a wet race starts with wet paint and the cars behind others gather mud from their
+    /// spray; a dry race keeps every car clean and dry; a restart cleans the cars
+    #[test]
+    fn wet_race_wets_and_dirties_the_cars() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../installed_game");
+        if !root.exists() {
+            return;
+        }
+        let cars = lineup(2);
+        let run = |weather: motor_sim::session::Weather| {
+            let mut s = Session::new(&root, 2, &cars, Some(cars.len() - 1), Difficulty::Medium).unwrap();
+            s.race.set_weather(weather);
+            s.race.autopilot = true;
+            for _ in 0..1800 {
+                s.step(1.0 / 60.0, Input::default());
+            }
+            s
+        };
+        let mut wet = run(motor_sim::session::Weather::Rain);
+        let g = wet.grime.values();
+        assert_eq!(g.len(), wet.race.racers.len());
+        assert!(g.iter().all(|v| v[0] == 1.0), "heavy rain: every car fully wet {g:?}");
+        assert!(g.iter().any(|v| v[3] > 0.0 && v[2] > 0.0), "no car's beads ran back in 30 s {g:?}");
+        assert!(g.iter().all(|v| (0.0..4096.0).contains(&v[2])));
+        assert!(g.iter().any(|v| v[1] > 0.01), "no car gathered mud in 30 s {g:?}");
+        assert!(g.iter().all(|v| v[1] <= 1.0));
+        wet.restart();
+        assert!(wet.grime.values().is_empty(), "a restart cleans the cars");
+        let light = run(motor_sim::session::Weather::LightRain);
+        assert!(light.grime.values().iter().all(|v| v[0] < 1.0 && v[0] > 0.0), "light rain: less wet");
+        let dry = run(motor_sim::session::Weather::Dry);
+        assert!(dry.grime.values().iter().all(|v| v[..2] == [0.0, 0.0]), "a dry race stays clean and dry");
+    }
+
+    /// #201 phase 7: a wet race has a storm clock (the seed of its track and car, the race clock with the countdown, the forced
+    /// strike), a dry one has none; two races of one track and car share the seed, so a replay hears the same strikes
+    #[test]
+    fn storm_clock_is_for_wet_races_only() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../installed_game");
+        if !root.exists() {
+            return;
+        }
+        let cars = lineup(2);
+        let make = |weather: motor_sim::session::Weather| {
+            let mut s = Session::new(&root, 2, &cars, Some(cars.len() - 1), Difficulty::Medium).unwrap();
+            s.race.set_weather(weather);
+            s.lightning_force = Some(12.5);
+            s
+        };
+        let dry = make(motor_sim::session::Weather::Dry);
+        assert!(dry.storm_clock().is_none() && dry.frame_parts(&dry.camera(), false, false, false).storm.is_none());
+        let (mut a, b) = (make(motor_sim::session::Weather::Rain), make(motor_sim::session::Weather::LightRain));
+        let c0 = a.storm_clock().expect("a wet race has a storm clock");
+        assert_eq!((c0.force, c0.seed), (Some(12.5), b.storm_clock().unwrap().seed));
+        assert_eq!(c0.seed, make(motor_sim::session::Weather::Rain).storm_clock().unwrap().seed);
+        // the clock is the race's with its countdown, so it runs on while the grid waits
+        for _ in 0..120 {
+            a.step(1.0 / 60.0, Input::default());
+        }
+        let c1 = a.storm_clock().unwrap();
+        assert!(c1.t > c0.t + 1.9 && c1.t < c0.t + 2.1, "{} -> {}", c0.t, c1.t);
+        assert_eq!(c1.t, a.race.since_init_s());
+    }
+
+    /// REMASTER rain (#201 phase 6): the camera of the last grid slot (autopilot) gets wetter than the rain's floor in the
+    /// spray of the cars ahead, never drier than it, and a dry race keeps the lens dry; the TV camera and `--cam-wet` follow
+    /// their own rules (needs the install)
+    #[test]
+    fn wet_race_wets_the_lens_in_spray() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../installed_game");
+        if !root.exists() {
+            return;
+        }
+        let cars = lineup(2);
+        let run = |weather: motor_sim::session::Weather| {
+            let mut s = Session::new(&root, 2, &cars, Some(cars.len() - 1), Difficulty::Medium).unwrap();
+            s.race.set_weather(weather);
+            s.race.autopilot = true;
+            let (mut top, mut spray, mut least) = (0.0f32, 0.0f32, 1.0f32);
+            for i in 0..2400 {
+                s.step(1.0 / 60.0, Input::default());
+                top = top.max(s.lens.wet);
+                spray = spray.max(s.camera_spray());
+                if i > 120 {
+                    least = least.min(s.lens.wet);
+                }
+            }
+            (s, top, spray, least)
+        };
+        let (mut wet, top, spray, least) = run(motor_sim::session::Weather::Rain);
+        let floor = crate::grime::Lens::floor(wet.cam, motor_sim::session::Weather::Rain);
+        assert!(spray > 0.1, "the camera never sat in another car's spray ({spray:.2})");
+        assert!(top > floor + 0.1, "the lens never got wet in 40 s of a pack ({top:.2}, floor {floor:.2})");
+        assert!(least >= floor - 1e-6, "the lens dried under the rain's floor ({least:.3} < {floor:.3})");
+        assert_eq!(wet.lens_wet(), wet.lens.wet);
+        // #201 phase 6c: the rain keeps drops on it
+        assert!(wet.lens_drops().len() > 20, "{} drops on a wet lens", wet.lens_drops().len());
+        // the TV camera, the goal camera and the fly-by are no lens
+        for cam in [CamMode::Tv, CamMode::Goal] {
+            wet.cam = cam;
+            assert_eq!(wet.lens_wet(), 0.0, "{cam:?}");
+            assert_eq!(wet.camera_spray(), 0.0, "{cam:?}");
+            assert!(wet.lens_drops().is_empty(), "{cam:?}");
+        }
+        // motorview's --cam-wet wins over the camera
+        wet.lens.force = Some(0.7);
+        assert_eq!(wet.lens_wet(), 0.7);
+        assert!(!wet.lens_drops().is_empty());
+        wet.restart();
+        assert_eq!(wet.lens.wet, 0.0, "a restart dries the lens");
+        assert!(wet.lens_drops().is_empty(), "a restart wipes the drops");
+        let (mut dry, top, spray, _) = run(motor_sim::session::Weather::Dry);
+        assert_eq!((top, spray, dry.lens_wet()), (0.0, 0.0, 0.0), "a dry race has a dry lens");
+        dry.cam = CamMode::Chase;
+        assert!(dry.lens_drops().is_empty(), "a dry race has no drops");
     }
 
     /// CHEAT tribute to tron (#320 phase 3): a wall point every LIGHT_WALL_STEP_M (or _S), none older than
@@ -2571,5 +3510,59 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// #674 phase 3: the object boxes taken from the race's props (`fill::object_infos`) are the boxes the scene lists for
+    /// the editor (`fill::objects`), so the solid of an object matches its outline. Needs the install.
+    #[test]
+    fn object_infos_match_the_scene_objects() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../installed_game");
+        if !root.exists() {
+            return;
+        }
+        let mut compared = 0;
+        for track in [8, 3] {
+            let s = Session::new(&root, track, &[1, 2], Some(1), Difficulty::Medium).unwrap();
+            let scene = crate::scene::load(&root, track, &[1], &[]).unwrap();
+            let (want, got) = (crate::procgen::fill::objects(&scene), crate::procgen::fill::object_infos(&s.race.props.meshes));
+            assert_eq!(want.iter().map(|o| &o.name).collect::<Vec<_>>(), got.iter().map(|o| &o.name).collect::<Vec<_>>(), "track {track}");
+            for (a, b) in want.iter().zip(&got) {
+                assert!(a.lo.distance(b.lo) < 1e-3 && a.hi.distance(b.hi) < 1e-3, "track {track} {}: {a:?} {b:?}", a.name);
+                compared += 1;
+            }
+        }
+        assert!(compared > 0, "no scene objects on tracks 8 and 3");
+    }
+
+    /// #674 phase 3: a solid block planted where a dry run's AI car is at T stops that car (Classic AI ignores props), and
+    /// a block without the word does nothing. Needs the install.
+    #[test]
+    fn a_solid_block_stops_a_car_and_a_plain_one_does_not() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../installed_game");
+        if !root.exists() {
+            return;
+        }
+        let new = || Session::new(&root, 2, &[1, 2, 3, 4], Some(3), Difficulty::Medium).unwrap();
+        let mut dry = new();
+        for _ in 0..1500 {
+            dry.step(1.0 / 60.0, Input::default());
+        }
+        let at = dry.race.racers[0].car.pos;
+        let run = |word: &str| {
+            let text = format!("Piece block Texture A Centre {} {} {} Size 6 4 6 Yaw 0 {word}\n", at.x, at.y - 1.0, at.z);
+            let mut s = new();
+            s.race.set_solids(crate::procgen::fill::solids(&crate::procgen::fill::from_text(&text).0, &[]));
+            let mut hit = false;
+            for _ in 0..1800 {
+                s.step(1.0 / 60.0, Input::default());
+                hit |= s.race.racers.iter().any(|r| r.car.bump.is_some_and(|b| b.id == motor_sim::solids::BUMP_ID));
+            }
+            (hit, s.race.racers[0].car.pos)
+        };
+        let (hit, stopped) = run("Solid");
+        assert!(hit, "no car met the block");
+        let (plain_hit, through) = run("");
+        assert!(!plain_hit, "a block without Solid was hit");
+        assert!(stopped.distance(through) > 5.0, "the solid block changed nothing: {stopped} {through}");
     }
 }

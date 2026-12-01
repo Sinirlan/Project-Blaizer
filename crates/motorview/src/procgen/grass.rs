@@ -251,9 +251,10 @@ pub fn track_bodies(fill: &super::fill::FillFile, world_textures: &[String]) -> 
     }
 }
 
-/// What `build` reads besides the world, which stays: the bodies and the fill triangles they grow on (as bytes). The World
-/// Editor rebuilds the grass (~0.5 s on a whole track) only when this changed, not on every fill edit.
-pub fn input_key(bodies: &[Body], s: &Scene, fill: &[Vertex]) -> (Vec<Body>, Vec<u8>) {
+/// What `build` (and `Mesh::cut`) read besides the world, which stays: the bodies, the fill triangles they grow on (as
+/// bytes) and the hide boxes (#699). The World Editor rebuilds the grass (~0.5 s on a whole track) only when this changed,
+/// not on every fill edit.
+pub fn input_key(bodies: &[Body], s: &Scene, fill: &[Vertex]) -> (Vec<Body>, Vec<u8>, Vec<super::fill::HideBox>) {
     let bodies = &bodies[..bodies.len().min(MAX_BODIES)];
     let mut layers: Vec<f32> = Vec::new();
     for b in bodies {
@@ -262,8 +263,8 @@ pub fn input_key(bodies: &[Body], s: &Scene, fill: &[Vertex]) -> (Vec<Body>, Vec
     }
     layers.sort_by(f32::total_cmp);
     layers.dedup();
-    let tris = fill.as_chunks::<3>().0.iter().filter(|v| layers.contains(&v[0].layer) && v[0].normal[1] > UP_MIN);
-    (bodies.to_vec(), tris.flat_map(|t| bytemuck::cast_slice::<Vertex, u8>(t).iter().copied()).collect())
+    let tris = fill.as_chunks::<3>().0.iter().filter(|v| layers.contains(&v[0].layer.round()) && v[0].normal[1] > UP_MIN);
+    (bodies.to_vec(), tris.flat_map(|t| bytemuck::cast_slice::<Vertex, u8>(t).iter().copied()).collect(), s.hide_boxes.clone())
 }
 
 /// What `build` makes of the bodies.
@@ -273,25 +274,88 @@ pub struct Mesh {
     /// outline at the vertex (capped at the body's `EdgeFade`; the shader's fallback when there
     /// is no `edge`), `env` = `GRASS_ENV` + body
     pub verts: Vec<Vertex>,
+    /// REMASTER light split (#444 phase 3): per vertex the shares of the corner it copies (`Scene::world_shares`, the
+    /// fill's; #691 phase B with its lift, `Scene::corner`); empty without a split
+    pub shares: Vec<crate::lightsplit::CopyLight>,
     /// the outline distance per pixel (`EdgeMap`), None without grass
     pub edge: Option<EdgeMap>,
     /// per body: `Params::packed`
     pub params: Vec<[[f32; 4]; ROWS]>,
     /// per body: its style's name and triangle count (`Scene::stats`)
     pub counts: Vec<(&'static str, usize)>,
+    /// #699: per `verts` triangle the world triangle it copies, `FILL_SRC` for a fill piece's
+    pub src: Vec<u32>,
+}
+
+/// `Mesh::src` of a triangle the fill's pieces grow (the fill copies the world re-baked already, #699 phase 1)
+pub const FILL_SRC: u32 = u32::MAX;
+
+/// REMASTER hide boxes (#699): the grass shells without a hide box's hidden objects, drawn with the world fill
+/// (`Mesh::cut`). [APPROX] it keeps the whole grass's edge map and smoothed normals: the grass around a hidden object
+/// does not fade out at its foot.
+#[derive(Clone, Default)]
+pub struct Cut {
+    pub verts: Vec<Vertex>,
+    /// as `Mesh::shares` (empty without a split)
+    pub shares: Vec<crate::lightsplit::CopyLight>,
+}
+
+impl Mesh {
+    /// The shells without the world triangles `Scene::fill_hide` of `s` hides, the corners a hidden lamp's pool reached
+    /// re-baked as `Scene::corner` gives them; None when the hide touches none of the grass (the whole mesh is drawn).
+    pub fn cut(&self, s: &Scene) -> Option<Cut> {
+        cut(&self.verts, &self.shares, &self.src, s)
+    }
+}
+
+/// `Mesh::cut` over a mesh's parts (`Scene::grass`, `grass_shares`, `grass_src`).
+pub fn cut(verts: &[Vertex], shares: &[crate::lightsplit::CopyLight], src: &[u32], s: &Scene) -> Option<Cut> {
+    let hidden = |t: u32| t != FILL_SRC && s.fill_hide.get(t as usize).copied().unwrap_or(false);
+    let baked = |t: u32| t != FILL_SRC && (0..3).any(|k| s.hide_bake.contains_key(&(t * 3 + k)));
+    if src.len() * 3 != verts.len() || !src.iter().any(|&t| hidden(t) || baked(t)) {
+        return None;
+    }
+    let split = shares.len() == verts.len();
+    let mut out = Cut::default();
+    for (i, &t) in src.iter().enumerate() {
+        if hidden(t) {
+            continue;
+        }
+        for k in 0..3 {
+            let mut v = verts[i * 3 + k];
+            let mut share = shares.get(i * 3 + k).copied();
+            if t != FILL_SRC && s.hide_bake.contains_key(&(t * 3 + k as u32)) {
+                let (c, b) = s.corner((t * 3) as usize + k);
+                v.color[..3].copy_from_slice(&c[..3]);
+                share = Some(b);
+            }
+            out.verts.push(v);
+            if split {
+                out.shares.extend(share);
+            }
+        }
+    }
+    Some(out)
 }
 
 /// Mesh the bodies against the world of `s`: the up-facing world triangles with the bodies'
 /// textures (same vertices, so the shells sit exactly on the original polygons), and the
 /// triangles of the world fill `fill` (fill.rs `mesh`: the ground and patch pieces) whose
-/// texture layer is one of the bodies'. The first `MAX_BODIES` bodies count.
-pub fn build(bodies: &[Body], s: &Scene, fill: &[Vertex]) -> Mesh {
+/// texture layer is one of the bodies'. The first `MAX_BODIES` bodies count. `fill_shares`: per `fill` vertex its light
+/// split shares (`FillMesh::shares`).
+pub fn build(bodies: &[Body], s: &Scene, fill: &[Vertex], fill_shares: &[crate::lightsplit::CopyLight]) -> Mesh {
     let mut m = Mesh::default();
     if bodies.len() > MAX_BODIES {
-        eprintln!("grass: only the first {MAX_BODIES} of {} bodies are used", bodies.len());
+        log::warn!(target: "render", "grass: only the first {MAX_BODIES} of {} bodies are used", bodies.len());
     }
     let bodies = &bodies[..bodies.len().min(MAX_BODIES)];
     let mut tris: Vec<([Vertex; 3], usize)> = Vec::new();
+    // the shares of each triangle's corners (#444 phase 3), in step with `tris`
+    let split = s.world_shares.len() == s.tris.len() && !s.tris.is_empty();
+    let mut tri_shares: Vec<[crate::lightsplit::CopyLight; 3]> = Vec::new();
+    let none = crate::lightsplit::NO_COPY;
+    // (#691 phase B: a world corner's lift with its shares)
+    let lift = |i: usize| s.world_lift.get(i).copied().unwrap_or(crate::lightsplit::NO_LIFT);
     let mut grass_tri = vec![false; s.world_tri_texture.len()];
     for (bi, b) in bodies.iter().enumerate() {
         m.params.push(b.params.packed());
@@ -301,7 +365,7 @@ pub fn build(bodies: &[Body], s: &Scene, fill: &[Vertex]) -> Mesh {
             let want = stem(name);
             let found: Vec<u32> = s.world_textures.iter().enumerate().filter(|(_, n)| stem(n) == want).map(|(i, _)| i as u32).collect();
             if found.is_empty() {
-                eprintln!("grass: no world texture '{name}'");
+                log::warn!(target: "render", "grass: no world texture '{name}'");
             }
             ids.extend(found);
         }
@@ -310,6 +374,8 @@ pub fn build(bodies: &[Body], s: &Scene, fill: &[Vertex]) -> Mesh {
                 let v = &s.tris[ti * 3..ti * 3 + 3];
                 if v[0].normal[1] > UP_MIN {
                     tris.push(([v[0], v[1], v[2]], bi));
+                    tri_shares.push(std::array::from_fn(|k| if split { crate::lightsplit::copy_light(s.world_shares[ti * 3 + k], lift(ti * 3 + k)) } else { none }));
+                    m.src.push(ti as u32);
                     grass_tri[ti] = true;
                 }
             }
@@ -317,12 +383,18 @@ pub fn build(bodies: &[Body], s: &Scene, fill: &[Vertex]) -> Mesh {
         // the fill's pieces carry only a texture layer: the layers of the body's textures, read
         // off the world's own triangles
         let layers: Vec<f32> = s.world_tri_texture.iter().enumerate().filter(|(_, t)| ids.contains(t)).filter_map(|(ti, _)| s.tris.get(ti * 3).map(|v| v.layer)).filter(|&l| l >= 0.0).collect();
-        for v in fill.as_chunks::<3>().0 {
-            if layers.contains(&v[0].layer) && v[0].normal[1] > UP_MIN {
+        for (fi, v) in fill.as_chunks::<3>().0.iter().enumerate() {
+            if layers.contains(&v[0].layer.round()) && v[0].normal[1] > UP_MIN {
                 tris.push(([v[0], v[1], v[2]], bi));
+                tri_shares.push(std::array::from_fn(|k| fill_shares.get(fi * 3 + k).copied().unwrap_or(none)));
+                m.src.push(FILL_SRC);
             }
         }
         m.counts.push((b.params.style.name(), tris.len() - before));
+    }
+    // no grass triangles (a track without grass, the World Editor rebuilding): nothing to outline
+    if tris.is_empty() {
+        return m;
     }
     let fades: Vec<f32> = bodies.iter().map(|b| b.params.edge_fade).collect();
     // the outline is where grass meets anything else: the edges of the other world triangles
@@ -339,6 +411,10 @@ pub fn build(bodies: &[Body], s: &Scene, fill: &[Vertex]) -> Mesh {
         }
     }
     (m.verts, m.edge) = shells_mesh(&tris, &fades, segs);
+    // `shells_mesh` keeps the triangles in order, three vertices each
+    if split {
+        m.shares = tri_shares.into_iter().flatten().collect();
+    }
     m
 }
 
@@ -489,6 +565,49 @@ fn seg_distance_2d(p: [f32; 2], s: [f32; 2], e: [f32; 2]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #699: a hide box over a grass triangle leaves its shells out of the cut (the whole mesh stays as it was); a corner a
+    /// hidden pool reached takes the re-baked colour and shares; no hide, no cut. Skipped without the install.
+    #[test]
+    fn cut_drops_a_hidden_grass_triangle() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../installed_game");
+        if !root.join("Game").exists() {
+            eprintln!("skipped: no installed_game next to the workspace");
+            return;
+        }
+        let mut s = crate::scene::load(&root, 2, &[], &[]).unwrap();
+        s.set_hide(Vec::new());
+        assert!(s.grass_cut.is_none() && s.grass_src.len() * 3 == s.grass.len());
+        let i = s.grass_src.iter().position(|&t| t != FILL_SRC).expect("NolbyHills has grass");
+        let t = s.grass_src[i] as usize;
+        let c = (0..3).map(|k| glam::Vec3::from(s.tris[3 * t + k].pos)).sum::<glam::Vec3>() / 3.0 * glam::Vec3::new(1.0, 1.0, -1.0);
+        let full = s.grass.clone();
+        s.set_hide(vec![super::super::fill::HideBox { centre: (c - glam::Vec3::Y * 0.5).into(), size: [0.2, 1.0, 0.2], yaw: 0.0 }]);
+        assert!(s.fill_hide[t]);
+        let cut = s.grass_cut.clone().expect("a hidden grass triangle cuts the grass");
+        let kept = s.grass_src.iter().filter(|&&g| g == FILL_SRC || !s.fill_hide[g as usize]).count();
+        assert_eq!((cut.verts.len(), cut.shares.len()), (kept * 3, if s.grass_shares.is_empty() { 0 } else { kept * 3 }));
+        assert!(!cut.verts.chunks(3).any(|v| v[0].pos == full[3 * i].pos && v[1].pos == full[3 * i + 1].pos));
+        assert_eq!(bytemuck::cast_slice::<Vertex, u8>(&s.grass), bytemuck::cast_slice::<Vertex, u8>(&full));
+        // a re-baked corner of another grass triangle (as `Split::unpool` gives one)
+        let j = s.grass_src.iter().position(|&g| g != FILL_SRC && !s.fill_hide[g as usize]).unwrap();
+        let corner = s.grass_src[j] * 3;
+        s.hide_bake.insert(corner, ([0.5, 0.25, 1.0], [7; 8]));
+        let lift = crate::lightsplit::scale_lift(s.world_lift.get(corner as usize).copied().unwrap_or(crate::lightsplit::NO_LIFT), [0.5, 0.25, 1.0]);
+        let cut = cut_of(&s);
+        let at = s.grass_src[..j].iter().filter(|&&g| g == FILL_SRC || !s.fill_hide[g as usize]).count() * 3;
+        let (w, g) = (s.tris[corner as usize].color, full[3 * j].color);
+        assert_eq!(cut.verts[at].color, [w[0] * 0.5, w[1] * 0.25, w[2], g[3]]);
+        if !cut.shares.is_empty() {
+            assert_eq!(cut.shares[at], crate::lightsplit::copy_light([7; 8], lift));
+        }
+        s.set_hide(Vec::new());
+        assert!(s.grass_cut.is_none());
+    }
+
+    fn cut_of(s: &Scene) -> Cut {
+        cut(&s.grass, &s.grass_shares, &s.grass_src, s).unwrap()
+    }
 
     #[test]
     fn auto_rule() {

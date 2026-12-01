@@ -1,0 +1,15 @@
+# Rivals flights (#582), written by `motorrace --flights`: where the practising cars are in the air, in nodes of the
+# racing line. The line runs straight over them (crates/motor-sim/src/flights.rs, raceline.rs). Do not edit by hand:
+# learn them again, then practise again (`motorrace --practice`, `--practice-routes`).
+# track 8, cars 1,2,3,4,5,6,7,8,9,10,11,12,13,14, held laps with the table of the line as it was
+# 7 of 7 zones kept: those that made the 14 cars quicker when the track was practised with that zone alone
+# (scripts/flights-prove.sh); the others, with what they cost, as comments below
+nodes 2778
+line 620a0686
+flight 99 114  # 15 m, 220 km/h at the take-off, the line turns -1.8 deg, 13 of 14 cars; alone -0.32 s a lap (14 cars quicker, 0 slower)
+flight 177 193  # 16 m, 220 km/h at the take-off, the line turns -2.1 deg, 13 of 14 cars; alone -0.55 s a lap (14 cars quicker, 0 slower)
+flight 357 384  # 27 m, 207 km/h at the take-off, the line turns -7.3 deg, 14 of 14 cars; alone -0.73 s a lap (14 cars quicker, 0 slower)
+flight 620 636  # 16 m, 255 km/h at the take-off, the line turns -6.4 deg, 6 of 14 cars; alone -0.32 s a lap (14 cars quicker, 0 slower)
+flight 914 931  # 16 m, 175 km/h at the take-off, the line turns +10.3 deg, 14 of 14 cars; alone -0.73 s a lap (14 cars quicker, 0 slower)
+flight 1275 1287  # 12 m, 182 km/h at the take-off, the line turns -6.4 deg, 4 of 14 cars; alone -0.30 s a lap (14 cars quicker, 0 slower)
+flight 2628 2650  # 22 m, 299 km/h at the take-off, the line turns -1.8 deg, 11 of 14 cars; alone -0.31 s a lap (14 cars quicker, 0 slower)

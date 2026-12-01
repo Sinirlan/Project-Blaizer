@@ -53,6 +53,13 @@ pub struct Site {
     pub tint: [f32; 3],
     /// the card's texture layer (`Scene::layers`), if textured
     pub layer: Option<usize>,
+    /// REMASTER light split (#444 phase 3): the card corners' mean shares (`lightsplit`'s bytes; `NONE` without a split
+    /// or when none of its corners has any), the model's colour being the card's light
+    pub share: [u8; 8],
+    /// REMASTER unshade (#691 phase B): the card corners' mean lift (`Scene::world_lift`: rgb the colour gained over all
+    /// its corners, so `tint + lift` is the card's light without the 1998 authored shade; `sf` over the lifted ones), which
+    /// the model's colour takes as a share of `tint` (`lightsplit::carry_lift`); `NO_LIFT` without one
+    pub lift: [u8; 4],
 }
 
 /// The trees of a world: the sites and, per world triangle, whether it is a card that a model replaces.
@@ -69,8 +76,9 @@ const MERGE: f32 = 0.25;
 const MIN_HEIGHT: f32 = 0.5;
 
 /// Finds the swapped cards in a world: `tris` (view space, 3 per triangle), the MYW objects' triangle
-/// ranges, and per triangle its index into `textures` (u32::MAX = untextured).
-pub fn find(tris: &[Vertex], objects: &[(std::ops::Range<usize>, usize)], tri_texture: &[u32], textures: &[String]) -> Swap {
+/// ranges, and per triangle its index into `textures` (u32::MAX = untextured). `shares`: per `tris` vertex its light split
+/// shares (`Scene::world_shares`, empty = none), `lifts` its unshade lift (`Scene::world_lift`, empty = none).
+pub fn find(tris: &[Vertex], shares: &[[u8; 8]], lifts: &[[u8; 4]], objects: &[(std::ops::Range<usize>, usize)], tri_texture: &[u32], textures: &[String]) -> Swap {
     let swapped: Vec<bool> = textures.iter().map(|t| models_for(t).is_some()).collect();
     let is_card = |t: usize| tri_texture.get(t).and_then(|&k| swapped.get(k as usize)).copied().unwrap_or(false);
     let mut hide = vec![false; tris.len() / 3];
@@ -112,7 +120,7 @@ pub fn find(tris: &[Vertex], objects: &[(std::ops::Range<usize>, usize)], tri_te
         keys.sort_unstable();
         for k in keys {
             let group = &groups[&k];
-            let site = site_of(tris, group, &textures[tri_texture[group[0]] as usize]);
+            let site = site_of(tris, shares, lifts, group, &textures[tri_texture[group[0]] as usize]);
             sites.push((site, group.clone()));
         }
     }
@@ -126,7 +134,7 @@ pub fn find(tris: &[Vertex], objects: &[(std::ops::Range<usize>, usize)], tri_te
         match near {
             Some((m, mg)) => {
                 mg.extend(g);
-                *m = site_of(tris, mg, &m.texture);
+                *m = site_of(tris, shares, lifts, mg, &m.texture);
             }
             None => merged.push((s, g)),
         }
@@ -144,18 +152,29 @@ pub fn find(tris: &[Vertex], objects: &[(std::ops::Range<usize>, usize)], tri_te
     Swap { sites: out, hide }
 }
 
-fn site_of(tris: &[Vertex], group: &[usize], texture: &str) -> Site {
+fn site_of(tris: &[Vertex], shares: &[[u8; 8]], lifts: &[[u8; 4]], group: &[usize], texture: &str) -> Site {
     let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
     let mut tint = [0.0f32; 3];
     let mut n = 0.0f32;
+    let (mut share, mut ns) = ([0u32; 8], 0u32);
+    let (mut lift, mut sf, mut nl) = ([0u32; 3], 0u32, 0u32);
     for &t in group {
-        for v in &tris[t * 3..t * 3 + 3] {
+        for (k, v) in tris[t * 3..t * 3 + 3].iter().enumerate() {
             let p = Vec3::from(v.pos);
             (lo, hi) = (lo.min(p), hi.max(p));
             for (c, &v) in tint.iter_mut().zip(&v.color) {
                 *c += v;
             }
             n += 1.0;
+            if let Some(sh) = shares.get(t * 3 + k).filter(|sh| sh[3] > 127) {
+                share.iter_mut().zip(sh).for_each(|(a, &b)| *a += b as u32);
+                ns += 1;
+            }
+            if let Some(l) = lifts.get(t * 3 + k).filter(|&&l| l != crate::lightsplit::NO_LIFT) {
+                lift.iter_mut().zip(l).for_each(|(a, &b)| *a += b as u32);
+                sf += l[3] as u32;
+                nl += 1;
+            }
         }
     }
     Site {
@@ -165,6 +184,15 @@ fn site_of(tris: &[Vertex], group: &[usize], texture: &str) -> Site {
         width: (hi.x - lo.x).max(hi.z - lo.z),
         tint: tint.map(|c| c / n.max(1.0)),
         layer: group.first().map(|&t| tris[t * 3].layer).filter(|&l| l >= 0.0).map(|l| l as usize),
+        share: if ns == 0 { crate::lightsplit::NONE } else { share.map(|a| ((a + ns / 2) / ns) as u8) },
+        lift: match (sf + nl / 2).checked_div(nl) {
+            None => crate::lightsplit::NO_LIFT,
+            Some(sf) => {
+                let all = n.max(1.0) as u32;
+                let l = lift.map(|a| ((a + all / 2) / all) as u8);
+                [l[0], l[1], l[2], sf as u8]
+            }
+        },
     }
 }
 
@@ -201,7 +229,7 @@ fn pack() -> Option<&'static Pack> {
     PACK.get_or_init(|| match parse(PACK_GLTF) {
         Ok(p) => Some(p),
         Err(e) => {
-            eprintln!("trees: the tree pack does not load: {e}");
+            log::warn!(target: "render", "trees: the tree pack does not load: {e}");
             None
         }
     })
@@ -315,7 +343,7 @@ const ALPHA_BOOST: f64 = 2.0;
 
 /// A pack image as one `TEX` x `TEX` RGBA layer: a box filter, the see-through texels coloured like
 /// the mean of the solid ones (so mip levels and filtering show no dark fringe round the leaves).
-fn resample(img: &gltf::image::Data) -> Option<Vec<u8>> {
+pub(crate) fn resample(img: &gltf::image::Data) -> Option<Vec<u8>> {
     use gltf::image::Format;
     let ch = match img.format {
         Format::R8G8B8 => 3,
@@ -364,6 +392,9 @@ fn resample(img: &gltf::image::Data) -> Option<Vec<u8>> {
 /// the pack's (`pack_layers`), appended to `Scene::layers` once at `first_layer`.
 pub struct Mesh {
     pub verts: Vec<Vertex>,
+    /// REMASTER light split (#444 phase 3): per vertex its site's shares (`Site::share`), #691 phase B with the lift its
+    /// colour takes (`Site::lift` carried over from the card's mean colour, `lightsplit::carry_lift`)
+    pub shares: Vec<crate::lightsplit::CopyLight>,
 }
 
 /// The pack's images as texture layers (`TEX` x `TEX` RGBA), in the pack's own order: a model vertex
@@ -371,6 +402,11 @@ pub struct Mesh {
 /// them to `Scene::layers` on every track (#390), so tree cards and placed models share them.
 pub fn pack_layers() -> Vec<Vec<u8>> {
     pack().map_or_else(Vec::new, |p| p.images.clone())
+}
+
+/// How many layers `pack_layers` gives (0: the pack does not load).
+pub fn pack_layer_count() -> usize {
+    pack().map_or(0, |p| p.images.len())
 }
 
 /// Every model's name in the pack, sorted (tree, bush, hedge, grass, clover and flower models).
@@ -422,9 +458,9 @@ const WIDEN: (f32, f32) = (0.8, 1.6);
 /// a look-alike bake, not real lighting). `first_layer`: the layer of the pack's first image (`pack_layers`). Empty
 /// when the pack does not load.
 pub fn mesh(sites: &[Site], look: &Look, layers_in: &[Vec<u8>], first_layer: usize) -> Mesh {
-    let Some(pack) = pack() else { return Mesh { verts: Vec::new() } };
+    let Some(pack) = pack() else { return Mesh { verts: Vec::new(), shares: Vec::new() } };
     let sun = Vec3::from(look.sun_dir).normalize_or(Vec3::Y);
-    let mut verts = Vec::new();
+    let (mut verts, mut shares) = (Vec::new(), Vec::new());
     for s in sites {
         let Some(names) = models_for(&s.texture) else { continue };
         let h = hash(s.base);
@@ -435,9 +471,11 @@ pub fn mesh(sites: &[Site], look: &Look, layers_in: &[Vec<u8>], first_layer: usi
         let card = s.layer.and_then(|l| layers_in.get(l)).map_or([1.0; 3], |px| solid_mean(px));
         let tint: [f32; 3] = [0, 1, 2].map(|k| s.tint[k] * (card[k] / model.albedo[k].max(1e-3)).clamp(MATCH.0, MATCH.1));
         let turn = Mat3::from_rotation_y((h >> 8) as f32 / (1u32 << 24) as f32 * std::f32::consts::TAU);
+        let start = verts.len();
         emit(model, s.base, size, turn, &move |_| tint, sun, first_layer, &mut verts);
+        shares.extend(verts[start..].iter().map(|v| crate::lightsplit::copy_light(s.share, crate::lightsplit::carry_lift(s.tint, s.lift, [v.color[0], v.color[1], v.color[2]]))));
     }
-    Mesh { verts }
+    Mesh { verts, shares }
 }
 
 /// One model at `base` (view space): scaled by `size` (per axis), turned by `turn`, its vertex colours
@@ -593,7 +631,7 @@ mod tests {
         quad(&mut t, Vec3::new(9.0, 2.0, -6.0), Vec3::new(11.0, 2.0, -6.0), Vec3::new(11.0, 2.0, -4.0), Vec3::new(9.0, 2.0, -4.0));
         let textures = vec!["Tree3.iff".to_string(), "gras1.iff".to_string()];
         let tri_tex = vec![0, 0, 0, 0, 1, 1];
-        let s = find(&t, &[(0..6, 0)], &tri_tex, &textures);
+        let s = find(&t, &[], &[], &[(0..6, 0)], &tri_tex, &textures);
         assert_eq!(s.sites.len(), 1);
         assert_eq!(s.hide, vec![true, true, true, true, false, false]);
         let site = &s.sites[0];
@@ -608,7 +646,7 @@ mod tests {
         quad(&mut t, Vec3::ZERO, Vec3::X, Vec3::new(1.0, 5.0, 0.0), Vec3::new(0.0, 5.0, 0.0));
         quad(&mut t, Vec3::new(20.0, 0.0, 0.0), Vec3::new(21.0, 0.0, 0.0), Vec3::new(21.0, 0.2, 0.0), Vec3::new(20.0, 0.2, 0.0));
         let textures = vec!["tree7.iff".to_string(), "buske.iff".to_string()];
-        let s = find(&t, &[(0..4, 0)], &[0, 0, 1, 1], &textures);
+        let s = find(&t, &[], &[], &[(0..4, 0)], &[0, 0, 1, 1], &textures);
         assert!(s.sites.is_empty());
         assert!(s.hide.iter().all(|h| !h));
     }
@@ -689,7 +727,7 @@ mod tests {
     /// The track's match: the cards' light over the ground's (median), the pictures by model; flowers keep their colour.
     #[test]
     fn calibrate_measures_the_cards() {
-        let site = |x: f32, tint: f32| Site { texture: "Tree3.iff".into(), base: Vec3::new(x, 0.0, 0.0), height: 6.0, width: 4.0, tint: [tint; 3], layer: Some(0) };
+        let site = |x: f32, tint: f32| Site { texture: "Tree3.iff".into(), base: Vec3::new(x, 0.0, 0.0), height: 6.0, width: 4.0, tint: [tint; 3], layer: Some(0), share: [0; 8], lift: [0; 4] };
         let layers = vec![[40u8, 120, 20, 255].repeat(16)];
         // ground 0.8 everywhere; cards at 0.4, 0.6, 0.64 -> ratios 0.5, 0.75, 0.8
         let ground = |_: Vec3| Some([0.8; 3]);

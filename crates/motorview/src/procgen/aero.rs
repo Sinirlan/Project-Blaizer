@@ -42,7 +42,18 @@ const CURVE_STEP: f32 = 0.02;
 /// `pts` resampled every `CURVE_STEP` along a centripetal Catmull-Rom curve through them (the
 /// ends continue straight): no overshoot or cusp at the outline's uneven spans.
 fn curve(pts: &[Vec3]) -> Vec<Vec3> {
+    catmull_rom(pts, CURVE_STEP).into_iter().map(|(p, _)| p).collect()
+}
+
+/// `pts` resampled about every `step` (m) along a centripetal Catmull-Rom curve through them (the ends continue
+/// straight): no overshoot or cusp at uneven spans. Each sample with its place on the polyline (segment index + the
+/// fraction along it, so `k as f32` at point `k`), for values that are interpolated between the points. Shared by the
+/// splitter outline and the world fill's cliffs (#725).
+pub(crate) fn catmull_rom(pts: &[Vec3], step: f32) -> Vec<(Vec3, f32)> {
     let n = pts.len();
+    if n < 2 {
+        return pts.iter().map(|&p| (p, 0.0)).collect();
+    }
     let at = |i: isize| -> Vec3 {
         match i {
             -1 => 2.0 * pts[0] - pts[1],
@@ -59,15 +70,15 @@ fn curve(pts: &[Vec3]) -> Vec<Vec3> {
             t[i] = t[i - 1] + p[i].distance(p[i - 1]).sqrt().max(1e-4);
         }
         let lerp = |a: Vec3, b: Vec3, ta: f32, tb: f32, u: f32| a + (b - a) * ((u - ta) / (tb - ta));
-        let m = ((p[1].distance(p[2]) / CURVE_STEP).ceil() as usize).max(1);
+        let m = ((p[1].distance(p[2]) / step).ceil() as usize).max(1);
         for j in 0..m {
             let u = t[1] + (t[2] - t[1]) * j as f32 / m as f32;
             let (a1, a2, a3) = (lerp(p[0], p[1], t[0], t[1], u), lerp(p[1], p[2], t[1], t[2], u), lerp(p[2], p[3], t[2], t[3], u));
             let (b1, b2) = (lerp(a1, a2, t[0], t[2], u), lerp(a2, a3, t[1], t[3], u));
-            out.push(lerp(b1, b2, t[1], t[2], u));
+            out.push((lerp(b1, b2, t[1], t[2], u), k as f32 + j as f32 / m as f32));
         }
     }
-    out.push(pts[n - 1]);
+    out.push((pts[n - 1], (n - 1) as f32));
     out
 }
 

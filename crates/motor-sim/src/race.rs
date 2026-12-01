@@ -15,6 +15,8 @@ const SAMPLES_PER_KEY: usize = 16;
 /// Largest forward key step that still extends the visited chain (= the projection's forward
 /// search window of 256 samples).
 const MAX_KEY_SKIP: usize = 16;
+/// How many keys a network car's own key chain may run ahead of its owner's sample (`Progress::follow_owner`, #7).
+const OWNER_SLACK_KEYS: i64 = 2;
 motor_tune::tunable! {
     /// Wrong-way timer: the wrong-way warning shows once the timer is above this (0x425b44) [O].
     /// range: 0..10000
@@ -143,19 +145,25 @@ impl Centreline {
         self.tint[i].lerp(self.tint[j], t)
     }
 
-    /// Nearest sample to `p` (searching around `hint`, or everywhere when `None`) and its arc length.
+    /// Nearest sample to `p` (searching around `hint`, or everywhere when `None`) and the arc length of `p` on the
+    /// lap (`arc_smooth`'s, continuous as `p` moves along the line).
+    // CLASSIC 0x456ab0 -> 0x4567d4 [O]: the original takes the nearest spline key (hill-climb 0x45604c), projects the
+    // car on the chord before it, else the one after (t in 0..1), and lerps the keys' spline times; outside both chords
+    // it holds the key's time. APPROX (#604): ours is the arc length over the 1/16-key samples, continuous everywhere;
+    // before #604 it was refined on the following segment only, a staircase of half a segment.
     pub fn project(&self, p: Vec3, hint: Option<usize>) -> (usize, f32) {
+        let i = self.nearest_sample(p, hint);
+        (i, self.arc_around(p, i))
+    }
+
+    /// The sample nearest `p`: the window 64 back to 256 on from `hint`, or the whole lap.
+    fn nearest_sample(&self, p: Vec3, hint: Option<usize>) -> usize {
         let n = self.pts.len();
         let d2 = |i: usize| self.pts[i % n].distance_squared(p);
-        let best = match hint {
+        match hint {
             Some(h) => (h + n - 64..h + n + 256).min_by(|&a, &b| d2(a).total_cmp(&d2(b))).unwrap() % n,
             None => (0..n).min_by(|&a, &b| d2(a).total_cmp(&d2(b))).unwrap(),
-        };
-        // refine along the following segment
-        let (a, b) = (self.pts[best], self.pts[(best + 1) % n]);
-        let seg = b - a;
-        let t = ((p - a).dot(seg) / seg.length_squared().max(1e-6)).clamp(0.0, 1.0);
-        (best, self.s[best] + t * seg.length())
+        }
     }
 }
 
@@ -163,8 +171,77 @@ impl Centreline {
     /// Arc length of the point of the line nearest `p` (3D, over the whole lap): the nearest sample, refined on the
     /// segments before and after it (`project` refines only forward, so it can stop at a sample).
     pub fn nearest(&self, p: Vec3) -> f32 {
+        self.nearest_around(p, self.nearest_sample(p, None))
+    }
+
+    /// `nearest` searching around sample `hint` first (`project`'s window), for many points in a row that lie close
+    /// together (the wet road's vertices, #201 phase 4e). Without a hint, or when the window's best sample is more than
+    /// `reach` metres from `p` or on the window's edge, every 8th sample is searched and then the window round the best
+    /// of them [design choice: APPROX of the full search; samples are well under a metre apart]. Also returns the sample,
+    /// the next call's hint.
+    pub fn nearest_hint(&self, p: Vec3, hint: Option<usize>, reach: f32) -> (usize, f32) {
         let n = self.pts.len();
-        let (i, _) = self.project(p, None);
+        if n <= 320 {
+            let i = self.nearest_sample(p, None);
+            return (i, self.nearest_around(p, i));
+        }
+        let window = |h: usize| {
+            let i = self.nearest_sample(p, Some(h));
+            (i, i == (h + n - 64) % n || i == (h + 255) % n)
+        };
+        let coarse = || {
+            let c = (0..n).step_by(8).min_by(|&a, &b| self.pts[a].distance_squared(p).total_cmp(&self.pts[b].distance_squared(p))).unwrap_or(0);
+            // (the window runs 64 back, 256 on: start it a little before the coarse best)
+            window((c + n - 32) % n).0
+        };
+        let i = match hint.map(window) {
+            Some((i, false)) if self.pts[i].distance(p) <= reach => i,
+            _ => coarse(),
+        };
+        (i, self.nearest_around(p, i))
+    }
+
+    /// design choice (#603): the lap arc of `p` (searching around sample `hint`, as `project`), continuous as `p` moves
+    /// along the line at any distance from it: a camera paced by a car, the race's progress (#604). A segment spans from
+    /// the plane through its first sample to the plane through its last, each square to the line's mean direction there,
+    /// and `p` between the two sits at the same share of the segment's arc. `nearest`'s arc instead steps by
+    /// (distance x bend angle) at each sample of a bend.
+    /// In `0..=length`; `p` beyond a bend's centre, where the planes cross, falls back to the nearer foot point.
+    pub fn arc_smooth(&self, p: Vec3, hint: Option<usize>) -> f32 {
+        self.arc_around(p, self.nearest_sample(p, hint))
+    }
+
+    /// `arc_smooth` of `p` near sample `i`.
+    fn arc_around(&self, p: Vec3, i: usize) -> f32 {
+        let n = self.pts.len();
+        let pt = |k: usize| self.pts[k % n];
+        // the plane's normal at sample k: the mean of the directions into and out of it
+        let normal = |k: usize| {
+            let (a, b, c) = (pt(k + n - 1), pt(k), pt(k + 1));
+            ((b - a).normalize_or_zero() + (c - b).normalize_or_zero()).normalize_or(c - b)
+        };
+        let len = |k: usize| if k % n == n - 1 { self.length - self.s[n - 1] } else { self.s[k % n + 1] - self.s[k % n] };
+        // segments i-2 ..= i+1 (a far point of a tight bend can lie past the nearest sample's neighbours): the share of
+        // the one whose end planes hold `p`, the nearest such when the planes cross
+        let mut best: Option<(f32, f32)> = None;
+        for k in (i + n - 2..=i + n + 1).map(|k| k % n) {
+            let da = (p - pt(k)).dot(normal(k));
+            let db = (p - pt(k + 1)).dot(normal(k + 1));
+            if da < 0.0 || db > 0.0 || da - db < 1e-6 {
+                continue;
+            }
+            let f = da / (da - db);
+            let d2 = pt(k).lerp(pt(k + 1), f).distance_squared(p);
+            if best.is_none_or(|(b, _)| d2 < b) {
+                best = Some((d2, self.s[k] + f * len(k)));
+            }
+        }
+        best.map_or_else(|| self.nearest_around(p, i), |(_, s)| s)
+    }
+
+    /// `nearest`'s refinement around sample `i`.
+    fn nearest_around(&self, p: Vec3, i: usize) -> f32 {
+        let n = self.pts.len();
         let on = |a: usize| {
             let (pa, pb) = (self.pts[a], self.pts[(a + 1) % n]);
             let seg = pb - pa;
@@ -416,6 +493,8 @@ pub struct Progress {
     last_group: usize,
     sample: Option<usize>,
     pub s: f32,
+    /// #604: how far into the key holding `sample` the car is (`set_frac`), for the ranking
+    frac: f32,
     /// centreline length (for the grid ranking)
     length: f32,
     wrong_ms: f32,
@@ -436,6 +515,23 @@ pub struct Progress {
     /// ranking's key chain, read by `live_gap`; the checkpoint `splits` stay as they are.
     pass_ms: Vec<Option<f32>>,
 }
+
+/// #554: a racer's progress as the server keeps it, for `Progress::resume` after a game restart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Resume {
+    /// the lap the car is on, from 1
+    pub lap: u32,
+    /// keys passed in order on that lap (the car's last sample)
+    pub keys: u32,
+    /// race time (ms) at which that lap started (0 for lap 1)
+    pub lap_start_ms: u32,
+    pub last_lap_ms: Option<u32>,
+    pub best_lap_ms: Option<u32>,
+}
+
+/// #604: how far past either end of its key `Progress::place`'s fraction may run (the arc length is taken from the
+/// segments up to two samples either side of the nearest one: 2/16 of a key).
+const PLACE_SLACK: f32 = 0.25;
 
 /// When the cars were where, for `Progress::mark_keys` to time a key's pass inside the frame.
 struct Stamp {
@@ -466,6 +562,7 @@ impl Progress {
             last_group: sample / SAMPLES_PER_KEY,
             sample: Some(sample),
             s,
+            frac: 0.0,
             length: line.length.max(1e-6),
             wrong_ms: 0.0,
             wrong_way: false,
@@ -486,6 +583,31 @@ impl Progress {
         self.finished_ms.is_some() || self.eliminated_ms.is_some()
     }
 
+    /// Keys passed in order on this lap (the ranking's key chain): with `lap`, how far the car is.
+    pub fn keys(&self) -> u32 {
+        self.visited_count as u32
+    }
+
+    /// A network car (#7, our design): its owner's progress is the truth. Ours runs on the posed car, which is
+    /// extrapolated to now, so the ranking moves smoothly; it is kept while it is at most `OWNER_SLACK_KEYS` ahead of the
+    /// owner's sample (the extrapolation leads it by the latency) and never behind it (a snap or a respawn the line
+    /// tracking missed). The finish is only ever the owner's.
+    pub fn follow_owner(&mut self, lap: u32, keys: u32, finished_ms: Option<u32>) {
+        let groups = self.visited.len();
+        let at = |lap: u32, keys: usize| i64::from(lap.max(1) - 1) * groups as i64 + keys as i64;
+        let (owner, ours) = (at(lap, keys as usize), at(self.lap, self.visited_count));
+        if owner > ours || ours - owner > OWNER_SLACK_KEYS {
+            self.lap = lap.clamp(1, self.laps.max(1));
+            let k = (keys as usize).min(groups);
+            self.visited.iter_mut().enumerate().for_each(|(i, v)| *v = i < k);
+            self.visited_count = k;
+            if k > 0 {
+                self.last_group = k - 1;
+            }
+        }
+        self.finished_ms = finished_ms;
+    }
+
     /// Compact internal state for traces.
     pub fn debug(&self) -> String {
         format!("lap {} s {:.0} group {} visited {}/{}", self.lap, self.s, self.last_group, self.visited_count, self.visited.len())
@@ -500,8 +622,9 @@ impl Progress {
             // that has crossed (the original ranks via its spline tracker, 0x456ab0).
             return self.lap as f64 * g * 2.0 + (self.s / self.length) as f64 - 1.0;
         }
-        let frac = self.sample.map_or(0.0, |s| (s % SAMPLES_PER_KEY) as f64 / SAMPLES_PER_KEY as f64);
-        self.lap as f64 * g * 2.0 + self.visited_count.min(self.visited.len()) as f64 + frac
+        // #604: the fraction from the arc length, not from the nearest sample's index: two cars inside one sample
+        // (1.5..3.7 m) no longer tie and swap to slot order
+        self.lap as f64 * g * 2.0 + self.visited_count.min(self.visited.len()) as f64 + f64::from(self.frac)
     }
 
     /// Advance the in-order key chain to group `g`. `last_group` is the head of the chain.
@@ -547,6 +670,31 @@ impl Progress {
         self.sample
     }
 
+    /// #554 (our design): a racer back in a running network race after its game was restarted. The progress is rebuilt
+    /// from the server's (`r`) for a car standing at `pos`: the lap it is on with the keys it had passed on it, the lap's
+    /// start time, the last and best lap. A position a key or two past the counted chain marks those keys (as a respawn
+    /// does). The finish-plane side is the position's, so a car just short of the line counts the lap when it crosses.
+    /// The live-gap times start again from here.
+    pub fn resume(&mut self, line: &Centreline, pos: Vec3, now_ms: u32, r: &Resume) {
+        *self = Progress::new(line, self.laps, pos);
+        self.lap = r.lap.clamp(1, self.laps.max(1));
+        let k = (r.keys as usize).min(self.visited.len());
+        if k > 0 {
+            self.visited.iter_mut().take(k).for_each(|v| *v = true);
+            (self.visited_count, self.last_group) = (k, k - 1);
+        }
+        (self.lap_start_ms, self.last_lap_ms, self.best_lap_ms) = (r.lap_start_ms, r.last_lap_ms, r.best_lap_ms);
+        if self.lap > 1 {
+            if let Some(slot) = self.splits.get_mut(self.lap as usize * 4) {
+                *slot = Some(r.lap_start_ms);
+            }
+        }
+        let Some(sample) = self.sample else { return };
+        let st = Stamp { now: now_ms as f32, dt: 0.0, s0: self.s, s1: self.s };
+        self.mark_keys(line, sample / SAMPLES_PER_KEY, &st);
+        self.set_frac(line);
+    }
+
     pub fn teleported(&mut self, line: &Centreline, pos: Vec3, now_ms: u32) {
         let (sample, s) = line.project(pos, self.sample);
         self.sample = Some(sample);
@@ -554,6 +702,7 @@ impl Progress {
         let st = Stamp { now: now_ms as f32, dt: 0.0, s0: self.s, s1: s };
         self.s = s;
         self.mark_keys(line, sample / SAMPLES_PER_KEY, &st);
+        self.set_frac(line);
     }
 
     /// REMASTER (#299): note the time at which key `k` of this lap was reached, within the
@@ -569,21 +718,48 @@ impl Progress {
 
     /// REMASTER (#299): (lap, key, fraction of the key) of the car, `None` before the line.
     fn place(&self, line: &Centreline) -> Option<(usize, usize, f32)> {
+        self.place_back(line).map(|(at, _)| at)
+    }
+
+    /// `place`, and whether it is the key before the nearest sample's. The key is the nearest sample's (the ranking's
+    /// chain) and the fraction the arc length's (#604): where the nearest sample is already in the next key but the car
+    /// has not reached that key's start (up to half a sample segment) it is the previous key's end, so the distance,
+    /// the live gap and the ranking stay continuous across a key's start [design choice]. Clamped to `PLACE_SLACK`
+    /// past the key's ends.
+    fn place_back(&self, line: &Centreline) -> Option<((usize, usize, f32), bool)> {
         if self.visited_count == 0 {
             return None;
         }
         let g = line.groups;
-        let k = self.sample? / SAMPLES_PER_KEY;
-        // the nearest sample is already past the line but the lap is not counted yet
+        let lap = self.lap as usize;
+        let mut k = self.sample? / SAMPLES_PER_KEY;
+        // the nearest sample is already past the line but the lap is not counted yet: still the last key
         if self.visited_count >= g && k == 0 {
-            return Some((self.lap as usize, g - 1, 1.0));
+            k = g - 1;
         }
-        let (a0, a1) = (line.key_arc(k), line.key_arc(k + 1));
-        Some((self.lap as usize, k, ((self.s - a0) / (a1 - a0).max(1e-3)).clamp(0.0, 1.0)))
+        let len = |k: usize| (line.key_arc(k + 1) - line.key_arc(k)).max(1e-3);
+        // across the lap's end: the arc length wraps
+        let mut d = self.s - line.key_arc(k);
+        if d > line.length * 0.5 {
+            d -= line.length;
+        } else if d < -line.length * 0.5 {
+            d += line.length;
+        }
+        if d < 0.0 && (k > 0 || lap > 1) {
+            let (lap, k) = if k == 0 { (lap - 1, g - 1) } else { (lap, k - 1) };
+            return Some(((lap, k, (1.0 + d / len(k)).max(1.0 - PLACE_SLACK)), true));
+        }
+        Some(((lap, k, (d / len(k)).clamp(-PLACE_SLACK, 1.0 + PLACE_SLACK)), false))
     }
 
-    /// REMASTER (#299): metres driven since the line (negative on the grid).
-    fn distance(&self, line: &Centreline) -> Option<f32> {
+    /// #604: the ranking's fraction of the key, after the progress moved (below 0 in the key before).
+    fn set_frac(&mut self, line: &Centreline) {
+        self.frac = self.place_back(line).map_or(0.0, |((_, _, f), back)| if back { f - 1.0 } else { f });
+    }
+
+    /// REMASTER (#299): metres driven since the line (negative on the grid). RIVALS (#577): what the AI cars see of how
+    /// far a car is in the race (`GameAi::set_race_m`).
+    pub fn distance(&self, line: &Centreline) -> Option<f32> {
         if self.finished_ms.is_some() {
             return Some(self.laps as f32 * line.length);
         }
@@ -683,6 +859,7 @@ impl Progress {
             }
         }
         self.finish_side_prev = side;
+        self.set_frac(line);
     }
 }
 
@@ -723,9 +900,14 @@ pub(crate) mod tests {
     use super::*;
 
     pub(crate) fn ring(n: usize) -> Centreline {
+        ring_r(n, 100.0)
+    }
+
+    /// `ring` of radius `r` (m).
+    pub(crate) fn ring_r(n: usize, r: f32) -> Centreline {
         let keys: Vec<Vec3> = (0..n).map(|i| {
             let a = i as f32 / n as f32 * std::f32::consts::TAU;
-            Vec3::new(a.cos() * 100.0, 0.0, a.sin() * 100.0)
+            Vec3::new(a.cos() * r, 0.0, a.sin() * r)
         }).collect();
         let p = |i: usize| keys[i % n];
         let mut pts = Vec::new();
@@ -798,6 +980,99 @@ pub(crate) mod tests {
         assert_eq!(plain.tint_at(123.0), Vec3::ONE);
     }
 
+    /// A rounded rectangle, 400 x 300 m; with `checkpoints`, keys 3 and 7 are checkpoints 1 and 2.
+    fn loop_line(checkpoints: bool) -> Centreline {
+        let corners = [(40.0, 0.0), (200.0, 0.0), (360.0, 0.0), (400.0, 40.0), (400.0, 260.0), (360.0, 300.0), (200.0, 300.0), (40.0, 300.0), (0.0, 260.0), (0.0, 40.0)];
+        let keys = corners
+            .iter()
+            .enumerate()
+            .map(|(i, &(x, z))| {
+                let cp = if !checkpoints { 0.0 } else if i == 3 { 1.0 } else if i == 7 { 2.0 } else { 0.0 };
+                cfg::MotionKey { values: vec![x, 0.0, z, 0.0, cp], frame: i as f32, linear: 0.0, tension: 0.0, continuity: 0.0, bias: 0.0 }
+            })
+            .collect();
+        Centreline::from_motion(&Motion { version: 1, channels: 9, keys }).unwrap()
+    }
+
+    /// A point `side` m beside the line at arc `s`, the side taken from a chord across the sample, so the point itself
+    /// moves smoothly (a segment's own normal turns at each sample and moves an inside point back).
+    fn beside(line: &Centreline, s: f32, side: f32) -> Vec3 {
+        let q = line.at(s).0;
+        let dir = (line.at(s + 2.0).0 - line.at(s - 2.0).0).normalize();
+        q + Vec3::new(-dir.z, 0.0, dir.x) * side
+    }
+
+    /// #603 / #604: a point moving along the line 3 m to either side of it: `arc_smooth` follows its arc evenly, and
+    /// `project`'s arc is the same (before #604 it ran half a segment ahead past each segment's middle and then stood
+    /// still: a staircase).
+    #[test]
+    fn arc_smooth_is_continuous_and_project_is_it() {
+        const STEP: f32 = 0.1;
+        let line = loop_line(false);
+        // one step's change of arc, across the lap's end
+        let wrap = |d: f32| if d < -line.length * 0.5 { d + line.length } else { d };
+        for side in [-3.0f32, 3.0] {
+            let (mut hint, mut prev) = (None, None::<f32>);
+            // the smallest and largest step of `arc_smooth`
+            let mut near = (f32::MAX, 0.0f32);
+            let mut s = 1.0;
+            while s < line.length - 1.0 {
+                let p = beside(&line, s, side);
+                let (sample, ps) = line.project(p, hint);
+                let a = line.arc_smooth(p, hint);
+                assert_eq!(ps, a, "project's arc at {s} (side {side})");
+                hint = Some(sample);
+                if let Some(pa) = prev {
+                    let da = wrap(a - pa);
+                    near = (near.0.min(da), near.1.max(da));
+                }
+                prev = Some(a);
+                s += STEP;
+            }
+            assert!(near.0 > 0.8 * STEP && near.1 < 1.2 * STEP, "arc_smooth steps {near:?} (side {side}), want about {STEP}");
+        }
+    }
+
+    /// #604: a car driven from 20 m behind the line two laps and a bit, 3 m to either side of the line in 0.1 m steps:
+    /// its progress `s` steps
+    /// evenly, its race distance never goes back nor stands still (key starts, the line), its ranking score only grows,
+    /// and each checkpoint split is written once per lap.
+    #[test]
+    fn progress_moves_smoothly() {
+        const STEP: f32 = 0.1;
+        let line = loop_line(true);
+        assert_eq!(line.checkpoints.len(), 2);
+        let wrap = |d: f32| if d < -line.length * 0.5 { d + line.length } else { d };
+        for side in [-3.0f32, 3.0] {
+            let start = line.length - 20.0;
+            let mut p = Progress::new(&line, 3, beside(&line, start, side));
+            let (mut s, mut now) = (start, 0u32);
+            let (mut steps, mut dist) = ((f32::MAX, 0.0f32), (f32::MAX, 0.0f32));
+            let (mut last, mut score) = ((p.s, p.distance(&line)), p.score());
+            while s < 3.0 * line.length + 50.0 {
+                s += STEP;
+                now += 10;
+                p.update(&line, beside(&line, s, side), now, 10.0);
+                let ds = wrap(p.s - last.0);
+                steps = (steps.0.min(ds), steps.1.max(ds));
+                let d = p.distance(&line);
+                if let (Some(d), Some(l)) = (d, last.1) {
+                    dist = (dist.0.min(d - l), dist.1.max(d - l));
+                }
+                assert!(p.score() >= score, "score went back at {s:.1} (side {side}): {score} -> {}", p.score());
+                (last, score) = ((p.s, d), p.score());
+            }
+            assert_eq!(p.lap, 3, "side {side}");
+            assert!(steps.0 > 0.5 * STEP && steps.1 < 2.0 * STEP, "s steps {steps:?} (side {side}), want about {STEP}");
+            assert!(dist.0 > 0.5 * STEP && dist.1 < 2.0 * STEP, "distance steps {dist:?} (side {side}), want about {STEP}");
+            for lap in 1..=2 {
+                for cp in 1..=2 {
+                    assert!(p.splits[lap * 4 + cp + 1].is_some(), "lap {lap} checkpoint {cp} (side {side})");
+                }
+            }
+        }
+    }
+
     /// A 28 degree kink in the top side (up and back down within 80 m) is not a corner: still four turns.
     #[test]
     fn kinks_are_not_corners() {
@@ -863,6 +1138,29 @@ pub(crate) mod tests {
         }
     }
 
+    /// #554: a car resumed mid-lap 2 with the server's keys counts lap 2 and finishes lap 3 when it drives on, the lap
+    /// times from the server's lap start; a position a key past the counted keys marks that key.
+    #[test]
+    fn a_resumed_car_counts_its_laps_on() {
+        let line = ring(24);
+        let total = line.pts.len();
+        let at = 10 * SAMPLES_PER_KEY + 2;
+        let mut pr = Progress::new(&line, 3, line.pts[total - 8]);
+        let r = Resume { lap: 2, keys: 10, lap_start_ms: 60_000, last_lap_ms: Some(60_000), best_lap_ms: Some(60_000) };
+        pr.resume(&line, line.pts[at], 90_000, &r);
+        assert_eq!((pr.lap, pr.keys(), pr.lap_start_ms, pr.best_lap_ms), (2, 11, 60_000, Some(60_000)), "{}", pr.debug());
+        assert_eq!(pr.splits[2 * 4], Some(60_000));
+        let mut t = 90_000;
+        for i in (at + 1..total).chain(0..total).chain(0..8) {
+            t += 100;
+            pr.update(&line, line.pts[i], t, 100.0);
+        }
+        assert!(pr.finished_ms.is_some(), "{}", pr.debug());
+        assert_eq!(pr.lap, 3);
+        assert!(pr.last_lap_ms.is_some_and(|ms| ms < 60_000), "lap 3: {:?}", pr.last_lap_ms);
+        assert!(pr.best_lap_ms.is_some_and(|ms| ms < 60_000));
+    }
+
     /// Off the line (a shortcut), the nearest sample hops forward and back by several keys.
     #[test]
     fn lap_counts_through_a_shortcut_with_projection_hops() {
@@ -881,10 +1179,12 @@ pub(crate) mod tests {
     }
 
     /// On the grid the ranking follows the slots (slot 0 in front), across key boundaries; ties
-    /// keep slot order through the stable sort in `standings`.
+    /// keep slot order through the stable sort in `standings`. #604: on a 1 km radius; on the 100 m ring the grid, laid
+    /// straight back from the line, puts the inside car of row 4 a hair ahead of the outside one 2 m behind it along the
+    /// arc (the real tracks' grids rank in slot order, checked on all eight).
     #[test]
     fn grid_order_ranks_by_slot() {
-        let line = ring(64);
+        let line = ring_r(64, 1000.0);
         let scores: Vec<f64> = (0..8).map(|i| Progress::new(&line, 3, Grid::default().slot(&line, i).0).score()).collect();
         assert!(scores.windows(2).all(|w| w[0] >= w[1]), "{scores:?}");
     }

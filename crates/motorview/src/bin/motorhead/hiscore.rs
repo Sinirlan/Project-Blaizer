@@ -14,8 +14,12 @@ use motor_sim::Difficulty;
 pub const ENTRIES: usize = 10;
 const ENTRY: usize = 0x38;
 const TABLE: usize = ENTRIES * ENTRY;
-/// the default table in motor.exe (VA 0x4b0390)
-const DEFAULTS_AT: usize = 0x4b0390 - 0x4a4000 + 0xa2a00;
+/// The most a stored best lap can be: a row over this is malformed (see `Entry::plausible`).
+const LAP_MAX_MS: u32 = 3_600_000;
+/// The most a stored league score can be.
+const SCORE_MAX: u32 = 10_000;
+/// The cars of the built-in rows (motor.exe's table at VA 0x4b0390 in the 1998 build, file offset 0xaed90).
+const BUILT_IN_CARS: [&str; ENTRIES] = ["Serpent", "Titan", "Avalanche", "Kobra X3", "R-Build 2", "ASC II", "Python V12", "Resonic", "Asc", "Adder MK2"];
 /// .CL: lap time, 4 splits, 4 unused dwords; .CR: unused, race time, 5 dwords per lap
 const CL_SIZE: usize = 0x24;
 const CR_SIZE: usize = 0x234;
@@ -35,6 +39,23 @@ pub struct Entry {
     /// +0x30 best lap, +0x34 race time, ms
     pub lap_ms: u32,
     pub race_ms: u32,
+}
+
+impl Entry {
+    /// The built-in row `i` (0-based) of motor.exe's default table: "DI dude N", flag alternating 0 / 1, score 13..4, lap and
+    /// race 240 s + 1 s per row. Written here, not read from motor.exe: the table sits at 0xaed90 in the 1998 build but at
+    /// 0xcea4c in patch 3.x [O], and a fixed offset read garbage there.
+    fn built_in(i: usize) -> Entry {
+        let ms = 240_000 + 1000 * i as u32;
+        Entry { flag: (i % 2) as u32, name: format!("DI dude {}", i + 1), car: BUILT_IN_CARS[i].into(), score: 13 - i as u32, lap_ms: ms, race_ms: ms }
+    }
+
+    /// Whether a row read from a table file can be a row [design choice]: no control character in the name or the car, a best lap
+    /// of at most an hour, a score of at most 10 000. Files written from garbage built-in rows (a patched install under the old
+    /// fixed offset) hold rows that fail this, with laps of hundreds of hours; `Table::load` ignores them.
+    fn plausible(&self) -> bool {
+        !self.name.chars().chain(self.car.chars()).any(char::is_control) && self.lap_ms <= LAP_MAX_MS && self.score <= SCORE_MAX
+    }
 }
 
 /// Which table: the file name templates at file offset 0xd25aa.
@@ -59,6 +80,16 @@ impl Kind {
     /// (`0x4470d8`).
     pub fn is_league(self) -> bool {
         matches!(self, Kind::LeagueDiv3 | Kind::LeagueDiv23 | Kind::LeagueTotal)
+    }
+
+    /// What the built-in rows' race time is multiplied by: 1 for best laps, 100 for the league (`0x4470d8`), else the laps
+    /// (`0x447213`).
+    pub fn scale(self, laps: u32) -> u32 {
+        match self {
+            Kind::BestLap => 1,
+            k if k.is_league() => 100,
+            _ => laps,
+        }
     }
 }
 
@@ -111,6 +142,31 @@ pub fn dir(persist: bool) -> Option<PathBuf> {
 pub fn demo_dir(persist: bool) -> Option<PathBuf> {
     let p = crate::front::settings_path().filter(|_| persist)?;
     Some(p.parent()?.join("Demos"))
+}
+
+/// #619: `races.log` beside settings.cfg, one line per finished race against rivals (`motor_sim::racelog`); `None` unless the game persists.
+pub fn races_log_path(persist: bool) -> Option<PathBuf> {
+    let p = crate::front::settings_path().filter(|_| persist)?;
+    Some(p.with_file_name(motor_sim::racelog::FILE_NAME))
+}
+
+/// #637: the debug log `motorhead.log` beside settings.cfg (`motor_log`); `None` unless the game persists.
+pub fn debug_log_path(persist: bool) -> Option<PathBuf> {
+    let p = crate::front::settings_path().filter(|_| persist)?;
+    Some(p.with_file_name(motor_log::FILE_NAME))
+}
+
+/// #554: the seat of a running multiplayer race (`netplay::SeatFile`), for a rejoin after a restart; beside settings.cfg.
+pub fn seat_path(persist: bool) -> Option<PathBuf> {
+    let p = crate::front::settings_path().filter(|_| persist)?;
+    Some(p.parent()?.join("rejoin.cfg"))
+}
+
+/// #578: the player key (`motor_net::client::player_key`), the player's identity on servers with the weekly challenge;
+/// beside settings.cfg.
+pub fn key_path(persist: bool) -> Option<PathBuf> {
+    let p = crate::front::settings_path().filter(|_| persist)?;
+    Some(p.parent()?.join("player.key"))
 }
 
 /// Our older race recordings (`.mhr`) live beside the hiscores.
@@ -186,28 +242,35 @@ impl Table {
         d
     }
 
-    /// The built-in table of motor.exe (10 rows of "DI dude n") with the race time scaled by `scale`.
-    pub fn defaults(root: &Path, scale: u32) -> Table {
-        let mut entries = match motor_data::fs::read(root, "motor.exe") {
-            Ok(exe) if exe.len() >= DEFAULTS_AT + TABLE => Self::parse(&exe[DEFAULTS_AT..DEFAULTS_AT + TABLE]),
-            _ => vec![Entry { lap_ms: 240_000, race_ms: 240_000, ..Entry::default() }; ENTRIES],
-        };
-        for e in &mut entries {
-            e.race_ms = e.race_ms.saturating_mul(scale);
-        }
+    /// The built-in table of motor.exe (10 rows of "DI dude n", `Entry::built_in`) with the race time scaled by `scale`
+    /// (`Kind::scale`).
+    pub fn defaults(scale: u32) -> Table {
+        let entries = (0..ENTRIES)
+            .map(|i| {
+                let mut e = Entry::built_in(i);
+                e.race_ms = e.race_ms.saturating_mul(scale);
+                e
+            })
+            .collect();
         Table { entries, dirty: false }
     }
 
-    /// The defaults from motor.exe with the race time scaled by `scale` (the laps for BR and
-    /// SR, `0x447213`; BL keeps them), then the file over them when there is one
-    /// (`0x447028`: at most 0x230 bytes are read).
-    pub fn load(root: &Path, dir: Option<&Path>, name: &str, scale: u32) -> Table {
-        let mut entries = Self::defaults(root, scale).entries;
+    /// The defaults with the race time scaled by `scale`, then the file over them when there is one (`0x447028`: at most
+    /// 0x230 bytes are read). A row of the file that is not plausible (`Entry::plausible`) is ignored: the built-in row of its
+    /// place stands in for it. The file itself is left as it is until a run is inserted and the table saved.
+    pub fn load(dir: Option<&Path>, name: &str, scale: u32) -> Table {
+        let defaults = Self::defaults(scale);
+        let mut entries = defaults.entries.clone();
         if let Some(d) = dir.and_then(|d| std::fs::read(d.join(name)).ok()) {
-            let mut buf = Table { entries: entries.clone(), dirty: false }.bytes();
+            let mut buf = defaults.bytes();
             let n = d.len().min(TABLE);
             buf[..n].copy_from_slice(&d[..n]);
             entries = Self::parse(&buf);
+            for (e, built_in) in entries.iter_mut().zip(&defaults.entries) {
+                if !e.plausible() {
+                    *e = built_in.clone();
+                }
+            }
         }
         Table { entries, dirty: false }
     }
@@ -241,6 +304,23 @@ impl Table {
         std::fs::create_dir_all(dir)?;
         std::fs::write(dir.join(name), self.bytes())
     }
+}
+
+/// One run into the table of `kind` (`0x4475c0` / `0x4475ec` place, `0x447738` insert, `0x44753c` save): `ms` is the lap time in
+/// the best-lap table, else the race time. The table is written only when the run places; without a `dir` (a headless shot)
+/// nothing is read or written. Returns the table as loaded, as it is now, and the 1-based place (0 = not in the top ten).
+pub fn enter(dir: Option<&Path>, kind: Kind, track: &str, laps: u32, diff: Difficulty, entry: &Entry, ms: u32) -> (Table, Table, usize) {
+    let name = file_name(kind, track, laps, diff, false);
+    let before = Table::load(dir, &name, kind.scale(laps));
+    let mut after = before.clone();
+    let at = after.place(ms, kind == Kind::BestLap);
+    after.insert(at, entry.clone());
+    if let Some(dir) = dir {
+        if let Err(e) = after.save(dir, &name) {
+            log::warn!(target: "data", "hiscores: {e}");
+        }
+    }
+    (before, after, at)
 }
 
 /// REMASTER Results (#94): one ranking table as the race left it, for the Records tab.
@@ -473,5 +553,82 @@ mod tests {
         let v = RankView::new(Kind::BestLap, true, at, &before, &after, &defaults);
         assert_eq!((v.at, v.pb, v.rows.len()), (0, false, 2));
         assert!(v.default.iter().all(|&d| d));
+    }
+
+    /// The built-in rows are the 1998 motor.exe's table (skipped when the install is not at hand or is another build).
+    #[test]
+    fn built_in_rows_are_the_1998_exes_table() {
+        const EXE_TABLE_AT: usize = 0x4b0390 - 0x4a4000 + 0xa2a00;
+        let Ok(exe) = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../installed_game/motor.exe")) else { return };
+        if exe.get(EXE_TABLE_AT + 4..EXE_TABLE_AT + 13) != Some(b"DI dude 1") {
+            return;
+        }
+        assert_eq!(Table::defaults(1).entries, Table::parse(&exe[EXE_TABLE_AT..EXE_TABLE_AT + TABLE]));
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("motorhead-hiscore-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// A file written under the old fixed offset on a patch 3.x exe: two real runs, then garbage rows (names with control
+    /// bytes, laps of hundreds of hours, a saturated race time). They are ignored on load, the file is left as it is.
+    #[test]
+    fn malformed_rows_are_ignored_and_the_file_is_untouched() {
+        let dir = scratch("garbage");
+        let mut t = Table::defaults(1);
+        t.entries[0] = Entry { name: "Player".into(), car: "AVALANCHE".into(), lap_ms: 25_717, ..Entry::default() };
+        t.entries[1] = Entry { name: "Player".into(), car: "AVALANCHE".into(), lap_ms: 25_850, ..Entry::default() };
+        let mut d = t.bytes();
+        for i in 2..ENTRIES {
+            let r = &mut d[i * ENTRY..(i + 1) * ENTRY];
+            r[0..4].copy_from_slice(&0x8312_4455u32.to_le_bytes());
+            r[4..9].copy_from_slice(&[b'U', 0x07, b'E', 0x1f, b'X']);
+            r[0x1c..0x1e].copy_from_slice(&[b'E', 0x02]);
+            r[0x2c..0x30].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+            r[0x30..0x34].copy_from_slice(&(4_000_000_000u32 - i as u32).to_le_bytes());
+            r[0x34..0x38].copy_from_slice(&u32::MAX.to_le_bytes());
+        }
+        std::fs::write(dir.join("BLMN00OkkunSpeedway.MHI"), &d).unwrap();
+        let loaded = Table::load(Some(&dir), "BLMN00OkkunSpeedway.MHI", 1);
+        assert_eq!(loaded.entries[..2], t.entries[..2]);
+        assert_eq!(loaded.entries[2..], Table::defaults(1).entries[2..]);
+        assert_eq!(std::fs::read(dir.join("BLMN00OkkunSpeedway.MHI")).unwrap(), d);
+        // a lap that beats the built-in rows takes the third place
+        assert_eq!(loaded.place(27_000, true), 3);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn real_rows_are_plausible() {
+        assert!(Table::defaults(25).entries.iter().all(Entry::plausible));
+        assert!(Entry { name: "Zoë".into(), car: "TITAN".into(), lap_ms: 3_600_000, ..Entry::default() }.plausible());
+        assert!(!Entry { name: "a\u{1}".into(), ..Entry::default() }.plausible());
+        assert!(!Entry { lap_ms: 3_600_001, ..Entry::default() }.plausible());
+        assert!(!Entry { score: 10_001, ..Entry::default() }.plausible());
+    }
+
+    #[test]
+    fn enter_places_saves_and_reloads() {
+        let dir = scratch("enter");
+        let me = Entry { name: "Raptor".into(), car: "Adder Mk2".into(), lap_ms: 27_100, race_ms: 0, ..Entry::default() };
+        // no folder: worked out, not written
+        let (_, after, at) = enter(None, Kind::BestLap, "OkkunSpeedway", 3, Difficulty::Easy, &me, 27_100);
+        assert_eq!((at, after.entries[0].name.as_str()), (1, "Raptor"));
+        assert!(!dir.join("BLMN00OkkunSpeedway.MHI").exists());
+        let (before, after, at) = enter(Some(&dir), Kind::BestLap, "OkkunSpeedway", 3, Difficulty::Easy, &me, 27_100);
+        assert_eq!((at, before.entries[0].name.as_str(), after.entries[0].name.as_str()), (1, "DI dude 1", "Raptor"));
+        let slower = Entry { lap_ms: 28_000, ..me.clone() };
+        let (_, again, at) = enter(Some(&dir), Kind::BestLap, "OkkunSpeedway", 3, Difficulty::Easy, &slower, 28_000);
+        assert_eq!((at, again.entries[0].lap_ms, again.entries[1].lap_ms), (2, 27_100, 28_000));
+        // a race over 3 laps goes into its own file, the race time against the built-in rows x 3
+        let race = Entry { race_ms: 90_000, ..me };
+        let (_, _, at) = enter(Some(&dir), Kind::BestRace, "OkkunSpeedway", 3, Difficulty::Easy, &race, 90_000);
+        assert_eq!(at, 1);
+        assert_eq!(Table::load(Some(&dir), "BRMN03OkkunSpeedway.MHI", 3).entries[0].race_ms, 90_000);
+        assert_eq!(Table::load(Some(&dir), "BLMN00OkkunSpeedway.MHI", 1).entries[1].lap_ms, 28_000);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

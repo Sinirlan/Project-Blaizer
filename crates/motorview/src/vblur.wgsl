@@ -2,7 +2,7 @@
 // the original; its MotionBlur is the frame blend of blur.wgsl].
 // 1. vs_vel / fs_vel: the cars into a velocity target (screen motion in uv since the last
 //    frame, linear depth, coverage), with a depth buffer of their own.
-// 2. fs_motion: every pixel's blur vector, linear depth and shadow factor once into a target
+// 2. fs_motion: every pixel's blur vector, linear depth and car shadow factor once into a target
 //    (the car's velocity where a car is in front, else the camera's: the depth reprojected with the
 //    previous view-projection), so the taps of fs_blur only read it instead of redoing the work.
 //    fs_blur: per pixel, the velocity is the car's where a car is in front, else the camera's
@@ -54,26 +54,21 @@ struct BlurU {
     prev_view_proj: mat4x4<f32>,
     // x: shutter (share of the frame's motion), y: longest blur in pixels, z: near, w: far
     p: vec4<f32>,
-    // x: frame number (tap jitter), y: MSAA samples of `depth`, z: how much a full car shadow darkens the world (0: none
-    // or not from the shadow map), w: the exponent of that darkening in the target (2.2 linear)
+    // x: frame number (tap jitter), y: MSAA samples of `depth`, z: 1 = the main pass drew the car shadows' factor
+    // (`shade_tex`), w: the target's gamma exponent (2.2 linear)
     q: vec4<f32>,
     // for the late sparks (`vs_spark`)
     view_proj: mat4x4<f32>,
 }
-// render.rs `ShadowMap` (as shader.wgsl's ShadowU: world -> light clip, z: depth bias)
-struct ShadowU {
-    vp: mat4x4<f32>,
-    p: vec4<f32>,
-}
 @group(0) @binding(0) var scene: texture_2d<f32>;
-// (unused since the taps read whole pixels; kept in the layout)
+// (the taps read whole pixels; the sampler is not used)
 @group(0) @binding(1) var samp: sampler;
 @group(0) @binding(2) var depth: DEPTH_TEX;
 @group(0) @binding(3) var vel: texture_2d<f32>;
 @group(0) @binding(4) var<uniform> u: BlurU;
-@group(0) @binding(5) var<uniform> sh_u: ShadowU;
-@group(0) @binding(6) var sh_map: texture_depth_2d;
-@group(0) @binding(7) var sh_samp: sampler_comparison;
+// REMASTER (#690): what the car shadows left of each pixel's colour, as the scene pass drew it (shader.wgsl `px_shade`, in
+// the target's space; resolved under MSAA, where a car's samples count as 1)
+@group(0) @binding(5) var shade_tex: texture_2d<f32>;
 // fs_motion's target (xy: blur vector in pixels, z: linear depth, w: shadow factor, negative on
 // car pixels: TAA reads only xy and z); a 1x1 dummy in its own pass
 @group(0) @binding(8) var motion_tex: texture_2d<f32>;
@@ -89,54 +84,8 @@ fn vs_blur(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
     return vec4<f32>(uv * 2.0 - 1.0, 0.0, 1.0);
 }
 
-// What the car shadows leave of the world's colour at `p` (1 = lit): shader.wgsl `shadow_vis`
-// (3x3 PCF on bilinear compares = a tent over 4x4 texels, here from four gathers, same weights)
-// and its world darkening, in the target's colour space. The blur works on the world without
-// its shadows and puts the centre's back: the road streaks under a shadow that stays sharp.
-const OVERHEAD_TAPS: i32 = 16;
-fn shadow_factor(p: vec3<f32>) -> f32 {
-    if (u.q.z <= 0.0) {
-        return 1.0;
-    }
-    let lp = sh_u.vp * vec4<f32>(p, 1.0);
-    let uv = vec2<f32>(lp.x * 0.5 + 0.5, 0.5 - lp.y * 0.5);
-    let e = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
-    if (e <= 0.0 || lp.z <= 0.0 || lp.z >= 1.0) {
-        return 1.0;
-    }
-    var sum = 0.0;
-    let z = lp.z - sh_u.p.z;
-    if (sh_u.p.w > 0.0) {
-        // overhead mode: the disk of shader.wgsl `shadow_vis`, same hash, so the divided-out shadow matches
-        let h = fract(sin(dot(floor(p.xz * 256.0), vec2<f32>(12.9898, 78.233))) * 43758.5453);
-        for (var k = 0; k < OVERHEAD_TAPS; k++) {
-            let a = 2.39996323 * f32(k) + 6.2831853 * h;
-            let r = sqrt((f32(k) + 0.5) / f32(OVERHEAD_TAPS)) * sh_u.p.w;
-            sum += textureSampleCompareLevel(sh_map, sh_samp, uv + vec2<f32>(cos(a), sin(a)) * r, z);
-        }
-        sum = sum / f32(OVERHEAD_TAPS) * 9.0;
-    } else {
-        let n = vec2<f32>(textureDimensions(sh_map));
-        let t = uv * n - 0.5;
-        let i0 = floor(t);
-        let f = t - i0;
-        let wx = array<f32, 4>(1.0 - f.x, 1.0, 1.0, f.x);
-        let wy = array<f32, 4>(1.0 - f.y, 1.0, 1.0, f.y);
-        for (var k = 0; k < 4; k++) {
-            let a = (k % 2) * 2;
-            let b = (k / 2) * 2;
-            // the 2x2 texels from (i0 - 1 + a, i0 - 1 + b): x = (0, 1), y = (1, 1), z = (1, 0), w = (0, 0)
-            let g = textureGatherCompare(sh_map, sh_samp, (i0 + vec2<f32>(f32(a), f32(b))) / n, z);
-            sum += (g.w * wx[a] + g.z * wx[a + 1]) * wy[b] + (g.x * wx[a] + g.y * wx[a + 1]) * wy[b + 1];
-        }
-    }
-    let inside = smoothstep(0.0, 0.06, e);
-    let vis = mix(1.0, sum / 9.0, inside);
-    return pow(1.0 - (1.0 - vis) * u.q.z, u.q.w);
-}
-
 struct Motion {
-    // blur vector in pixels, linear depth, the car shadows' factor (`shadow_factor`; 1 on cars)
+    // blur vector in pixels, linear depth, the car shadows' factor (`shade_tex`; 1 on cars)
     v: vec2<f32>,
     z: f32,
     shade: f32,
@@ -196,13 +145,9 @@ fn compute_motion(px: vec2<i32>, size: vec2<f32>) -> Motion {
         let ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, d, 1.0);
         let w = u.inv_view_proj * ndc;
         let p = w.xyz / w.w;
-        shade = shadow_factor(p);
-        // MSAA: an edge pixel's colour is the resolve of its samples, but the factor is sample
-        // 0's. Only the share on sample 0's surface is un-shadowed, the rest counts as lit: a
-        // car's outline over its shadow (colour mostly car, factor the road's) would otherwise
-        // be divided into bright dots along the streaks.
-        if (ns > 1) {
-            shade = mix(1.0, shade, same / f32(ns));
+        // (#690: the factor resolves like the colour, so a car's outline over its shadow is not divided into bright dots)
+        if (u.q.z > 0.5) {
+            shade = max(textureLoad(shade_tex, px, 0).r, 1e-3);
         }
         let prev = u.prev_view_proj * vec4<f32>(p, 1.0);
         m = uv_motion(ndc, prev);
@@ -283,21 +228,89 @@ struct SparkOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) uv: vec2<f32>,
     @location(1) color: vec4<f32>,
+    // #757 phase 3: a VTOL jet's flags (`jet_shape`), 0 for a spark
+    @location(2) jet: vec3<f32>,
 }
 
 @vertex
-fn vs_spark(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) color: vec4<f32>) -> SparkOut {
-    return SparkOut(u.view_proj * vec4<f32>(pos, 1.0), uv, color);
+fn vs_spark(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) color: vec4<f32>, @location(4) normal: vec3<f32>) -> SparkOut {
+    return SparkOut(u.view_proj * vec4<f32>(pos, 1.0), uv, color, normal);
 }
+// REMASTER (#757 phase 3) the Olympos VTOL's jets, drawn with the sparks [design choice: the look of the user's reference
+// GIF, a pale blue-white column of even width with white shock diamonds, fading through lavender to a pink tail]. The
+// quads come from render.rs `jet_quad`: normal x = kind + thrust / 2 (kind 1 plume, 2 nozzle glow), y = the flicker
+// phase, z = the plume's length (m); a plume's uv.x runs nozzle 0 .. tail 1, uv.y across. The twin of this code is in
+// shader.wgsl `jet_shape` (keep both the same).
+const JET_CORE: vec3<f32> = vec3<f32>(0.86, 0.94, 1.0);
+const JET_MID: vec3<f32> = vec3<f32>(0.80, 0.80, 1.0);
+const JET_TAIL: vec3<f32> = vec3<f32>(0.92, 0.66, 0.90);
+const JET_DIAMOND_RGB: vec3<f32> = vec3<f32>(1.0, 1.0, 1.0);
+// the plume's brightness at full thrust, and its core's share
+const JET_BRIGHT: f32 = 0.55;
+const JET_CORE_SHARE: f32 = 0.6;
+// shock diamonds, arrowheads as in the reference: spacing (m), the tip's length towards the nozzle and the fade's down
+// the plume (m), width (a share of the plume's half width), first one's distance from the nozzle (m), how fast they fade
+// along the plume (m), brightness, the thrust share from which they show
+const JET_DIAMOND_GAP: f32 = 1.3;
+const JET_DIAMOND_TIP: f32 = 0.35;
+const JET_DIAMOND_TAIL: f32 = 0.3;
+const JET_DIAMOND_WIDTH: f32 = 0.5;
+const JET_DIAMOND_START: f32 = 0.6;
+const JET_DIAMOND_DECAY: f32 = 3.0;
+const JET_DIAMOND: f32 = 1.4;
+const JET_DIAMOND_FROM: f32 = 0.5;
+// the edge's ripple (share of the width) and the tail's fade (share of the length)
+const JET_RIPPLE: f32 = 0.12;
+const JET_FADE: f32 = 0.55;
+// the nozzle glow's brightness at idle and at full thrust
+const JET_GLOW_IDLE: f32 = 0.3;
+const JET_GLOW_FULL: f32 = 0.9;
+
+// (gamma colour, intensity) of a jet fragment
+fn jet_shape(uv: vec2<f32>, n: vec3<f32>) -> vec4<f32> {
+    let kind = floor(n.x + 0.01);
+    let thrust = clamp((n.x - kind) * 2.0, 0.0, 1.0);
+    let ph = n.y * 6.2831853;
+    if (kind > 1.5) {
+        let q = uv * 2.0 - 1.0;
+        let r2 = dot(q, q);
+        let glow = exp(-r2 * 6.0) * (1.0 - smoothstep(0.7, 1.0, sqrt(r2)));
+        return vec4<f32>(JET_CORE, glow * mix(JET_GLOW_IDLE, JET_GLOW_FULL, thrust));
+    }
+    let len = max(n.z, 1e-3);
+    let d = uv.x * len;
+    // a wavy edge travelling down the plume
+    let wave = 1.0 + JET_RIPPLE * (sin(d * 2.3 - ph) + 0.6 * sin(d * 5.3 - ph * 1.7 + 1.1));
+    let a = (uv.y * 2.0 - 1.0) / max(wave, 0.3);
+    let body = mix(exp(-a * a * 1.2), exp(-a * a * 5.0), JET_CORE_SHARE) * (1.0 - smoothstep(0.8, 1.0, abs(a)));
+    // shock diamonds: a point towards the nozzle widening over the tip, fading down the plume after its widest
+    let cell = (d - JET_DIAMOND_START) / JET_DIAMOND_GAP;
+    let o = (fract(cell + 0.5) - 0.5) * JET_DIAMOND_GAP;
+    let w = JET_DIAMOND_WIDTH * clamp((o + JET_DIAMOND_TIP) / JET_DIAMOND_TIP, 0.0, 1.0);
+    let rhomb = (1.0 - smoothstep(0.5, 1.0, abs(a) / max(w, 1e-3))) * select(1.0, exp(-o / JET_DIAMOND_TAIL), o > 0.0) * step(-JET_DIAMOND_TIP, o);
+    let diamonds = select(0.0, rhomb, cell > -0.5) * exp(-max(d - JET_DIAMOND_START, 0.0) / JET_DIAMOND_DECAY) * smoothstep(JET_DIAMOND_FROM, 1.0, thrust) * (0.85 + 0.15 * sin(ph * 1.3));
+    let along = smoothstep(0.0, 0.03, uv.x) * (1.0 - smoothstep(1.0 - JET_FADE, 1.0, uv.x));
+    var c = mix(JET_CORE, JET_MID, smoothstep(0.0, 0.5, uv.x));
+    c = mix(c, JET_TAIL, smoothstep(0.45, 1.0, uv.x));
+    let k = body * along * JET_BRIGHT * (0.5 + 0.5 * thrust) * (0.92 + 0.08 * sin(ph * 2.1));
+    let dk = diamonds * JET_DIAMOND * along;
+    let total = k + dk;
+    return vec4<f32>(mix(c, JET_DIAMOND_RGB, dk / max(total, 1e-4)), total);
+}
+
 
 @fragment
 fn fs_spark(i: SparkOut) -> @location(0) vec4<f32> {
     if (i.clip.z > textureLoad(depth, vec2<i32>(i.clip.xy), 0) + 2e-5) {
         discard;
     }
+    let hdr = u.q.w > 1.5;
+    if (i.jet.x > 0.5) {
+        let j = jet_shape(i.uv, i.jet);
+        return vec4<f32>(pow(j.rgb, vec3<f32>(u.q.w)) * j.a * i.color.a * select(1.0, 4.0, hdr), 1.0);
+    }
     let across = i.uv.y * 2.0 - 1.0;
     let shape = exp(-across * across * 6.0) * pow(i.uv.x, 1.5) * smoothstep(1.0, 0.9, i.uv.x);
-    let hdr = u.q.w > 1.5;
     let rgb = pow(i.color.rgb, vec3<f32>(u.q.w));
     return vec4<f32>(rgb * shape * i.color.a * select(1.0, 4.0, hdr), 1.0);
 }

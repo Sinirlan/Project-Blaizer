@@ -139,8 +139,8 @@ impl Game {
                 m.stroke(&[[at(53.0), cy], [at(63.0), cy]], false, d.w(1.5), Ends::Round, [0.749, 0.89, 0.953, 0.35], d.px);
                 b.mesh(&m);
             }
-            Self::results_portrait(b, d, &motorview::ui::duo_key(&row.place.p.picture), &row.place.p.nick.to_uppercase(), (at(80.0), cy - d.d(14.5), d.d(46.0), d.d(29.0)));
-            let nick = row.place.p.nick.to_uppercase();
+            Self::results_portrait(b, d, &motorview::ui::duo_key(&row.place.p.picture), &row.place.shown_nick(self.settings.ai_style).to_uppercase(), (at(80.0), cy - d.d(14.5), d.d(46.0), d.d(29.0)));
+            let nick = row.place.shown_nick(self.settings.ai_style).to_uppercase();
             let nw = txt(b, d, HudFont::Glass, 18.0, 0.5, if human { white } else { hex(G_TEXT, 1.0) }, &nick, at(136.0), oy, lh);
             if human {
                 txt(b, d, HudFont::Glass, 10.0, 1.5, hex(G_S1, 1.0), "YOU", at(136.0) + nw + d.d(8.0), oy, lh);
@@ -194,7 +194,7 @@ impl Game {
         let base = d.cap_top(HudFont::Glass, 40.0, top, Some(46.0)) + d.font(HudFont::Glass, 40.0, 1.0, WHITE).size;
         let unit = d.font(HudFont::GlassMed, 15.0, 1.0, hex(G_DIM, 1.0));
         b.font_text(HudFont::GlassMed, "IN THE DIVISION", x + w + d.d(6.0), d.cap_above(HudFont::GlassMed, 15.0, base), &unit);
-        let nick = |i: usize| rows[i].place.p.nick.to_uppercase();
+        let nick = |i: usize| rows[i].place.shown_nick(self.settings.ai_style).to_uppercase();
         let gap = if rows.len() < 2 {
             String::new()
         } else if me == 0 {

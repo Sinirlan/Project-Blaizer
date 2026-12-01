@@ -297,4 +297,4 @@ Warp by=0,0,-0.045 x=0.39,0;0.4,0.03;0.52,0.38;0.58,0.55;0.64,0.7;0.7,0.84;0.76,
 # `seams=1` (#387, as the Avalanche's, #177): [O] the original meets a long edge with two or more
 # shorter ones in places (T-junctions); cutting the open edges at those corners first closes the
 # seam. Mesh check, open edges 3,215 -> 3,185, no new defect.
-Refine step=0.04 seams=1
+Refine step=0.04 seams=1 max=0.2 thin=2

@@ -1,0 +1,18 @@
+# Rivals flights (#582), written by `motorrace --flights`: where the practising cars are in the air, in nodes of the
+# racing line. The line runs straight over them (crates/motor-sim/src/flights.rs, raceline.rs). Do not edit by hand:
+# learn them again, then practise again (`motorrace --practice`, `--practice-routes`).
+# track 3, cars 1,2,3,4,5,6,7,8,9,10,11,12,13,14, held laps with the table of the line as it was
+# 5 of 10 zones kept: those that made the 14 cars quicker when the track was practised with that zone alone
+# (scripts/flights-prove.sh); the others, with what they cost, as comments below
+nodes 4195
+line f2bf5da1
+flight 297 331  # 34 m, 202 km/h at the take-off, the line turns -6.1 deg, 14 of 14 cars; alone -0.82 s a lap (12 cars quicker, 1 slower)
+flight 2051 2091  # 40 m, 159 km/h at the take-off, the line turns -0.9 deg, 14 of 14 cars; alone -0.59 s a lap (11 cars quicker, 3 slower)
+flight 2561 2593  # 33 m, 238 km/h at the take-off, the line turns +6.4 deg, 14 of 14 cars; alone -0.34 s a lap (13 cars quicker, 1 slower)
+flight 3198 3224  # 26 m, 208 km/h at the take-off, the line turns -3.6 deg, 14 of 14 cars; alone -0.13 s a lap (13 cars quicker, 1 slower)
+flight 4103 4177  # 74 m, 252 km/h at the take-off, the line turns -5.4 deg, 14 of 14 cars; alone -0.51 s a lap (13 cars quicker, 1 slower)
+# not kept: 753 768  (16 m, 211 km/h at the take-off, the line turns -8.8 deg, 14 of 14 cars; alone +0.04 s a lap (5 cars quicker, 2 slower))
+# not kept: 932 958  (27 m, 245 km/h at the take-off, the line turns -12.0 deg, 14 of 14 cars; alone +0.40 s a lap (0 cars quicker, 14 slower))
+# not kept: 1975 2033  (57 m, 183 km/h at the take-off, the line turns -1.7 deg, 14 of 14 cars; alone +0.65 s a lap (0 cars quicker, 14 slower))
+# not kept: 2415 2435  (20 m, 273 km/h at the take-off, the line turns +4.3 deg, 13 of 14 cars; alone +1.16 s a lap (0 cars quicker, 14 slower))
+# not kept: 3760 3809  (49 m, 210 km/h at the take-off, the line turns -10.4 deg, 14 of 14 cars; alone +0.58 s a lap (2 cars quicker, 12 slower))

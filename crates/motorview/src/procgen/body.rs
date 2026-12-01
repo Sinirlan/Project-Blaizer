@@ -133,6 +133,14 @@ pub struct BodyStyle {
     /// it (a T-junction's long side), so the seam pairs whole (`super::smooth::refine`); per
     /// recipe until the other cars are checked with it
     pub refine_seams: bool,
+    /// REMASTER (#215): the adaptive refine, on when above `refine`: an edge between two sharp
+    /// faces (no smooth edge) out of every warp's reach is cut at `refine_thin` x
+    /// the narrower face's width, clamped to `refine`..`refine_max` (m); a flat face gets a graded
+    /// Delaunay instead of the lattice (`super::smooth::refine`, `body_parts_stats`). 0: off, the
+    /// mesh as before
+    pub refine_max: f32,
+    /// the adaptive refine's spacing per metre of face width (`Refine thin=`, default 2)
+    pub refine_thin: f32,
 }
 
 impl BodyStyle {
@@ -1014,6 +1022,41 @@ fn face_area(f: &Face) -> f32 {
     (0..n).map(|i| Vec3::from(f.pts[i]).cross(Vec3::from(f.pts[(i + 1) % n]))).sum::<Vec3>().length() * 0.5
 }
 
+/// REMASTER (#215): how far (deg) a face's corner normals may lie from its plane's and still
+/// count as one normal (the adaptive refine's flat faces: graded, no lattice; a twisted one too,
+/// its inner points follow the corners by mean value weights like the lattice's)
+const FLAT_DEG: f32 = 1.0;
+/// REMASTER (#215): the corner normals' spread (deg) at which a curved face keeps the refine's
+/// lattice step; under it the step grows by `LATTICE_DEG / spread`, up to `LATTICE_MAX` times
+/// (the adaptive refine): a face whose normals turn 2.5 deg shades the same on an 8 cm lattice.
+/// [I] tuned by pixel diff against #213's mesh (#215 phase 1: 3 / 3 and 5 / 4 left the same
+/// diffs, only the bevel edges').
+const LATTICE_DEG: f32 = 5.0;
+/// REMASTER (#215): the most the adaptive refine stretches a curved face's lattice step
+const LATTICE_MAX: f32 = 4.0;
+
+/// REMASTER (#215): per face of `faces`, its width (2 x area / perimeter) if it is sharp: no
+/// smooth edge, so every corner normal is its own and the shading along its edges is one colour
+/// however they are cut (a twisted face too: its edges are still straight lines), else None. The
+/// adaptive refine cuts the edges between two sharp faces by their width
+/// (`super::smooth::refine_adaptive`).
+pub(super) fn sharp_widths(faces: &[Face], smooth_deg: f32) -> Vec<Option<f32>> {
+    let cage = Cage::new(faces, smooth_deg);
+    let mut out = vec![None; faces.len()];
+    for f in 0..cage.v.len() {
+        if cage.edge[f].iter().any(|e| matches!(e, Edge::Smooth(..))) {
+            continue;
+        }
+        let l = cage.len(f);
+        let perimeter: f32 = (0..l).map(|k| cage.at(f, k).distance(cage.at(f, k + 1))).sum();
+        let i = cage.src[f].0;
+        if perimeter > 0.0 {
+            out[i] = Some(2.0 * face_area(&faces[i]) / perimeter);
+        }
+    }
+    out
+}
+
 /// The refined body, or an empty list if nothing survives welding.
 pub fn body(faces: &[Face], st: &BodyStyle) -> Vec<Vertex> {
     body_parts(faces, st).0
@@ -1031,6 +1074,34 @@ fn put(out: &mut Vec<Vertex>, src: &mut Vec<usize>, f: usize, t: [Vertex; 3]) {
 /// `body`, and per triangle the index in `faces` of the face it was built from (a bevel strip's
 /// segment: the nearer face's; #292, the parts of the OBJ export).
 pub fn body_parts(faces: &[Face], st: &BodyStyle) -> (Vec<Vertex>, Vec<usize>) {
+    let (out, src, _) = body_parts_stats(faces, st);
+    (out, src)
+}
+
+/// #215 phase 0: where a refined body's triangles come from, before `merge_close` and
+/// `drop_folds` thin them; `zone` counts (across the first four) the ones on faces a curved
+/// zone made (`Face::smooth_deg` set by `smooth`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BodyStats {
+    /// faces triangulated by the lattice remesh (`Face::remesh`)
+    pub lattice: usize,
+    /// of `lattice`, the flat faces the adaptive refine graded instead (#215 phase 1)
+    pub graded: usize,
+    /// faces ear-clipped from their outline alone
+    pub plain: usize,
+    /// the bevel strips across creases and smooth edges
+    pub strips: usize,
+    /// the corner fans round welded vertices
+    pub fans: usize,
+    /// of the four above, the triangles on curved-zone faces
+    pub zone: usize,
+    /// merged away or dropped as folds at the end
+    pub dropped: usize,
+}
+
+/// `body_parts`, and the triangle breakdown (#215)
+pub fn body_parts_stats(faces: &[Face], st: &BodyStyle) -> (Vec<Vertex>, Vec<usize>, BodyStats) {
+    let mut stats = BodyStats::default();
     // REMASTER: a face of no area (the arch tunnels' leftovers, outlines on a line) draws
     // nothing and bred strips and fans of nothing round it
     let keep: Vec<usize> = (0..faces.len()).filter(|&i| face_area(&faces[i]) > 1e-6).collect();
@@ -1230,6 +1301,8 @@ pub fn body_parts(faces: &[Face], st: &BodyStyle) -> (Vec<Vertex>, Vec<usize>) {
         .collect();
 
     // Faces (a rounded arch leaves the panels round it concave).
+    let mut lattice_tris = 0;
+    let adaptive = st.refine > 0.0 && st.refine_max > st.refine;
     for f in 0..nf {
         // the first edge laid into the plane: on a warped face (a window twists 13 mm) the
         // edge itself leans out of it, and the skewed axes folded the outline over in 2D
@@ -1242,7 +1315,18 @@ pub fn body_parts(faces: &[Face], st: &BodyStyle) -> (Vec<Vertex>, Vec<usize>) {
             // lattice inside and a Delaunay triangulation instead of ear clipping's slivers fanning to its far corners;
             // an inner point shades by the corners' normals through mean value coordinates: the
             // gradient Gouraud spread over the fan, without the fan's seams
-            let (pts, tris) = super::smooth::flat_mesh(&p[f], cage.n[f], h);
+            // REMASTER (#215): a face of one normal needs no lattice to shade: graded (its inner
+            // points still follow a twisted face's corners below); a face whose normals turn a
+            // little gets a coarser lattice
+            let spread = normal[f].iter().map(|m| m.dot(cage.n[f]).clamp(-1.0, 1.0).acos().to_degrees()).fold(0.0f32, f32::max);
+            let graded = adaptive && spread < FLAT_DEG;
+            let (pts, tris) = if graded {
+                super::smooth::flat_mesh_graded(&p[f], cage.n[f], h)
+            } else if adaptive {
+                super::smooth::flat_mesh(&p[f], cage.n[f], h * (LATTICE_DEG / spread).clamp(1.0, LATTICE_MAX))
+            } else {
+                super::smooth::flat_mesh(&p[f], cage.n[f], h)
+            };
             let vert: Vec<Vertex> = pts
                 .iter()
                 .map(|&(q, corner)| match corner {
@@ -1258,8 +1342,13 @@ pub fn body_parts(faces: &[Face], st: &BodyStyle) -> (Vec<Vertex>, Vec<usize>) {
                     }
                 })
                 .collect();
+            let before = out.len();
             for t in tris {
                 put(&mut out, &mut src, f, t.map(|i| vert[i]));
+            }
+            lattice_tris += (out.len() - before) / 3;
+            if graded {
+                stats.graded += (out.len() - before) / 3;
             }
             continue;
         }
@@ -1268,6 +1357,9 @@ pub fn body_parts(faces: &[Face], st: &BodyStyle) -> (Vec<Vertex>, Vec<usize>) {
         }
     }
 
+    stats.lattice = lattice_tris;
+    stats.plain = out.len() / 3 - lattice_tris;
+    let faces_end = out.len();
     // Strips between neighbouring faces: a quadratic bevel across a crease (control point on
     // the original edge), a straight quad across a smooth edge. `curve[(f, k)]` keeps the
     // strip's end at corner (f, k), from f to the neighbour, for the corner fans.
@@ -1305,7 +1397,11 @@ pub fn body_parts(faces: &[Face], st: &BodyStyle) -> (Vec<Vertex>, Vec<usize>) {
             // edges came out 2 mm by 40 mm in two segments. A wide bevel keeps its accuracy: on
             // a long uncut edge its triangles are long whatever the count
             let width = ends.iter().map(|(x, y, _)| x.0.distance(y.0)).fold(f32::MAX, f32::min);
-            let cap = if bend <= 6.0 * tol { ((width / ((b - a).length() * 0.0875)).floor() as usize).max(1) } else { usize::MAX };
+            // REMASTER (#215): the adaptive refine's longer cuts count as `refine` long: one
+            // segment on a 20 cm piece split the strip's paint along its diagonal (the Python's
+            // tail panel line came out stepped); the count stays the step-cut mesh's
+            let len = if adaptive { (b - a).length().min(st.refine) } else { (b - a).length() };
+            let cap = if bend <= 6.0 * tol { ((width / (len * 0.0875)).floor() as usize).max(1) } else { usize::MAX };
             (need, cap)
         } else {
             (1, usize::MAX)
@@ -1401,6 +1497,8 @@ pub fn body_parts(faces: &[Face], st: &BodyStyle) -> (Vec<Vertex>, Vec<usize>) {
         }
     }
 
+    stats.strips = (out.len() - faces_end) / 3;
+    let strips_end = out.len();
     // Corner fans: the ring of face corners and strip ends round each welded vertex.
     let mut done: HashSet<(usize, usize)> = HashSet::new();
     for f in 0..nf {
@@ -1477,10 +1575,14 @@ pub fn body_parts(faces: &[Face], st: &BodyStyle) -> (Vec<Vertex>, Vec<usize>) {
     // REMASTER: the insets of two faces round a corner, or a strip's end and a face's corner,
     // can land a fraction of a millimetre apart: the fans and strips between them were slivers
     // with an edge of nothing (the Titan's scoop frames, its exhaust recess)
+    stats.fans = (out.len() - strips_end) / 3;
+    stats.zone = src.iter().filter(|&&f| faces[cage.src[f].0].smooth_deg > 0.0).count();
+    let built = out.len() / 3;
     merge_close(&mut out, Some(&mut src), MERGE);
     drop_folds(&mut out, &mut src);
+    stats.dropped = built - out.len() / 3;
     let src = src.into_iter().map(|f| keep[cage.src[f].0]).collect();
-    (out, src)
+    (out, src, stats)
 }
 
 /// Drop the triangles of `tris` that come in pairs on the same three points, both (with their
@@ -1742,7 +1844,7 @@ mod tests {
     /// faces out
     #[test]
     fn cube_bevels_inside() {
-        let st = BodyStyle { bevel: 0.05, segments: 4, bevel_tol: 0.001, smooth_deg: 9.0, arch_step_deg: 0.0, arch_clearance: 0.0, arch_lip: 0.0, drop: 0.0, centre: 0.0, glass: None, flat_glass: Vec::new(), lamps: Vec::new(), vents: Vec::new(), chamfers: Vec::new(), panels: Vec::new(), splitter: None, wing: None, fins: None, foils: Vec::new(), paints: Vec::new(), mirror_copies: Vec::new(), pushes: Vec::new(), slices: Vec::new(), thickens: Vec::new(), mirror_glass: None, carbon: Vec::new(), exhaust: None, diffusers: Vec::new(), smooths: Vec::new(), warps: Vec::new(), refine: 0.0, refine_seams: false };
+        let st = BodyStyle { bevel: 0.05, segments: 4, bevel_tol: 0.001, smooth_deg: 9.0, arch_step_deg: 0.0, arch_clearance: 0.0, arch_lip: 0.0, drop: 0.0, centre: 0.0, glass: None, flat_glass: Vec::new(), lamps: Vec::new(), vents: Vec::new(), chamfers: Vec::new(), panels: Vec::new(), splitter: None, wing: None, fins: None, foils: Vec::new(), paints: Vec::new(), mirror_copies: Vec::new(), pushes: Vec::new(), slices: Vec::new(), thickens: Vec::new(), mirror_glass: None, carbon: Vec::new(), exhaust: None, diffusers: Vec::new(), smooths: Vec::new(), warps: Vec::new(), refine: 0.0, refine_seams: false, refine_max: 0.0, refine_thin: 2.0 };
         let v = body(&cube(), &st);
         for p in v.iter().map(|v| Vec3::from(v.pos)) {
             assert!(p.x >= -1e-5 && p.x <= 1.0 + 1e-5 && p.y >= -1e-5 && p.y <= 1.0 + 1e-5 && -p.z >= -1e-5 && -p.z <= 1.0 + 1e-5, "{p}");
@@ -1772,7 +1874,7 @@ mod tests {
     /// area in front is skipped), and a triangle lies on or next to the face it names
     #[test]
     fn body_parts_name_their_faces() {
-        let st = BodyStyle { bevel: 0.05, segments: 4, bevel_tol: 0.001, smooth_deg: 9.0, arch_step_deg: 0.0, arch_clearance: 0.0, arch_lip: 0.0, drop: 0.0, centre: 0.0, glass: None, flat_glass: Vec::new(), lamps: Vec::new(), vents: Vec::new(), chamfers: Vec::new(), panels: Vec::new(), splitter: None, wing: None, fins: None, foils: Vec::new(), paints: Vec::new(), mirror_copies: Vec::new(), pushes: Vec::new(), slices: Vec::new(), thickens: Vec::new(), mirror_glass: None, carbon: Vec::new(), exhaust: None, diffusers: Vec::new(), smooths: Vec::new(), warps: Vec::new(), refine: 0.0, refine_seams: false };
+        let st = BodyStyle { bevel: 0.05, segments: 4, bevel_tol: 0.001, smooth_deg: 9.0, arch_step_deg: 0.0, arch_clearance: 0.0, arch_lip: 0.0, drop: 0.0, centre: 0.0, glass: None, flat_glass: Vec::new(), lamps: Vec::new(), vents: Vec::new(), chamfers: Vec::new(), panels: Vec::new(), splitter: None, wing: None, fins: None, foils: Vec::new(), paints: Vec::new(), mirror_copies: Vec::new(), pushes: Vec::new(), slices: Vec::new(), thickens: Vec::new(), mirror_glass: None, carbon: Vec::new(), exhaust: None, diffusers: Vec::new(), smooths: Vec::new(), warps: Vec::new(), refine: 0.0, refine_seams: false, refine_max: 0.0, refine_thin: 2.0 };
         let mut faces = vec![face(&[[0.0; 3], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]], [0.0, 0.0, 1.0])];
         faces.extend(cube());
         let (v, src) = body_parts(&faces, &st);
@@ -1793,7 +1895,7 @@ mod tests {
     /// body stays watertight and inside the cube (#232: each kept its own, a T-junction)
     #[test]
     fn crease_fan_shares_its_inset() {
-        let st = BodyStyle { bevel: 0.05, segments: 4, bevel_tol: 0.001, smooth_deg: 9.0, arch_step_deg: 0.0, arch_clearance: 0.0, arch_lip: 0.0, drop: 0.0, centre: 0.0, glass: None, flat_glass: Vec::new(), lamps: Vec::new(), vents: Vec::new(), chamfers: Vec::new(), panels: Vec::new(), splitter: None, wing: None, fins: None, foils: Vec::new(), paints: Vec::new(), mirror_copies: Vec::new(), pushes: Vec::new(), slices: Vec::new(), thickens: Vec::new(), mirror_glass: None, carbon: Vec::new(), exhaust: None, diffusers: Vec::new(), smooths: Vec::new(), warps: Vec::new(), refine: 0.0, refine_seams: false };
+        let st = BodyStyle { bevel: 0.05, segments: 4, bevel_tol: 0.001, smooth_deg: 9.0, arch_step_deg: 0.0, arch_clearance: 0.0, arch_lip: 0.0, drop: 0.0, centre: 0.0, glass: None, flat_glass: Vec::new(), lamps: Vec::new(), vents: Vec::new(), chamfers: Vec::new(), panels: Vec::new(), splitter: None, wing: None, fins: None, foils: Vec::new(), paints: Vec::new(), mirror_copies: Vec::new(), pushes: Vec::new(), slices: Vec::new(), thickens: Vec::new(), mirror_glass: None, carbon: Vec::new(), exhaust: None, diffusers: Vec::new(), smooths: Vec::new(), warps: Vec::new(), refine: 0.0, refine_seams: false, refine_max: 0.0, refine_thin: 2.0 };
         let mut faces = cube();
         let v = [0.5, 1.0, 0.0];
         faces[0] = face(&[[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], v, [0., 1., 0.]], [0., 0., -1.]);
@@ -1820,7 +1922,7 @@ mod tests {
     #[test]
     fn glass_top_insets() {
         let g = Glass { rgb: [21, 25, 29], frame: 0.1, inset: 0.05, tint: 0.5 };
-        let st = BodyStyle { bevel: 0.02, segments: 2, bevel_tol: 0.001, smooth_deg: 9.0, arch_step_deg: 0.0, arch_clearance: 0.0, arch_lip: 0.0, drop: 0.0, centre: 0.0, glass: Some(g), flat_glass: Vec::new(), lamps: Vec::new(), vents: Vec::new(), chamfers: Vec::new(), panels: Vec::new(), splitter: None, wing: None, fins: None, foils: Vec::new(), paints: Vec::new(), mirror_copies: Vec::new(), pushes: Vec::new(), slices: Vec::new(), thickens: Vec::new(), mirror_glass: None, carbon: Vec::new(), exhaust: None, diffusers: Vec::new(), smooths: Vec::new(), warps: Vec::new(), refine: 0.0, refine_seams: false };
+        let st = BodyStyle { bevel: 0.02, segments: 2, bevel_tol: 0.001, smooth_deg: 9.0, arch_step_deg: 0.0, arch_clearance: 0.0, arch_lip: 0.0, drop: 0.0, centre: 0.0, glass: Some(g), flat_glass: Vec::new(), lamps: Vec::new(), vents: Vec::new(), chamfers: Vec::new(), panels: Vec::new(), splitter: None, wing: None, fins: None, foils: Vec::new(), paints: Vec::new(), mirror_copies: Vec::new(), pushes: Vec::new(), slices: Vec::new(), thickens: Vec::new(), mirror_glass: None, carbon: Vec::new(), exhaust: None, diffusers: Vec::new(), smooths: Vec::new(), warps: Vec::new(), refine: 0.0, refine_seams: false, refine_max: 0.0, refine_thin: 2.0 };
         let mut faces = cube();
         faces[5].rgb = g.rgb;
         inset_glass(&mut faces, &g, &[]);
@@ -1849,7 +1951,7 @@ mod tests {
     #[test]
     fn flat_glass_one_pane() {
         let g = Glass { rgb: [21, 25, 29], frame: 0.1, inset: 0.05, tint: 0.5 };
-        let st = BodyStyle { bevel: 0.02, segments: 2, bevel_tol: 0.001, smooth_deg: 9.0, arch_step_deg: 0.0, arch_clearance: 0.0, arch_lip: 0.0, drop: 0.0, centre: 0.0, glass: Some(g), flat_glass: Vec::new(), lamps: Vec::new(), vents: Vec::new(), chamfers: Vec::new(), panels: Vec::new(), splitter: None, wing: None, fins: None, foils: Vec::new(), paints: Vec::new(), mirror_copies: Vec::new(), pushes: Vec::new(), slices: Vec::new(), thickens: Vec::new(), mirror_glass: None, carbon: Vec::new(), exhaust: None, diffusers: Vec::new(), smooths: Vec::new(), warps: Vec::new(), refine: 0.0, refine_seams: false };
+        let st = BodyStyle { bevel: 0.02, segments: 2, bevel_tol: 0.001, smooth_deg: 9.0, arch_step_deg: 0.0, arch_clearance: 0.0, arch_lip: 0.0, drop: 0.0, centre: 0.0, glass: Some(g), flat_glass: Vec::new(), lamps: Vec::new(), vents: Vec::new(), chamfers: Vec::new(), panels: Vec::new(), splitter: None, wing: None, fins: None, foils: Vec::new(), paints: Vec::new(), mirror_copies: Vec::new(), pushes: Vec::new(), slices: Vec::new(), thickens: Vec::new(), mirror_glass: None, carbon: Vec::new(), exhaust: None, diffusers: Vec::new(), smooths: Vec::new(), warps: Vec::new(), refine: 0.0, refine_seams: false, refine_max: 0.0, refine_thin: 2.0 };
         let mut faces = cube();
         faces.pop();
         let (m, up) = ([0.5, 1.05, 0.5], [0., 1., 0.]);
@@ -1897,7 +1999,7 @@ mod tests {
     /// a flat square split in two stays flat and the same size: nothing to bevel
     #[test]
     fn coplanar_split_is_smooth() {
-        let st = BodyStyle { bevel: 0.05, segments: 4, bevel_tol: 0.001, smooth_deg: 9.0, arch_step_deg: 0.0, arch_clearance: 0.0, arch_lip: 0.0, drop: 0.0, centre: 0.0, glass: None, flat_glass: Vec::new(), lamps: Vec::new(), vents: Vec::new(), chamfers: Vec::new(), panels: Vec::new(), splitter: None, wing: None, fins: None, foils: Vec::new(), paints: Vec::new(), mirror_copies: Vec::new(), pushes: Vec::new(), slices: Vec::new(), thickens: Vec::new(), mirror_glass: None, carbon: Vec::new(), exhaust: None, diffusers: Vec::new(), smooths: Vec::new(), warps: Vec::new(), refine: 0.0, refine_seams: false };
+        let st = BodyStyle { bevel: 0.05, segments: 4, bevel_tol: 0.001, smooth_deg: 9.0, arch_step_deg: 0.0, arch_clearance: 0.0, arch_lip: 0.0, drop: 0.0, centre: 0.0, glass: None, flat_glass: Vec::new(), lamps: Vec::new(), vents: Vec::new(), chamfers: Vec::new(), panels: Vec::new(), splitter: None, wing: None, fins: None, foils: Vec::new(), paints: Vec::new(), mirror_copies: Vec::new(), pushes: Vec::new(), slices: Vec::new(), thickens: Vec::new(), mirror_glass: None, carbon: Vec::new(), exhaust: None, diffusers: Vec::new(), smooths: Vec::new(), warps: Vec::new(), refine: 0.0, refine_seams: false, refine_max: 0.0, refine_thin: 2.0 };
         let up = [0.0, 1.0, 0.0];
         let f = [face(&[[0., 0., 0.], [1., 0., 0.], [1., 0., 1.]], up), face(&[[0., 0., 0.], [1., 0., 1.], [0., 0., 1.]], up)];
         let v = body(&f, &st);

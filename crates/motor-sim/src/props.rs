@@ -154,6 +154,15 @@ pub struct Prop {
 #[derive(Clone, Debug)]
 pub struct PropMesh {
     pub name: String,
+    /// the install folder the mesh is read from (`<base>/Objects/<name>.myo`): the track's `BasePath`, or the track an
+    /// added scene borrows it from (#756)
+    pub base: String,
+    /// REMASTER (#756): an object of the added scene (`extra_scene`), drawn only with the World fill on; it never
+    /// shares a mesh with the shipped objects, whose indices it follows
+    pub extra: bool,
+    /// REMASTER (#757): the shipped rigged model (motorview `prop_models::RIGS`) drawn in place of this mesh, from
+    /// `REPLACED`; None: drawn as is
+    pub rig: Option<&'static str>,
     /// bounding box (object space)
     pub min: Vec3,
     pub max: Vec3,
@@ -204,51 +213,138 @@ impl Prop {
     }
 }
 
+/// REMASTER (#756 phase 3): the `LoadObject` folder (`Remaster\Objects\<stem>.lwo`) of an added scene's object whose mesh
+/// ships with the game (motorview `prop_models`) instead of coming from the install.
+pub const EMBEDDED_DIR: &str = "Remaster";
+
+/// REMASTER (#756): the scene a track adds to its own (`assets/scenes/trackNN.lws`, keys of our own; the objects are
+/// borrowed from another track of the install by their `LoadObject` folder), by the track's `BasePath` (`Tracks\Track4`).
+/// Its objects are drawn only, whatever their `UnseenByRays`: the renderer leaves them out in Classic and with the
+/// World fill off, so a body would collide where nothing is drawn.
+pub fn extra_scene(base: &str) -> Option<&'static str> {
+    let n: u32 = base.trim_start_matches(|c: char| !c.is_ascii_digit()).parse().ok()?;
+    match n {
+        4 => Some(include_str!("../../../assets/scenes/track04.lws")),
+        _ => None,
+    }
+}
+
+/// REMASTER (#756): the `.esd` of the added scene (`assets/scenes/trackNN.esd`): `ObjectEnvSound` lines for its objects, by the
+/// track's `BasePath`. The sample names an embedded sound (the audio code knows them), not a file of the install.
+pub fn extra_esd(base: &str) -> Option<&'static str> {
+    let n: u32 = base.trim_start_matches(|c: char| !c.is_ascii_digit()).parse().ok()?;
+    match n {
+        4 => Some(include_str!("../../../assets/scenes/track04.esd")),
+        _ => None,
+    }
+}
+
+/// Scene objects a network race leaves out: (track, mesh name). Design choice (#706): the props are not synced between
+/// players and their clock differs per game, so RuhrStadt's immovable crane load (`Je_kran5`, PolygonSize 1e6) sits
+/// somewhere else for everybody. Single player, Ghost runs and recordings keep it.
+pub const NET_REMOVED: &[(u32, &str)] = &[(7, "Je_kran5")];
+
+/// REMASTER (#757): scene-object meshes drawn as a shipped rigged model in Remaster (track number, mesh name, rig stem in
+/// motorview `prop_models::RIGS`). Only the drawing changes: the object keeps its motion, sound and (lack of) body.
+/// Design choice: Olympos's two hovercraft (#8, #9) become a tilt-wing VTOL.
+pub const REPLACED: &[(u32, &str, &str)] = &[(6, "Je_hcraf", "vtol")];
+
+/// The track number of a `BasePath` (`Tracks\Track6` -> 6).
+fn track_number(base: &str) -> Option<u32> {
+    base.trim_start_matches(|c: char| !c.is_ascii_digit()).parse().ok()
+}
+
 impl Props {
-    /// The track's scene, or no props when it has none. Missing meshes are skipped.
+    /// Drop the instances of `NET_REMOVED` for `track` (drawing, contacts, shadows, lights and audio all read `props`).
+    /// The meshes stay, so the mesh numbers (finish emblems, render scene) do not move.
+    pub fn drop_for_net(&mut self, track: u32) {
+        let meshes = &self.meshes;
+        self.props.retain(|p| !NET_REMOVED.iter().any(|&(t, n)| t == track && meshes[p.mesh].name.eq_ignore_ascii_case(n)));
+    }
+
+    /// The track's scene, or no props when it has none, then the objects of its added scene (`extra_scene`). Missing
+    /// meshes are skipped.
     pub fn load(root: &Path, trk: &cfg::Config) -> Result<Props, String> {
         let first = |k: &str| trk.get(k).and_then(|e| e.values.first().cloned());
         let (Some(scene), Some(base)) = (first("SceneName"), first("BasePath")) else { return Ok(Props::default()) };
         let text = tbl::load(&fs::read(root, &scene)?, None).map_err(|e| format!("{scene}: {e}"))?;
         let s = cfg::parse_lwsc(&text.data).map_err(|e| format!("{scene}: {e}"))?;
         let mut out = Props { fps: s.fps.max(1.0), ..Props::default() };
-        for o in s.objects {
-            let mesh = match out.meshes.iter().position(|m| m.name.eq_ignore_ascii_case(&o.name)) {
+        out.add(root, &base, s.objects, false);
+        // REMASTER (#757): the track's own meshes that a shipped model replaces
+        if let Some(n) = track_number(&base) {
+            for m in out.meshes.iter_mut() {
+                m.rig = REPLACED.iter().find(|&&(t, name, _)| t == n && m.name.eq_ignore_ascii_case(name)).map(|&(_, _, rig)| rig);
+            }
+        }
+        // REMASTER (#756): appended, so the shipped objects keep their numbers; its keys are at the scene's fps
+        if let Some(text) = extra_scene(&base) {
+            let s = cfg::parse_lwsc(text.as_bytes()).map_err(|e| format!("added scene of {base}: {e}"))?;
+            out.add(root, &base, s.objects, true);
+        }
+        Ok(out)
+    }
+
+    /// Append `objects`, read from their own folder (`SceneObject::dir`) or the track's `base`.
+    fn add(&mut self, root: &Path, base: &str, objects: Vec<cfg::SceneObject>, extra: bool) {
+        for o in objects {
+            let dir = o.dir.clone().unwrap_or_else(|| base.to_string());
+            let mesh = match self.meshes.iter().position(|m| m.extra == extra && m.name.eq_ignore_ascii_case(&o.name) && m.base.eq_ignore_ascii_case(&dir)) {
                 Some(i) => i,
+                // REMASTER (#756 phase 3): a shipped model (only in an added scene, so drawn only): its bounds are
+                // unused (they size bodies, session.rs `obstacles`, and motorrace's prop list), so they stay zero
+                None if extra && dir.eq_ignore_ascii_case(EMBEDDED_DIR) => {
+                    self.meshes.push(PropMesh { name: o.name.clone(), base: EMBEDDED_DIR.to_string(), extra, rig: None, min: Vec3::ZERO, max: Vec3::ZERO, center: Vec3::ZERO, radius: 0.0 });
+                    self.meshes.len() - 1
+                }
                 None => {
-                    let Ok(m) = fs::read(root, &format!("{base}/Objects/{}.myo", o.name)).and_then(|b| myo::parse(&b).map_err(|e| e.to_string())) else {
+                    let Ok(m) = fs::read(root, &format!("{dir}/Objects/{}.myo", o.name)).and_then(|b| myo::parse(&b).map_err(|e| e.to_string())) else {
                         continue;
                     };
                     let (min, max) = m.vertices.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(lo, hi), &v| (lo.min(Vec3::from(v)), hi.max(Vec3::from(v))));
                     let (min, max) = if m.vertices.is_empty() { (Vec3::ZERO, Vec3::ZERO) } else { (min, max) };
-                    out.meshes.push(PropMesh { name: o.name.clone(), min, max, center: Vec3::from(m.center), radius: m.radius });
-                    out.meshes.len() - 1
+                    self.meshes.push(PropMesh { name: o.name.clone(), base: dir.clone(), extra, rig: None, min, max, center: Vec3::from(m.center), radius: m.radius });
+                    self.meshes.len() - 1
                 }
             };
             let Ok(motion) = o.motion else { continue };
             let rest = Pose::from_channels(motion.keys.first().map_or(&[][..], |k| &k.values));
             let mut body = None;
-            let kind = if o.unseen_by_rays {
+            // (#756: an added object is always drawn only, see `extra_scene`)
+            let kind = if o.unseen_by_rays || extra {
                 Kind::Scenery
             } else {
                 // PolygonSize 0: a sphere of water from the bounding radius (0x455d3a)
-                let r = out.meshes[mesh].radius;
+                let r = self.meshes[mesh].radius;
                 let mass = o.polygon_size.filter(|&s| s != 0.0).map_or(4.0 / 3.0 * std::f32::consts::PI * r * r * r * 1000.0, |s| s * MASS_PER_POLYGON_SIZE.get());
-                let m = &out.meshes[mesh];
-                let shape = fs::read(root, &format!("{base}/Objects/{}.col", o.name)).ok().and_then(|b| motor_data::col::parse(&b).ok()).map(|c| Hull::from_col(&c));
+                let m = &self.meshes[mesh];
+                let shape = fs::read(root, &format!("{dir}/Objects/{}.col", o.name)).ok().and_then(|b| motor_data::col::parse(&b).ok()).map(|c| Hull::from_col(&c));
                 let b = Body::new(mass, m.min, m.max, r).with_id(o.col_sound);
                 body = Some(shape.map_or(b.clone(), |h| b.with_shape(h)));
                 Kind::Body { mass }
             };
             let motion = (motion.keys.len() > 1).then_some(motion);
-            out.props.push(Prop { mesh, kind, motion, lost: false, repeat: o.end_behavior & 2 != 0, rest, pose: rest, env_sound: o.env_sound, body, dynamics: Dyn::default(), prev: rest });
+            self.props.push(Prop { mesh, kind, motion, lost: false, repeat: o.end_behavior & 2 != 0, rest, pose: rest, env_sound: o.env_sound, body, dynamics: Dyn::default(), prev: rest });
         }
-        Ok(out)
     }
 
     /// The animation clock: (seconds since load, the frame a scene object's motion is at).
     pub fn clock(&self) -> (f32, f32) {
         (self.time, self.time * self.fps)
+    }
+
+    /// The pose object `i`'s motion gives at clock `time` (seconds, as `clock().0`), nothing moved; None for an object
+    /// without a motion or whose motion a hit took (REMASTER #757: the VTOL's flight state reads its motion around now).
+    pub fn pose_at(&self, i: usize, time: f32) -> Option<Pose> {
+        let p = self.props.get(i)?;
+        let m = p.motion.as_ref().filter(|_| !p.lost)?;
+        Some(Pose::from_channels(&evaluate(m, time * self.fps, p.repeat)))
+    }
+
+    /// The lowest y of object `i`'s motion keys (where a craft that lands sits), None without a motion.
+    pub fn motion_floor(&self, i: usize) -> Option<f32> {
+        let m = self.props.get(i)?.motion.as_ref()?;
+        m.keys.iter().filter_map(|k| k.values.get(1).copied()).reduce(f32::min)
     }
 
     /// Debug text for object `i` (motorview's inspector): kind, motion and its TCB keys around
@@ -367,5 +463,54 @@ mod tests {
         let r = rotation(0.0, 90f32.to_radians(), 0.0);
         assert!((r.z_axis + Vec3::Y).length() < 1e-6, "pitch 90 faces down");
         assert!((rotation(0.3, 0.2, 0.1).determinant() - 1.0).abs() < 1e-5);
+    }
+
+    /// #756: Atlantika's added scene comes after the shipped objects (their numbers do not move), its meshes ship with
+    /// the game (phase 3) and are drawn only; a track without one is untouched (needs the install).
+    #[test]
+    fn added_scene_follows_the_shipped_objects() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../installed_game");
+        if !root.exists() {
+            return;
+        }
+        let trk = fs::config(&root, "Game/Track4.trk").unwrap();
+        let p = Props::load(&root, &trk).unwrap();
+        let first = p.props.iter().position(|o| p.meshes[o.mesh].extra).expect("an added object");
+        assert!(p.props[first..].iter().all(|o| p.meshes[o.mesh].extra), "added objects come last");
+        assert!(p.props[..first].iter().all(|o| !p.meshes[o.mesh].extra));
+        // phase 3: two cab - wagon - cab sets of shipped models
+        let names: Vec<&str> = p.props[first..].iter().map(|o| p.meshes[o.mesh].name.as_str()).collect();
+        assert_eq!(names, ["hs_front", "hs_wagon", "hs_front"].repeat(2));
+        assert!(p.props[first..].iter().all(|o| p.meshes[o.mesh].base == EMBEDDED_DIR && o.motion.is_some()));
+        assert!(p.props[first..].iter().all(|o| o.kind == Kind::Scenery), "drawn only");
+        let shipped = cfg::parse_lwsc(&tbl::load(&fs::read(&root, "Tracks/Track4/atlantika_move.lws").unwrap(), None).unwrap().data).unwrap();
+        assert!(first <= shipped.objects.len());
+        let trk2 = fs::config(&root, "Game/Track2.trk").unwrap();
+        assert!(Props::load(&root, &trk2).unwrap().meshes.iter().all(|m| !m.extra));
+    }
+
+    /// #757: `pose_at` gives what `animate` puts on a moving object, and the Olympos hovercraft's floor
+    /// is its pad (needs the install).
+    #[test]
+    fn pose_at_matches_animate() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../installed_game");
+        if !root.exists() {
+            return;
+        }
+        let trk = fs::config(&root, "Game/Track6.trk").unwrap();
+        let mut p = Props::load(&root, &trk).unwrap();
+        let craft: Vec<usize> = (0..p.props.len()).filter(|&i| p.meshes[p.props[i].mesh].rig.is_some()).collect();
+        assert_eq!(craft.len(), 2, "two hovercraft");
+        for &i in &craft {
+            assert!((p.motion_floor(i).unwrap() + 28.6).abs() < 0.05, "the pad");
+        }
+        let ahead = p.pose_at(craft[0], 20.0).unwrap();
+        for _ in 0..600 {
+            p.animate(1.0 / 30.0);
+        }
+        let (t, _) = p.clock();
+        assert!((t - 20.0).abs() < 1e-3);
+        assert!((p.props[craft[0]].pose.pos - ahead.pos).length() < 0.05, "{} vs {}", p.props[craft[0]].pose.pos, ahead.pos);
+        assert!(p.pose_at(craft[0], t).is_some_and(|q| (q.pos - p.props[craft[0]].pose.pos).length() < 1e-4));
     }
 }

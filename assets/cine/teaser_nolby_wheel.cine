@@ -1,0 +1,15 @@
+# Motorhead cine v1
+# Teaser #455, wheel cam: NolbyHills race 36.8..42.8 (`--from 36.8 --to 42.8`, scripts/teaser.sh). A file of its own:
+# that stretch overlaps the orbit of teaser_nolby.cine (34..40), and a file has one camera on air at a time.
+# Titan (10) on pole, Serpent (4) beside it: the teaser's hero cars.
+Race Track 2 Cars 10 4 3 1 2 5 6 7 Difficulty medium Laps 3 Catchup on Start go
+Output Size 1920 1080 Fps 60 Letterbox 2.39
+Audio on Doppler on
+
+# Low on Serpent's left flank behind the front wheel, looking along it through the kerbed bends and under the gantries:
+# 3 s Classic, then a 1 s dissolve into Remaster. Twins: a shot whose camera is already on air has no cut, so no dissolve.
+Camera w_c mounted Target car 1 Offset -1.85 0.25 -0.7 Angles 1 10 0 Zoom 1
+Camera w_r mounted Target car 1 Offset -1.85 0.25 -0.7 Angles 1 10 0 Zoom 1
+
+Shot 36.8 w_c Mode classic
+Shot 39.8 w_r Mode remaster Dissolve 1

@@ -1,0 +1,26 @@
+# Rivals AI (#617): how fast the Hard level drives each track (design choice, not from the original).
+# One row a track: `track N share S form F`.
+#   share  the part of the practised speeds (assets/ai/practice) a driver on form drives on Hard. 1 = the cars' own
+#          limit, which no player reaches on some tracks.
+#   form   how far a driver's pace drops below that when it is off form (0.06 = up to 6 %); it drifts between the two
+#          over the race, so laps differ.
+# Medium sits between Easy and Hard as its AI row does; Easy and Beginner do not read this file. A League division
+# drives the level its row equals. A track with no row: share 1, form 0.
+# Set against a strong player's Titan laps (recordings and records of 2026-11): in the same car Hard's fastest lap is
+# about 0.5 s slower than the player's best and its mean flying lap about 1 s slower than the player's, measured over
+# fields of eight and of two (`cargo run --release -p motor-sim --example levelpace -- --repeat 13 [--field 2]`;
+# re-notes/04 4.4.8 has the numbers). The League final's AI (a Serpent the player cannot pick) is paced against the
+# player's car on top of this: `levels::FINAL_EDGE`.
+#
+# The shares are the OUTPUT of assets/ai/pace-aims.txt (#619): `levelpace --fit` sets each from that track's aim, a % of
+# the player's frozen lap, and `levelpace --check` guards it. Nobody edits a share by hand: a different Hard is a
+# different aim after a player's verdict. `form` is edited here, and then the shares are fitted again.
+#
+track 1 share 0.973 form 0.08   # RedRock
+track 2 share 0.943 form 0.08   # NolbyHills
+track 3 share 0.967 form 0.04   # NeoCity (#620: practised again once the ground under the line stopped climbing onto the overpass; 1.000 before)
+track 4 share 1.016 form 0.04   # Atlantika
+track 5 share 0.908 form 0.10   # OkkunSpeedway
+track 6 share 0.888 form 0.08   # Olympos
+track 7 share 0.935 form 0.10   # RuhrStadt
+track 8 share 1.015 form 0.06   # Goldbridge

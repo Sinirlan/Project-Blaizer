@@ -139,7 +139,7 @@ there. Without an argument it uses the folder it sits in, or the working folder 
 | Tab | Race information | Right stick click |
 | Esc | Pause menu | Start |
 | F9 | Switch Classic and Remaster | |
-| F12 | Screenshot | |
+| F12 | Screenshot (saved in the `screenshots` folder beside the settings file) | |
 
 Settings are saved in `~/.config/motorhead/settings.cfg` (Windows: `%APPDATA%\Motorhead\settings.cfg`).
 
@@ -189,8 +189,15 @@ and generated car bodies. Switching never reloads the race. The Graphics options
   your own tracks into the game's `Music/` folder.
 - **"no game found here".** `motorhead` is not next to `motor.exe` and no folder was given. Copy it
   there or pass the folder as the argument.
-- **Windows warns about an unknown program.** The programs are not code-signed. Check the download
-  against `SHA256SUMS` and choose "Run anyway" if it matches.
+- **Windows warns about an unknown program ("Windows protected your PC").** This is SmartScreen. The
+  programs are not code-signed. Check the download against `SHA256SUMS`, then choose "More info" and
+  "Run anyway" if it matches.
+- **Windows blocks the program outright ("Smart App Control blocked a file / part of this app").** Smart App
+  Control only lets signed or well-known programs run, has no "Run anyway", and no per-program exception.
+  The programs are not code-signed, so the only way to run them is to turn Smart App Control off: Windows
+  Security > App & browser control > Smart App Control settings > Off. Check the download against
+  `SHA256SUMS` first. Whether you can turn it back on later depends on your Windows 11 version (older
+  builds need a Windows reset). Building from source on your own machine is the other way around it.
 - **Linux: the program does not start.** It needs the system's ALSA (`libasound2`) and udev
   (`libudev1`) libraries, which most desktops already have.
 - **Black screen or a graphics error.** Update the graphics driver. Without a working Vulkan, DirectX 12

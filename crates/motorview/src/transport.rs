@@ -66,7 +66,7 @@ impl Transport<'_> {
         let paused = self.dbg.paused;
         let tip = if paused { "resume" } else { "pause" };
         let r = button(ui, if paused { ic::PLAY } else { ic::PAUSE }, Some(if paused { "Paused" } else { "Pause" }), paused);
-        if r.on_hover_text(format!("{tip}  [P]")).clicked() {
+        if r.on_hover_text(format!("{tip}  [Space]")).clicked() {
             self.acts.push((Act::Pause, 0));
         }
     }

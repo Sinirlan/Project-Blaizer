@@ -2,6 +2,66 @@
 
 What changed in each release, newest first. Game data is never part of a release.
 
+## Unreleased
+
+## v0.9.4 - 2026-12-01
+
+### Gameplay
+
+- Rain (Remaster): the Personal option Random weather (off by default) makes some races wet, in light or heavy rain. Paved roads have less grip in the wet, but stay dry under roofs, bridges and in tunnels. Recordings and ghosts keep the weather they were driven in.
+- Rivals AI: New AI subsystem, AI drivers now try to attack, dive-bomb and defend positions. Hard is set per track against a real player's laps, drivers' form varies so their laps differ. Opponents plan their corners and braking for the wet and keep their dry speed under cover.
+- Network cars no longer sink into the road after a jump.
+
+### Graphics (Classic)
+
+- Glenz car shading from patch 3.1 as a fourth Car shading choice.
+- The HUD position reads OUT when the car you follow is knocked out in Knockout.
+
+### Graphics (Remaster)
+
+- **Ray tracing (experimental)**: traced sun and lamp shadows with adjustable softness, reflections on car paint, glass, signs and the wet road, ambient occlusion, and light beams in fog. Each has its own switch or slider (Graphics > Lighting, off by default, needs a ray-tracing GPU).
+- **Rain**: falling streaks lit by lamps and headlights, wet roads with puddles and reflections, ripples, wheel spray and tyre tracks in the water, a darker overcast sky, and lightning with thunder in heavy rain. Cars get water beads and mud that the rain washes off. Rain drops gather on the camera lens and run off the edges (Graphics > Effects > Camera droplets), and the lens dries under cover.
+- Dynamic sky is the new default sky: a real atmosphere with drifting volumetric clouds whose shadows cross the track and cars, per-track moods, city glow on the clouds at night.
+- World sun shadows: buildings, bridges, cliffs and trees cast sharp shadows on the track and cars, in three distance steps. Street lamps light the road per pixel near the camera.
+- Glass: building windows reflect the sky and the world, and some panes are see-through. Windows of the night tracks glow after dark.
+- Podium: the place number is a 3D hologram with emitter rings and panels for race time, gap, best lap and place.
+- The Rankings screen's hologram car drives.
+- The 3D tree models option is removed; trees are the original cards until better models exist.
+- Motion blur no longer leaves a ghost of the car shadow.
+
+### Audio
+
+- Acoustics (Remaster option): tunnels, bridges, halls and street walls give the sound their own reverb, and other cars sound muffled behind walls and hills, their horns too.
+- Rain sound: a new rain loop that is quieter and duller under cover, and thunder.
+- Atlantika's trains rumble as they pass, louder and higher as they speed up.
+
+### Menus and HUD
+
+- Remaster graphics options are split into seven sub-pages with a tab bar. Anti-aliasing is two dropdowns (render and post), water is Off / On / Reflective, Detail presets fill in the rest, and rows that cannot be used say why.
+- Ultra-wide screens: 21:9 and 32:9 ratios with their resolutions, a HUD width option, and the race views fit them.
+- Alt+Enter switches windowed mode (it was F11).
+- Text fields in menu have a caret, selection, clipboard and undo.
+- Races start faster: the first frame after loading is drawn at once, and the Remaster main menu shows your selected car first.
+- Screenshots are saved in their own screenshots folder.
+- A debug log (Options > Personal > Driver > Log detail) beside the settings file; after a crash the next start says so. Personal data is kept out of it.
+- OpenGL-only systems get a plain message instead of a crash.
+
+### Multiplayer
+
+- Wet online races: the host picks the weather in the room (WEATHER row), Random is rolled by the server, and the room chat says each change. Weekly runs roll their own weather, shown on the weekly card and results.
+- Weekly runs: other players fade out close to you and best-lap ghosts glow faintly.
+- Rooms: one READY button that glows green, a confirmation before you leave, and a message when you are removed from a room during loading or a race. Rooms offer every installed car.
+- Saved servers: several of them, each showing whether it is online without joining, with a separate Port field.
+- Server: daily log files, zipped after midnight, with per-race summaries; the web settings page groups recording and weekly keys.
+- RuhrStadt's crane load is left out of online races, so every player sees the same track.
+
+### Tools
+
+- World Editor: lamp posts and rows of them along the road that light the road and cars at night, procedural cliffs with rock and scree, hide boxes that take original objects out of the Remaster world, cover boxes that set rain shelter and shade by hand, a Glass tool, and a Solid switch for pieces.
+- Texture Workshop (motortex): night glow and glass panes drawn by hand per texture, and a Photo Off mode that keeps the original art.
+- Viewer (motorview): Space pauses, F1 searches commands, the top bar fits narrow windows.
+- Developer options: a time of day and a running day for the Dynamic sky (`--time`, `--day-minutes`), so the night tracks can be seen by day.
+
 ## v0.9.3 - 2026-11-17
 
 ### Gameplay

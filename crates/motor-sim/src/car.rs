@@ -1,10 +1,18 @@
 //! The car model. Section numbers refer to re-notes/03-physics.md.
 
-use crate::body::{world_collide, world_post, CollideBody, Hull};
+use crate::body::{note_bump, wall_impulse, world_collide, world_post, CollideBody, Hull, BUMP_RESTITUTION, PUSH_OUT};
+use crate::solids::{Solids, BUMP_ID};
 use crate::props::Pose;
-use crate::world::{Material, World};
+use crate::world::{Material, Surface, World};
 use glam::{Mat3, Vec3};
 use motor_data::cfg::Config;
+
+/// REMASTER (#674): a car that started a substep inside a solid's column leaves it through a hull face whose normal's
+/// y (body frame) is under this: a side, never the roof or the floor [design choice].
+const SOLID_SIDE_NY: f32 = 0.7;
+/// REMASTER (#674): a hull face hit by a solid's column must face at least this much sideways (flat part of its
+/// normal) to push the car [design choice: a face that looks up or down would push it far].
+const SOLID_MIN_FLAT: f32 = 0.3;
 
 // The body's inertia is one vector in the original (0x40ced0, hard-coded): a `tunable!` holds one number, so it is three.
 motor_tune::tunable! {
@@ -197,6 +205,45 @@ motor_tune::tunable! {
     GRIP_YAW_MIN: f32 = 1.1;
 }
 
+motor_tune::tunable! {
+    /// Rain (#201, our design): on a wet paved surface the car starts sliding at this share of the dry sideways speed and
+    /// yaw (`Car::grip`'s slide limits) [I: for playtest]. The three wet factors at 0.85 / 0.75 / 0.85 make a motorrace
+    /// batch (tracks 2-8, 8 cars) 7-11 % slower than dry (Classic / Rivals AI), which plans its corners and braking on
+    /// these factors (`ai::AI_WET_CORNER`, #640); before that the AI braked as on dry grip and spun 5-15 times as often
+    /// (re-notes/03-physics "Wet grip"). Wetter than this and the Rivals AI passes +10 % at its spin limit (#640 phase 2).
+    /// range: 0.2..1
+    /// area: Physics/Wet
+    pub WET_SLIDE: f32 = 0.85;
+    /// Rain (#201): on a wet paved surface the sideways grip works at this share of its dry rate (the exponent on the
+    /// lateral retention per second) [I, 0.8 -> 0.75 in #640 phase 2].
+    /// range: 0.2..1
+    /// area: Physics/Wet
+    pub WET_LATERAL: f32 = 0.75;
+    /// Rain (#201): on a wet paved surface braking and rolling resistance work at this share of their dry rate (the
+    /// exponent on the longitudinal retention, the brake included: the braking distance grows by 1 / this) [I].
+    /// range: 0.2..1
+    /// area: Physics/Wet
+    pub WET_BRAKE: f32 = 0.85;
+}
+
+motor_tune::tunable! {
+    /// CHEAT greatscott (ours, 08 §8.14): a hovering car starts sliding at this share of the normal sideways speed and
+    /// yaw (`Car::grip`'s slide limits), on every surface; with rain it multiplies the wet factor [design choice].
+    /// range: 0.3..1
+    /// area: Physics/Hover
+    pub HOVER_SLIDE: f32 = 0.9;
+    /// CHEAT greatscott: a hovering car loses its sideways speed at this share of the normal rate (the exponent on the
+    /// lateral retention per second): it drifts out in a bend [design choice].
+    /// range: 0.3..1
+    /// area: Physics/Hover
+    pub HOVER_LATERAL: f32 = 0.8;
+    /// CHEAT greatscott: a hovering car's braking and rolling resistance work at this share of the normal rate (the
+    /// exponent on the longitudinal retention): it coasts and brakes a little longer [design choice].
+    /// range: 0.3..1
+    /// area: Physics/Hover
+    pub HOVER_BRAKE: f32 = 0.9;
+}
+
 /// The grip scales at GripLevel 10 and 0, `grip[0..3]` each (`GRIP_*_MAX`, `GRIP_*_MIN`).
 fn grip_scales() -> ([f32; 4], [f32; 4]) {
     (
@@ -348,6 +395,31 @@ pub struct CarParams {
     pub feel: f32,
 }
 
+/// RIVALS (#577 phase 8): how a car answers the wheel on a surface (`CarParams::handling`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Handling {
+    /// the heading's rate at full lock once it has settled (rad/s)
+    pub turn: f32,
+    /// how long the heading's rate takes to follow the wheel, and the car's path to follow its heading (s)
+    pub yaw_lag: f32,
+    pub slip_lag: f32,
+    /// the sideways speed the car has, where the slide is tested, per m/s^2 of turning that the steering force's push
+    /// does not make up for (s)
+    pub slip_time: f32,
+    /// the sideways acceleration of the steering force at full lock (m/s^2)
+    pub push: f32,
+    /// the sideways speed at which the car starts to slide (m/s)
+    pub slide_speed: f32,
+}
+
+impl Handling {
+    /// The fastest the car can turn at speed `v` without sliding (rad/s): its sideways speed is
+    /// `w x (v - push / turn) x slip_time` in a steady bend (the lock that turns it also pushes it round).
+    pub fn slide_rate(&self, v: f32) -> f32 {
+        self.slide_speed / (self.slip_time * (v.abs() - self.push / self.turn).max(1.0))
+    }
+}
+
 fn v3(c: &Config, k: &str) -> Result<Vec3, String> {
     let e = c.get(k).ok_or(format!("car file: no {k}"))?;
     Ok(Vec3::new(e.f32(0).unwrap_or(0.0), e.f32(1).unwrap_or(0.0), e.f32(2).unwrap_or(0.0)))
@@ -376,6 +448,38 @@ impl CarParams {
     /// The body's inertia: `inertia_base()`, times `scale * feel` for a scaled car.
     pub fn inertia(&self) -> Vec3 {
         inertia_base() * (self.scale * self.feel)
+    }
+
+    /// RIVALS (#577 phase 8; a driver's model of its car, no part of the physics): how this car answers the wheel on
+    /// `s` when it is stepped `h` seconds at a time, worked out from what `Car::substep` and `Car::grip` do with a
+    /// steady lock `u` at speed `v` on level ground with all wheels down:
+    /// - yaw: every step adds `T h u` (the two front tyres' force `turn_force x s.turn x u` each, at their lever in
+    ///   front of the centre of mass, over the yaw inertia), then keeps `ky = (s.yaw_keep x grip[3])^h` of the rate.
+    ///   The heading moves during the step, in three parts, with the rate as it builds up: by
+    ///   `K u = T h (ky / (1 - ky) + 2/3) u` a second once settled;
+    /// - sideways: turning swings the velocity out of the nose's line (`-w v` a second) and the steering force pushes
+    ///   the car sideways (`push x u`); every step keeps `kx = (s.side_keep x grip[2])^h` of the sideways speed. The
+    ///   car slides when that speed, before the keep, passes `s.slide_speed x grip[0]`.
+    ///
+    /// The brakes (they lower `kx`: a braking car grips better sideways), slopes and wheels in the air are left out.
+    pub fn handling(&self, h: f32, s: &Surface) -> Handling {
+        let h = h.max(1e-4);
+        let keep = |base: f32, rate: f32| (base.clamp(0.0, 0.99999)).powf(h * rate).min(0.9999);
+        // (a dry surface's `side_rate` is 1: `h * 1.0` is `h`, the dry model's exact operations)
+        let (ky, kx) = (keep(s.yaw_keep * self.grip[3], 1.0), keep(s.side_keep * self.grip[2], s.side_rate));
+        let lever = 0.5 * ((self.wheels[0].z - self.com.z) + (self.wheels[1].z - self.com.z));
+        let t = 2.0 * self.turn_force * s.turn * lever.abs() / self.inertia().y.max(1e-3);
+        let a = ky / (1.0 - ky);
+        Handling {
+            turn: (t * h * (a + 2.0 / 3.0)).max(1e-3),
+            // the mean age of what makes the heading's rate: the kept part (every step's share is a step older and
+            // `ky` smaller) and the step's own
+            yaw_lag: h * (a / (1.0 - ky) + 1.0 / 3.0) / (a + 2.0 / 3.0),
+            slip_lag: h * kx / (1.0 - kx),
+            slip_time: h / (1.0 - kx),
+            push: 2.0 * self.turn_force * s.turn / self.mass.max(1.0),
+            slide_speed: s.slide_speed * self.grip[0],
+        }
     }
 
     /// CHEAT gulliver (ours, 08 §8.14): the car's geometry at size `s` (from the current
@@ -452,6 +556,20 @@ impl CarParams {
         Ok(p)
     }
 
+    /// RIVALS (#577 phase 7; the `motorrace --stand-in` bench, never the game): the grip of a car whose GripLevel is
+    /// `levels` higher, past 10 if need be, by the same law the levels 0..10 follow (`from_config_levels`). The two
+    /// retention factors fall with the level; they stay above `RETENTION_MIN` [design choice].
+    pub fn raise_grip(&mut self, levels: f32) {
+        const RETENTION_MIN: f32 = 0.05;
+        let (grip_max, grip_min) = grip_scales();
+        for k in 0..4 {
+            self.grip[k] += 0.1 * levels * (grip_max[k] - grip_min[k]);
+        }
+        for k in 2..4 {
+            self.grip[k] = self.grip[k].max(RETENTION_MIN);
+        }
+    }
+
     pub fn from_config_levels(c: &Config, (speed_l, acc_l, grip_l): (f32, f32, f32)) -> Result<CarParams, String> {
         let gears = c.get("Gears").and_then(|e| e.i64(0)).unwrap_or(5) as usize;
         let ratios: Vec<f32> = c.get("PhyGearRatio").map(|e| e.values.iter().filter_map(|v| v.parse().ok()).collect()).unwrap_or_default();
@@ -525,6 +643,9 @@ pub struct Car {
     /// ground point and normal y under each wheel, from the same query as `wheel_mat` (telemetry for
     /// the trace audit, #279; the original's COL hit record `P+0x1a8+0x44i`, +0x30 / +0x20)
     pub wheel_ground: [Option<(Vec3, f32)>; 4],
+    /// Rain (#736): how open to the sky the road under each wheel was in the last grip step (`Shelter::open_at`, 0 under
+    /// cover .. 1 open); 1 in a dry race, without the shelter grip and for a wheel in the air. The Rivals driver reads it
+    pub wheel_open: [f32; 4],
     /// largest closing speed (m/s) removed by hull collisions during the last frame
     pub impact: f32,
     /// strongest hit against another body (prop or car) during the last frame: rb+0x08 /
@@ -568,6 +689,9 @@ pub struct Car {
     /// overrun P[0x2c] (c+0xb0): the engine brake ran above 0.7 MaxRPM in the last engine step
     /// (0x40e175, 0x40e246, 0x40eb49; cleared 0x40dcf5); plays the exhaust burst (07-audio 7.2)
     pub overrun: bool,
+    /// the horn key `P+0xb4` (.MDE flags bit 1): held, or just tapped (`netcar::HORN_LATCH`). The game sets it, the
+    /// physics never reads it; it goes out with the car's samples and a network car's comes in with them (#560)
+    pub horn: bool,
     /// front / rear wheel spin rate P[0xe4] / P[0xe8] (0x47dcd7; 2 vz, or the engine speed when
     /// the rear wheels are free), rad/s: 0x40ca90 turns the wheel meshes by them
     pub wheel_spin: [f32; 2],
@@ -675,6 +799,7 @@ impl Car {
             wheel_ext: [1.0; 4],
             wheel_mat: [None; 4],
             wheel_ground: [None; 4],
+            wheel_open: [1.0; 4],
             impact: 0.0,
             bump: None,
             world_hits: [None; 2],
@@ -691,6 +816,7 @@ impl Car {
             brake_locked: false,
             pedal: 0.0,
             overrun: false,
+            horn: false,
             wheel_spin: [0.0; 2],
             tyre_effect: [None; 2],
             ai_driver: false,
@@ -843,6 +969,17 @@ impl Car {
         self.hit_material = None;
         self.scraping = false;
         self.on_wall = false;
+    }
+
+    /// The ground material under each wheel that touches, for a car posed from outside (a network car, #560), which
+    /// never runs `substep` and so has no `wheel_mat`: the same hub ± spring segment as the wheel query in
+    /// `substep` (0x47e302; kept apart so the physics loop stays as it is), against the world.
+    pub fn ground_mats(&self, w: &World) -> [Option<usize>; 4] {
+        let s_w = mul_add_x87(self.rot, Vec3::new(0.0, -self.p.spring_len, 0.0), Vec3::ZERO);
+        std::array::from_fn(|i| {
+            let hub_w = mul_add_x87(self.rot, self.p.wheels[i], self.pos);
+            self.wheel_contact[i].then(|| w.raycast(hub_w - s_w, hub_w + s_w)).flatten().map(|hit| hit.material)
+        })
     }
 
     /// The per-frame contact flags that `begin_frame` clears (what the effects, sounds and rumble read).
@@ -1356,6 +1493,28 @@ impl Car {
         let g = self.p.grip;
         let sl = avg(|m| m.spin_speed_limit) * g[0];
         let rl = avg(|m| m.spin_rot_limit) * g[1];
+        // Rain (#201, our design): the share of the wheels on a wet paved surface. A dry race (and a wet one off the road)
+        // takes none of the wet branches below, so it runs the exact float operations of before.
+        // #736: a paved wheel counts by how open its road is to the sky (`World::shelter`): under cover it grips as dry.
+        // In the open each counts exactly 1.0, so the sum is the count of before, bit for bit
+        let sheltered = w.wet && w.shelter_grip && !w.shelter.is_empty();
+        self.wheel_open = std::array::from_fn(|i| self.wheel_ground[i].filter(|_| sheltered).map_or(1.0, |(p, _)| w.shelter.open_at(p)));
+        let wet = if !w.wet {
+            0.0
+        } else if sheltered {
+            (0..4).filter(|&i| self.wheel_mat[i].is_some_and(|m| w.materials[m].paved)).map(|i| self.wheel_open[i]).sum::<f32>() / n
+        } else {
+            on.iter().filter(|(m, _)| m.paved).count() as f32 / n
+        };
+        let (sl, rl) = if wet > 0.0 {
+            let k = 1.0 - (1.0 - WET_SLIDE.get()) * wet;
+            (sl * k, rl * k)
+        } else {
+            (sl, rl)
+        };
+        // CHEAT greatscott (ours): a hovering car slides sooner and glides on every surface; off, no float operation of
+        // before changes
+        let (sl, rl) = if w.hover { (sl * HOVER_SLIDE.get(), rl * HOVER_SLIDE.get()) } else { (sl, rl) };
         // brake factor (0x47d8ee); the grid hold forces it to 0, so all horizontal speed goes (0x47d9d9)
         let bf = self.p.brake_force;
         let q = (1.1 / bf - 1.0) / 6.0;
@@ -1398,8 +1557,17 @@ impl Car {
         // design choice: a wheel whose hit normal points down (ny < 0) gives a negative weight 1/ny^3 and
         // so a negative base for `powf`: NaN, and a car that is gone for good. The original's clamp is above only.
         let (x, z, r) = (x.max(0.0), z.max(0.0), r.max(0.0));
-        self.vel.x *= x.powf(h);
-        self.vel.z *= z.powf(h);
+        if wet > 0.0 || w.hover {
+            // Rain (#201): an exponent on the retention scales its rate, so `WET_BRAKE` lengthens the braking too (the brake
+            // works through `a` inside `z`); greatscott's factors multiply in the same way (1.0 without it: exact)
+            let rate = |k: f32| 1.0 + (k - 1.0) * wet;
+            let (hl, hb) = if w.hover { (HOVER_LATERAL.get(), HOVER_BRAKE.get()) } else { (1.0, 1.0) };
+            self.vel.x *= x.powf(h * rate(WET_LATERAL.get()) * hl);
+            self.vel.z *= z.powf(h * rate(WET_BRAKE.get()) * hb);
+        } else {
+            self.vel.x *= x.powf(h);
+            self.vel.z *= z.powf(h);
+        }
         // CLASSIC 0x47dc89..0x47dcd4 / 0x47eb86..0x47ebae: ωx *and ωz* take the 0x3851b717 constant (5e-5, stored at
         // 0x47d800), only ωy takes the surface's yaw base (x87 stack traced by hand, #488) [O]
         let pitch_roll = PITCH_ROLL_DAMP.get().powf(h);
@@ -1416,6 +1584,15 @@ impl Car {
             pts.extend([Vec3::new(0.0, 1.3, 1.0), Vec3::new(1.0, 1.3, -1.0), Vec3::new(-1.0, 1.3, -1.0)].map(|r| r * self.p.scale));
         }
         pts
+    }
+
+    /// A car posed from outside (a network car, #7) sets its hull points as its own step would (`end_substep`), so
+    /// the roof points follow its wheel contacts.
+    pub(crate) fn refresh_hull(&mut self) {
+        self.hull = self.hull_points();
+        if self.records.len() != self.hull.len() {
+            self.records = vec![None; self.hull.len()];
+        }
     }
 
     /// The hull points a prop or another car can be hit by.
@@ -1453,6 +1630,73 @@ impl Car {
             self.impact = self.impact.max(-hit.closing);
         }
         true
+    }
+
+    /// REMASTER (#674): one pass of the car against the race's static solids (`solids`), in `Race::world_step`'s collide
+    /// passes after the world collide. First the hull points swept over the substep against the solids' faces, through
+    /// the world collide 0x47f5e8 itself (a solid answers like a wall of the track); when none hits, the solids' upright
+    /// columns swept through the hull (a post between two hull points), the deepest one pushed out flat with the same
+    /// impulse (`wall_impulse`). A hit sounds as a `Bump` of `solids::BUMP_ID` and counts as a world impact. Returns
+    /// whether something hit.
+    pub fn solid_collide(&mut self, solids: &Solids, h: f32) -> bool {
+        if solids.is_empty() {
+            return false;
+        }
+        let travel = (self.pos - self.start.pos).length();
+        let tall = self.hull.iter().fold(0.0f32, |m, p| m.max(p.length())) + travel;
+        let near = solids.near(self.pos, self.p.radius() + travel, tall);
+        if near.is_empty() {
+            return false;
+        }
+        let mut pose = Pose { pos: self.pos, rot: self.rot, scale: Vec3::ONE };
+        let (mut vel, mut ang) = (self.vel, self.ang);
+        let rb = self.collide_body();
+        if let Some(hit) = world_collide(&rb, &mut vel, &mut ang, &mut pose, &self.start, h, &|a, b| solids.cast(&near, a, b), &mut |_, _, _| {}) {
+            (self.pos, self.rot, self.vel, self.ang) = (pose.pos, pose.rot, vel, ang);
+            self.solid_hit(hit.closing);
+            return true;
+        }
+        let mut pts = Vec::new();
+        for &i in &near {
+            solids.columns(i, self.pos.y - tall, self.pos.y + tall, &mut pts);
+        }
+        let (to, to0) = (self.rot.transpose(), self.start.rot.transpose());
+        // (push along u, contact point in the body frame, u)
+        let mut best: Option<(f32, Vec3, Vec3)> = None;
+        for &(p, r) in &pts {
+            let (q0, q1) = (to0 * (p - self.start.pos), to * (p - self.pos));
+            let Some((depth, n)) = self.p.hull.sweep_in(q0, q1, r, |n| n.y.abs() < SOLID_SIDE_NY) else { continue };
+            if depth <= 0.0 {
+                continue;
+            }
+            // the car leaves the column against the face's normal, flat (a solid is never a floor)
+            let w = self.rot * n;
+            let flat = Vec3::new(-w.x, 0.0, -w.z);
+            let len = flat.length();
+            if len < SOLID_MIN_FLAT {
+                continue;
+            }
+            let push = depth / len;
+            if best.is_none_or(|b| push > b.0) {
+                // the point of the face (not grown by r) nearest the column point
+                best = Some((push, q1 - n * (r - depth), flat / len));
+            }
+        }
+        let Some((push, c, u)) = best else { return false };
+        pose.pos += u * (push * PUSH_OUT.get());
+        let closing = wall_impulse(&rb, &mut vel, &mut ang, &mut pose, c, to * u, 0.0, h);
+        (self.pos, self.rot, self.vel, self.ang) = (pose.pos, pose.rot, vel, ang);
+        self.solid_hit(closing);
+        true
+    }
+
+    /// The bookkeeping of a solid hit with this closing speed (`solid_collide`).
+    fn solid_hit(&mut self, closing: f32) {
+        self.on_wall = true;
+        if closing < 0.0 {
+            self.impact = self.impact.max(-closing);
+            note_bump(self, BUMP_ID, -BUMP_RESTITUTION.get() * closing);
+        }
     }
 
     /// The car's resting pass `0x47eda0`, after the collide passes.
@@ -1661,6 +1905,165 @@ pub(crate) mod tests {
             feel: 1.0,
         };
         Car::new(p, Vec3::ZERO, Vec3::Z)
+    }
+
+    /// RIVALS (#577 phase 8): the driver's model of its car against the car itself (needs the install): a steady lock
+    /// on Atlantika's grid in a Titan, as the Hard level's AI car and as the player's.
+    /// #640: the driver's model of its car on a wet paved surface slides at a lower turn rate (the slide limit
+    /// `WET_SLIDE` lower, the slip time about `1 / WET_LATERAL` longer); a dry one's is the exact model of before.
+    #[test]
+    fn wet_handling_slides_sooner() {
+        let p = test_car().p;
+        let mat = crate::world::Material { paved: true, ..Default::default() };
+        let (dry, wet) = (p.handling(0.04, &mat.surface()), p.handling(0.04, &mat.wet_surface()));
+        let k = WET_SLIDE.get() * WET_LATERAL.get();
+        for v in [20.0, 40.0, 60.0] {
+            let r = wet.slide_rate(v) / dry.slide_rate(v);
+            assert!(r < 1.0 && (r / k - 1.0).abs() < 0.1, "v {v}: {r} vs {k}");
+        }
+        assert_eq!((wet.turn, wet.yaw_lag, wet.push), (dry.turn, dry.yaw_lag, dry.push));
+        let dry_again = p.handling(0.04, &crate::world::Material { paved: false, ..Default::default() }.wet_surface());
+        assert_eq!((dry_again.slip_time.to_bits(), dry_again.slide_speed.to_bits()), (dry.slip_time.to_bits(), dry.slide_speed.to_bits()));
+    }
+
+    #[test]
+    fn handling_is_what_the_car_does() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../installed_game");
+        if !root.exists() {
+            return;
+        }
+        let race = crate::session::Race::load_with(&root, 4, &[10], None, Some(1), crate::session::Difficulty::Hard).unwrap();
+        let ai = race.racers[0].car.clone();
+        let own = CarParams::from_config(&motor_data::fs::config(&root, "Game/car10.car").unwrap()).unwrap();
+        let (dt, lock) = (1.0 / 60.0, 0.3);
+        for (who, p) in [("the AI's", ai.p.clone()), ("the player's", own)] {
+            let mut car = Car::new(p, ai.pos, ai.rot * Vec3::Z);
+            car.ai_driver = true;
+            for _ in 0..120 {
+                car.step_frame(dt, Input::default(), &race.world);
+            }
+            car.vel.z = 45.0;
+            let heading = |c: &Car| {
+                let f = c.rot * Vec3::Z;
+                f.x.atan2(f.z)
+            };
+            for _ in 0..45 {
+                car.step_frame(dt, Input { steer: lock, ..Default::default() }, &race.world);
+            }
+            let (h0, n) = (heading(&car), 30);
+            let (mut side, mut speed) = (0.0, 0.0);
+            for _ in 0..n {
+                car.step_frame(dt, Input { steer: lock, ..Default::default() }, &race.world);
+                (side, speed) = (side + car.vel.x / n as f32, speed + car.vel.z / n as f32);
+            }
+            let rate = (heading(&car) - h0) / (n as f32 * dt);
+            let mats: Vec<_> = car.wheel_mat.iter().flatten().map(|&m| race.world.materials[m].surface()).collect();
+            assert_eq!(mats.len(), 4, "{who} car: not on its wheels");
+            let m = car.p.handling(dt, &Surface::mean(mats.into_iter()).unwrap());
+            assert!(!car.sliding, "{who} car slides");
+            assert!((rate.abs() / (m.turn * lock) - 1.0).abs() < 0.03, "{who} car turns at {rate:.4} rad/s, the model says {:.4} ({m:?})", m.turn * lock);
+            // the sideways speed after the step's keep: `slip_lag` of what swings and pushes it
+            let model = (m.push * lock - rate.abs() * speed) * m.slip_lag;
+            assert!((side.abs() / model.abs() - 1.0).abs() < 0.08, "{who} car: {side:.3} m/s sideways, the model says {model:.3}");
+            assert!(m.slide_rate(speed) > rate.abs());
+        }
+    }
+
+    /// Rain (#201): on wet asphalt a braking car keeps more of its speed and a car starts sliding at a lower sideways speed;
+    /// a world that is not wet steps exactly as before. Needs the install (skipped without it).
+    #[test]
+    fn wet_asphalt_brakes_longer_and_slides_sooner() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../installed_game");
+        if !root.exists() {
+            return;
+        }
+        let mut race = crate::session::Race::load_with(&root, 2, &[1], None, Some(1), crate::session::Difficulty::Hard).unwrap();
+        let mut start = race.racers[0].car.clone();
+        let dt = 1.0 / 60.0;
+        for _ in 0..120 {
+            start.step_frame(dt, Input::default(), &race.world);
+        }
+        assert!(start.wheel_mat.iter().flatten().all(|&m| race.world.materials[m].paved), "the grid is paved");
+        let brake = |race: &crate::session::Race| {
+            let mut c = start.clone();
+            c.vel.z = 40.0;
+            for _ in 0..30 {
+                c.step_frame(dt, Input { brake: 1.0, ..Default::default() }, &race.world);
+            }
+            c
+        };
+        let dry = brake(&race);
+        assert_eq!(brake(&race).vel, dry.vel, "the same steps");
+        race.world.wet = true;
+        let wet = brake(&race);
+        assert!(wet.vel.z > dry.vel.z + 0.5, "wet {} m/s after braking, dry {}", wet.vel.z, dry.vel.z);
+        // between the wet and the dry slide limit (`sl`): only the wet car slides
+        let limit = start.wheel_mat.iter().flatten().map(|&m| race.world.materials[m].spin_speed_limit).sum::<f32>() / 4.0 * start.p.grip[0];
+        let side = |race: &crate::session::Race| {
+            let mut c = start.clone();
+            c.vel.x = limit * (1.0 + WET_SLIDE.get()) / 2.0;
+            c.grip(dt, 0.0, false, false, &race.world);
+            c.sliding
+        };
+        assert!(side(&race));
+        race.world.wet = false;
+        assert!(!side(&race));
+    }
+
+    /// #736: a wet car on road the shelter map covers brakes and slides exactly as a dry one; on open road (a map that
+    /// lists nothing near it) and with the shelter grip off exactly as the wet one of before; half open in between.
+    /// Needs the install (skipped without it).
+    #[test]
+    fn sheltered_road_grips_dry() {
+        use crate::shelter::Shelter;
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../installed_game");
+        if !root.exists() {
+            return;
+        }
+        let mut race = crate::session::Race::load_with(&root, 2, &[1], None, Some(1), crate::session::Difficulty::Hard).unwrap();
+        let mut start = race.racers[0].car.clone();
+        let dt = 1.0 / 60.0;
+        for _ in 0..120 {
+            start.step_frame(dt, Input::default(), &race.world);
+        }
+        // a hard stop with a slide in it
+        let run = |race: &crate::session::Race| {
+            let mut c = start.clone();
+            (c.vel.z, c.vel.x) = (40.0, 9.0);
+            for _ in 0..40 {
+                c.step_frame(dt, Input { brake: 1.0, steer: 0.6, ..Default::default() }, &race.world);
+            }
+            (c.pos, c.vel, c.ang, c.rot)
+        };
+        // a patch round the grid at `open`, its layers a metre apart so a wheel is always within half a metre of one
+        let patch = |open: f32, dx: i32| {
+            let mut s = Shelter::default();
+            let p = start.pos.as_ivec3();
+            for x in p.x - 80..=p.x + 80 {
+                for z in p.z - 80..=p.z + 80 {
+                    for y in p.y - 4..=p.y + 2 {
+                        s.add(x + dx, z, y as f32, open);
+                    }
+                }
+            }
+            s
+        };
+        race.world.shelter = Shelter::default();
+        let dry = run(&race);
+        race.world.wet = true;
+        let wet = run(&race);
+        assert_ne!(dry, wet);
+        race.world.shelter = patch(0.0, 0);
+        assert_eq!(run(&race), dry, "covered: the dry car's steps, bit for bit");
+        race.world.shelter_grip = false;
+        assert_eq!(run(&race), wet, "the shelter grip off: the wet car of before");
+        race.world.shelter_grip = true;
+        race.world.shelter = patch(0.0, 1000);
+        assert_eq!(run(&race), wet, "the cover elsewhere: the wet car of before");
+        race.world.shelter = patch(0.5, 0);
+        let half = run(&race);
+        let speed = |r: &(Vec3, Vec3, Vec3, Mat3)| r.1.z;
+        assert!(speed(&half) < speed(&wet) && speed(&half) > speed(&dry), "half open between: {} {} {}", speed(&dry), speed(&half), speed(&wet));
     }
 
     #[test]

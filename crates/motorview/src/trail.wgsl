@@ -84,3 +84,39 @@ fn fs_stamp(i: StampOut) -> @location(0) vec4<f32> {
     }
     return vec4<f32>(p * i.ta.y, 0.0, 0.0, 0.0);
 }
+
+// REMASTER rain (#201 phase 4, render.rs `Gpu::film_pass`): the tyre tracks in the wet road's water film, the same
+// texture scheme over the camera's film window (`tu.map`), refilling over FILM_REFILL (`tu.t.z`). A stamp is a capsule:
+// the piece of road from `pos - vel * tail` to `pos` (the wheel's last two stamps, drive.rs `record_film`), `half.x`
+// wide, soft over its outer FILM_EDGE of that (phase 4c: the stored value then tells the distance from the track's centre,
+// which wet.wgsl reads as a light core and a darker bank), pre-aged like the footprints.
+const FILM_EDGE: f32 = 0.6;
+
+@vertex
+fn vs_film(v: StampIn, @builtin(vertex_index) i: u32) -> StampOut {
+    var corner = array<vec2<f32>, 6>(vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0));
+    // the quad covers the capsule: from the stamp back to the last one, the width on every side
+    let back = -v.vel * v.tt.y;
+    let lo = min(back, vec2<f32>(0.0)) - vec2<f32>(v.half.x);
+    let hi = max(back, vec2<f32>(0.0)) + vec2<f32>(v.half.x);
+    let d = mix(lo, hi, corner[i] * 0.5 + 0.5);
+    let uv = (v.pos + d - tu.map.xy) * tu.map.zw;
+    var o: StampOut;
+    o.clip = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
+    o.d = d;
+    o.fwd = back;
+    o.half = v.half;
+    o.vel = v.vel;
+    o.ta = vec2<f32>(v.tt.y, clamp(1.0 - (tu.t.y - v.tt.x) * tu.t.z, 0.0, 1.0));
+    return o;
+}
+
+@fragment
+fn fs_film(i: StampOut) -> @location(0) vec4<f32> {
+    // distance to the piece of road the tyre crossed (`fwd` = its far end, from the stamp)
+    let len2 = dot(i.fwd, i.fwd);
+    let k = select(0.0, clamp(dot(i.d, i.fwd) / len2, 0.0, 1.0), len2 > 1e-8);
+    let e = length(i.d - i.fwd * k) / max(i.half.x, 0.01);
+    let p = 1.0 - smoothstep(1.0 - FILM_EDGE, 1.0, e);
+    return vec4<f32>(p * i.ta.y, 0.0, 0.0, 0.0);
+}

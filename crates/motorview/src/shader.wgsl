@@ -38,9 +38,11 @@ struct Globals {
     // light records (`prop_myw`, `prop_of`)
     myw_n: vec4<f32>,
     // REMASTER street lamps: (position, range), (rgb, 0)
-    lamps: array<vec4<f32>, 32>,
+    lamps: array<vec4<f32>, 64>,
     // x: lamps in use, y/z: cosine of the cone's inner and outer half angle
     lamp_n: vec4<f32>,
+    // REMASTER (#687): each lamp's cone, (axis x, axis z, cos inner, cos outer); `lamp_axis` rebuilds the downward axis
+    lamp_aim: array<vec4<f32>, 32>,
     // REMASTER water: 7 vec4 per body (procgen/water.rs `Params::packed`; the code is water.wgsl)
     water: array<vec4<f32>, 28>,
     // x: animation time (s), y: 1 = the water pass has the scene copy and depth (group 3),
@@ -98,6 +100,105 @@ struct Globals {
     // three rows of the view offset -> unit sphere matrix; cloud_n.x of them in use
     clouds: array<vec4<f32>, 64>,
     cloud_n: vec4<f32>,
+    // CLASSIC wheel spin blur (0x40ca90, render.rs `wheel_tex`): x the alloy's layer, drawn as layer y (x < 0: none)
+    wheel_tex: vec4<f32>,
+    // REMASTER the ghost's hologram colour (render.rs `Frame::ghost_tint`, #578): rgb, w = its gain (#718); w = 0 = `HOLO` at full gain
+    holo_tint: vec4<f32>,
+    // CLASSIC Glenz (#549, render.rs `Globals::glenz`): x the Reflection map's layer, y the Phong map's, z the
+    // odometer, w 1 = on; glenz_eye.xyz the camera in the car's own MYO frame
+    glenz: vec4<f32>,
+    glenz_eye: vec4<f32>,
+    // REMASTER Dynamic sky (#439, render.rs `Globals::sky_sun`): rgb the sun disc's radiance, w cos of its radius
+    sky_sun: vec4<f32>,
+    // REMASTER Dynamic sky clouds (#439 phase 2, cumulus.rs `Cumulus::dome_rows`): [0] xyz the older layer's lookup
+    // offset (m), w the newer layer's weight; [1] xyz the newer layer's offset, w the reference cloud height above
+    // the camera (m); [2] x, y the two layers' indices, z the map's scale (0.5 / its edge radius), w 1 = clouds on
+    sky_cu: array<vec4<f32>, 3>,
+    // REMASTER Dynamic sky light (#439 phase 3, cumulus.rs `Cumulus::shade_rows`): [0] xy the cloud shadow map's
+    // corner (x, z; m), z 1 / its span (0 = off), w the height its ground points stand at; [1] xy the lookup's slope
+    // along the sun per metre of height, z the clouds' strength on lit objects, w on the world
+    sky_shade: array<vec4<f32>, 2>,
+    // REMASTER Dynamic sky moon (#630, render.rs `Globals::sky_moon`, `moon_disc`)
+    sky_moon: array<vec4<f32>, 4>,
+    // REMASTER Dynamic sky stars (#630 phase 3, render.rs `Globals::sky_star`, `star_field`)
+    sky_star: array<vec4<f32>, 5>,
+    // REMASTER rain (#201 phase 2, render.rs `Globals::weather`, wet.wgsl): x wet, y puddles, z intensity; 0 when dry
+    weather: vec4<f32>,
+    // REMASTER rain streaks (#201 phase 3, render.rs `Globals::rain`, rain.wgsl): [0] xyz the drops' fall (m/s), w the
+    // exposure (s); [1] xyz the camera's velocity (m/s), w 0
+    rain: array<vec4<f32>, 2>,
+    // REMASTER rain (#201 phase 4, render.rs `Globals::film`, wet.wgsl `wet_film`): the tyre-film window: origin xz,
+    // 1 / span xz (0 = none)
+    film: vec4<f32>,
+    // REMASTER rain (#201 phase 5, render.rs `Globals::car_fx`, paint.wgsl `car_weather`): x wet, y mud, z the part (1 body,
+    // 2 wheel, 0 none; set on every car part in Remaster, dry and clean too, #758), w the wheel radius (0 when dry and clean)
+    car_fx: vec4<f32>,
+    // REMASTER rain (#201 phase 5, `Globals::car_frame`): half track, front axle z, rear axle z, hub height (car-local)
+    car_frame: vec4<f32>,
+    // REMASTER rain (#201 phase 4g, render.rs `Globals::wet_look`, wet.wgsl): the film's roughness, a puddle's, the film's mirror
+    // strength, Fresnel at normal incidence
+    wet_look: vec4<f32>,
+    // REMASTER rain (#201 phase 5b, render.rs `Globals::car_bead`, `car_weather`): the car part's water beads: x the cell's size (m),
+    // y the share of cells holding a bead, z how far they have run back (cells), w their speed (m/s)
+    car_bead: vec4<f32>,
+    // REMASTER light split (#444 phase 2, render.rs `Globals::split`): the gains of the baked world light's shares, x the
+    // ambient (rest), y the directional light, z the lamps; all 1 = the bake (times the weather's in a storm)
+    split: vec4<f32>,
+    // REMASTER storm light (#444 phase 3 stage B, render.rs `Globals::storm`, `storm_on`): x 1 = on, y the car shadow's
+    // strength left on the world, z the clouds' strength on the sun share; all 0 = off. w (#639, `rain_shadow_take`): the
+    // share of the sun shadows the rain takes under the HDRI and Classic skies (`rain_keep`), set whether or not x is on
+    storm: vec4<f32>,
+    // REMASTER local lights (#444 phase 4, render.rs `Globals::wlight`, `wl_on`): x 1 = the dynamic lights on a world surface
+    // with shares are summed in linear light (`world_lit`), y the surface colour's strength, z the lamp share a car's lamp
+    // shadow takes, w the car lights' gain in linear light (`WORLD_LIGHT_GAIN`, `dynamic_light_lin`); x 0 = every old
+    // expression
+    wlight: vec4<f32>,
+    // rgb: the world's white balance for `world_tint` (render.rs `tint_balance`)
+    wbal: vec4<f32>,
+    // REMASTER street-lamp pools (#444 phase 4 stage C, render.rs `world_pools`, `pool_share`): (position, reach), (colour,
+    // intensity) per light; `pool_n` x lights in use (0 = the baked pools), y / z the hand-over's start and end distance from
+    // `pool_c.xyz`, w the formula (lightsplit.rs `PL_NAMES` 0..3)
+    pools: array<vec4<f32>, 64>,
+    pool_n: vec4<f32>,
+    pool_c: vec4<f32>,
+    // REMASTER night versions (#444 phase 5, render.rs `Globals::night`, `night_on`): rgb the tint of the world's light that is
+    // not lamp light, w how much darker than its own night the track is drawn; all 0 = off
+    night: vec4<f32>,
+    // REMASTER night sky (#444 phase 5 stage B, render.rs `night_sky`, `night_floor`): rgb the floor added to the Dynamic sky
+    // at the zenith (exposed linear radiance), w its multiple at the horizon; all 0 = off
+    night_sky: vec4<f32>,
+    // REMASTER time of day (#444 phase 7): rgb the colour of a placed sun's light on the world's directional share (per channel
+    // over `split.y`; render.rs `day_light`, `split_sun_gain`), 0 = off; w how much of the overhead car shadow is still
+    // missing at nightfall (render.rs `overhead_fade`, 0 = all of it)
+    day: vec4<f32>,
+    // REMASTER time of day, night tracks by day (#444 phase 7 stage D, render.rs `day_world`, `day_world_on`): rgb the time's
+    // sun on the scenery (linear at N.L 1 on a surface colour of 1, times the lift), w the lift (0 = off)
+    day_sun: vec4<f32>,
+    // x the day sky's light on the scenery (times `sky_ambient`, linear, times the lift), y what a window painted lit keeps at
+    // full day, zw 0
+    day_sky: vec4<f32>,
+    // REMASTER glass curtain walls (#626, procgen/glass.rs `Style::packed`): 3 vec4 per style, (grid across, grid down,
+    // frame, bow), (tint rgb, reflect), (reach, 0, 0, 0)
+    glass: array<vec4<f32>, 48>,
+    // x 1 = glass on, y the pane atlas's colour layer in `tex` (its normal + roughness the next), z 1 = this view draws the
+    // see-through panes in a pass of their own (#694 phase 2, `glass_hole`), w 1 = that pass adds the screen-space reflections
+    glass_n: vec4<f32>,
+    // REMASTER glass reach (#626 follow-up, `glass_env`): xyz the env cube's probe centre, w 1 = the cube was drawn there
+    glass_probe: vec4<f32>,
+    // REMASTER cover boxes (#649, procgen/fill.rs `Cover::packed`): 5 vec4 per box, nearest first: (base centre, 0),
+    // the 3 rows of view offset -> box axes with (half width, height, half depth) in w, (rain share, shade gate, 0, 0), -1 = auto
+    covers: array<vec4<f32>, 80>,
+    // x: boxes in use, y: the edge fade (m)
+    cover_n: vec4<f32>,
+    // #718 phase 2 (render.rs `Globals::fade`, `fade_cut`): x how far the car drawn with this uniform is dithered away
+    // (0 = solid: every other draw); y the shadow rays' TAA frame (#625), zw the traced lamps' shadow reach and cone
+    fade: vec4<f32>,
+    // #625 phase 5 (render.rs `Globals::rt_cars`, `rt_cars_on`): the car bodies (origin, grid slot), `rt_car_n.x` of them
+    rt_cars: array<vec4<f32>, 16>,
+    rt_car_n: vec4<f32>,
+    // #760 phase 2 (render.rs `Globals::rt_tune`): x the traced shadows' softness (a factor on `RT_SUN_CONE` and
+    // `RT_LIGHT_SOFT`, 1 = 100 %, 0 = hard edges), y a factor on `RT_REFL_FAR` (the reflection distance over 400 m)
+    rt_tune: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
@@ -118,6 +219,10 @@ struct Globals {
 @group(1) @binding(0) var samp_hq: sampler;
 // #528 `samp_hq` clamped to the edge (binding 4: the blade pass's group 1 holds 1-3)
 @group(1) @binding(4) var samp_hq_clamp: sampler;
+// REMASTER cliff material (#725, 09-remaster "Cliff material"; render.rs `ensure_fill_material`): the embedded maps of the
+// fill's cliff rock and scree gravel, 1024² each: 0 the rock's colour (a: its height), 1 its normal (rgb, OpenGL) +
+// roughness (a), 2 and 3 the gravel's. A 1x1 dummy until a fill carries the tag `CLIFF_ENV`; read by no other face.
+@group(1) @binding(5) var tex_mat: texture_2d_array<f32>;
 // REMASTER texture pack (#211, texpack.rs): the user's upscaled colour and normal + roughness
 // layers, and per layer of `tex` the ids of its pair (x colour, y normal; -1 = the original),
 // two layers to a vec4; then the World mapping scales (#521, render.rs `pack_map`): per layer (u, v) =
@@ -127,9 +232,13 @@ struct PackMap {
     world: array<vec4<f32>, 256>,
     // #528 one bit per base layer: sampled clamp-to-edge (render.rs `pack_map`, `Scene::layer_clamp`)
     clamp: array<vec4<u32>, 4>,
+    // #663 per layer the id of its night glow (`NAME_e.png`) in `tex_glow`, four layers to a vec4; -1 = none
+    emit: array<vec4<i32>, 128>,
 }
 @group(0) @binding(9) var tex_hi: texture_2d_array<f32>;
 @group(0) @binding(10) var<uniform> pack_map: PackMap;
+// #669 the night glow maps, an array of their own smaller than `tex_hi` (render.rs `begin_load`)
+@group(0) @binding(15) var tex_glow: texture_2d_array<f32>;
 fn pack_ids(layer: f32) -> vec2<i32> {
     if (layer < 0.0) {
         return vec2<i32>(-1);
@@ -138,10 +247,19 @@ fn pack_ids(layer: f32) -> vec2<i32> {
     let m = pack_map.ids[l >> 1u];
     return select(m.xy, m.zw, (l & 1u) == 1u);
 }
+// #663 the night glow layer of `layer` (-1 = none)
+fn pack_emit(layer: f32) -> i32 {
+    if (layer < 0.0) {
+        return -1;
+    }
+    let l = min(u32(layer + 0.5), 511u);
+    return pack_map.emit[l >> 2u][l & 3u];
+}
 // #528 the layer is sampled clamp-to-edge: its polygons stay within one tile, so wrapping would only blend the
 // texture's opposite edge in where two polygons meet (a seam line, worst in the mips)
 fn layer_clamps(layer: f32) -> bool {
-    if (layer < 0.0) {
+    // REMASTER a world fill piece (`fill::TILE_MARK`, layer + 0.25) tiles its texture: always wrapping
+    if (layer < 0.0 || abs(fract(layer) - 0.25) < 0.125) {
         return false;
     }
     let l = min(u32(layer + 0.5), 511u);
@@ -170,6 +288,49 @@ const PACK_SPEC: f32 = 0.35;
 const PACK_RELIGHT_MIN: f32 = 0.5;
 const PACK_RELIGHT_MAX: f32 = 1.5;
 
+// REMASTER cliff material (#725) [design choice, tuned by eye on track 2]: a fill face on the embedded rock or gravel
+// carries the tag `CLIFF_ENV` + its share of gravel in `env` (procgen/fill.rs `CLIFF_ENV`, 0 all rock .. 1 all gravel)
+const CLIFF_ENV: f32 = 20.0;
+// the gravel's tiles per tile of the rock (its photo covers about the same ground, and stones want to stay stones)
+const CLIFF_SCREE_UV: f32 = 3.0;
+// the mix: how far the two height maps move the vertex's share where both show (the gravel fills the rock's hollows
+// first), and half the width of the step from rock to gravel around a share of 0.5
+const CLIFF_BLEND_HEIGHT: f32 = 0.35;
+const CLIFF_BLEND_WIDTH: f32 = 0.12;
+// against the visible repeat along a long wall: the rock's colour read again at this scale (a tile five times the
+// size), its brightness against the map's mean (`CLIFF_MEAN`) multiplied in by this much
+const CLIFF_MACRO_UV: f32 = 0.19;
+const CLIFF_MACRO: f32 = 0.5;
+const CLIFF_MEAN: f32 = 0.342;
+// the limit of a tagged face's vertex colour (`remaster_vertex`; 1 everywhere else): its light times the piece's Tint
+const CLIFF_COLOUR_MAX: f32 = 8.0;
+struct CliffTexel {
+    colour: vec3<f32>,
+    // the normal map texel (rgb) and the roughness (a)
+    nr: vec4<f32>,
+}
+// The cliff material at `uv` (the rock's; derivatives `dx`, `dy`) for a share of gravel `w`: a side whose share is
+// nothing is not read.
+fn cliff_texel(uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, w: f32) -> CliffTexel {
+    var rock = vec4<f32>(0.5);
+    var rock_n = vec4<f32>(0.5, 0.5, 1.0, 1.0);
+    var scree = vec4<f32>(0.5);
+    var scree_n = vec4<f32>(0.5, 0.5, 1.0, 1.0);
+    if (w < 0.999) {
+        rock = textureSampleGrad(tex_mat, samp_hq, uv, 0, dx, dy);
+        rock_n = textureSampleGrad(tex_mat, samp_hq, uv, 1, dx, dy);
+    }
+    if (w > 0.001) {
+        scree = textureSampleGrad(tex_mat, samp_hq, uv * CLIFF_SCREE_UV, 2, dx * CLIFF_SCREE_UV, dy * CLIFF_SCREE_UV);
+        scree_n = textureSampleGrad(tex_mat, samp_hq, uv * CLIFF_SCREE_UV, 3, dx * CLIFF_SCREE_UV, dy * CLIFF_SCREE_UV);
+    }
+    let both = w * (1.0 - w) * 4.0;
+    let m = select(smoothstep(0.5 - CLIFF_BLEND_WIDTH, 0.5 + CLIFF_BLEND_WIDTH, w + (scree.a - rock.a) * CLIFF_BLEND_HEIGHT * both), w, w < 0.001 || w > 0.999);
+    let macro_c = textureSampleGrad(tex_mat, samp_hq, uv * CLIFF_MACRO_UV + vec2<f32>(0.37, 0.11), 0, dx * CLIFF_MACRO_UV, dy * CLIFF_MACRO_UV).rgb;
+    let macro_k = mix(1.0, dot(macro_c, vec3<f32>(0.299, 0.587, 0.114)) / CLIFF_MEAN, CLIFF_MACRO);
+    return CliffTexel(mix(rock.rgb, scree.rgb, m) * macro_k, mix(rock_n, scree_n, m));
+}
+
 // REMASTER car shadows: the sun's depth map of the cars near the camera (render.rs `ShadowMap`)
 struct ShadowU {
     // world -> light clip space (orthographic, depth 0..1 over p.x metres)
@@ -196,6 +357,100 @@ struct SpotU {
 @group(2) @binding(3) var sp_map: texture_depth_2d_array;
 @group(2) @binding(4) var<uniform> sp_u: SpotU;
 
+// REMASTER world sun shadows (#444 phase 6, render.rs `Cascades`, 09-remaster 9.15): the world, its fill and the scene
+// objects seen from the live sun, one orthographic map per layer round a slice of the main view's frustum
+struct CascadeU {
+    vp: array<mat4x4<f32>, 3>,
+    // per layer: x texel (m), y depth range (m), z depth bias (map units), w 1 / map size
+    l: array<vec4<f32>, 3>,
+    // x: strength by the sun's elevation (0..1), y / z: fade start / end (m from `c`), w: SUN_SHADOW_SHARE_K
+    p: vec4<f32>,
+    // xyz: the main view's camera, w: the blend band at a layer's edge (map uv)
+    c: vec4<f32>,
+    // x: the dry clouds' share of a sun shadow's depth (render.rs `CASCADE_CLOUDS`), y: how many near layers the cars also
+    // cast into (stage B, `CAR_CASCADES` layers after the world's three; 0 = the car map everywhere), z / w: the probes' open
+    // share a place counts as covered at / as open from (`CASCADE_OPEN_MIN` / `CASCADE_OPEN_FULL`, #665)
+    q: vec4<f32>,
+    // the unshade step (#691, `unshade`): x its strength (render.rs `WORLD_UNSHADE`, 0 = off); y, z, w unused
+    r: vec4<f32>,
+};
+// (layers 0-2 the world's, 3 and up the cars' at the matrices of layers 0, 1)
+@group(2) @binding(5) var cs_map: texture_depth_2d_array;
+@group(2) @binding(6) var<uniform> cs_u: CascadeU;
+// a receiver is lifted along its normal by this many texels of its cascade x (1 - N.L) (the #340 lift of the car map)
+const CASCADE_NORMAL_TEXELS: f32 = 1.5;
+// the facing term of the world: a face turning away from the sun is in its own shade, smoothly over this N.L
+const CASCADE_FACING: f32 = 0.15;
+// the world's own faces: the depth test fades out where the flat face turns from the sun (N.L from this down to 0), so its
+// terminator is the smoothed facing term's and not the polygons' (a low hill's back faces shade themselves in steps)
+const CASCADE_GRAZE: f32 = 0.1;
+// the world's shade is off under cover (`cascade_open_at`), looked up this far off the face (m: one probe step, probes.rs `STEP`)
+const CASCADE_OPEN_OFFSET: f32 = 2.0;
+
+// How open the world at `p` (normal `n` on the eye's side) is to the sky above: the smallest of the probes' open share one
+// probe step off the face, as far again up, and one step straight up from `p` (the lattice row under a road sees the sky
+// through it, which a point low on a tunnel wall or a down-facing panel reads at the first two)
+fn cascade_open(p: vec3<f32>, n: vec3<f32>) -> f32 {
+    let a = cascade_open_auto(p, n);
+    // REMASTER cover boxes (#649): a box's Shade setting over the automatic gate, tested at the point itself
+    if (g.cover_n.x < 0.5) {
+        return a;
+    }
+    return cover_mix(p, a, 1u);
+}
+
+// `cascade_open` from the probes alone
+fn cascade_open_auto(p: vec3<f32>, n: vec3<f32>) -> f32 {
+    let up = vec3<f32>(0.0, CASCADE_OPEN_OFFSET, 0.0);
+    let q = p + n * CASCADE_OPEN_OFFSET;
+    return min(min(cascade_open_at(q), cascade_open_at(q + up)), cascade_open_at(p + up));
+}
+
+// a cover box holds points from this far under its base (m; `fill::COVER_SINK`): the road a box stands on is in it
+const COVER_SINK: f32 = 0.25;
+
+// REMASTER cover boxes (#649, `fill::cover_rain` is the CPU twin): `auto` (the automatic test's value at view-space `p`)
+// blended towards each box's forced value (`which` 0 = the rain share, 1 = the shade gate; -1 = auto, skipped) by how deep
+// `p` lies inside it: 1 from the edge fade `g.cover_n.y` in from the sides and the top, a hard base. In order, so a later box
+// wins where boxes overlap.
+fn cover_mix(p: vec3<f32>, auto_v: f32, which: u32) -> f32 {
+    var a = auto_v;
+    let n = u32(g.cover_n.x + 0.5);
+    for (var i = 0u; i < n; i++) {
+        let b = 5u * i;
+        let t = g.covers[b + 4u][which];
+        if (t < 0.0) {
+            continue;
+        }
+        let d = p - g.covers[b].xyz;
+        let r0 = g.covers[b + 1u];
+        let r1 = g.covers[b + 2u];
+        let r2 = g.covers[b + 3u];
+        let l = vec3<f32>(dot(r0.xyz, d), dot(r1.xyz, d), dot(r2.xyz, d));
+        let e = min(min(r0.w - abs(l.x), r2.w - abs(l.z)), r1.w - l.y);
+        if (l.y < -COVER_SINK || e < 0.0) {
+            continue;
+        }
+        let w = select(1.0, clamp(e / g.cover_n.y, 0.0, 1.0), g.cover_n.y > 0.0);
+        a = mix(a, t, w);
+    }
+    return a;
+}
+// The world's gate at one lookup (#665): 0 where the probe's unclamped open share (`Probe::open`) is `cs_u.q.z` or less,
+// 1 from `cs_u.q.w` up, and 1 outside the bricks and with the volume off. Not `local_open`: its half-open-is-open reads the
+// light slots over the lower walls of the Olympos tunnel (0.5 and more) as open sky
+fn cascade_open_at(p: vec3<f32>) -> f32 {
+    if (!probe_on()) {
+        return 1.0;
+    }
+    let at = local_uvw(p);
+    if (at.w < 0.5) {
+        return 1.0;
+    }
+    let s = textureSampleLevel(irr_sun, samp, at.xyz / vec3<f32>(textureDimensions(irr_sun)), 0.0).g;
+    return mix(1.0, clamp((s - cs_u.q.z) / (cs_u.q.w - cs_u.q.z), 0.0, 1.0), min(g.local.w, 1.0));
+}
+
 // REMASTER car shadows [design choice]: the world keeps its baked light, so a shadow on it
 // only darkens, by the sun's share of the light (sun / (sun + ambient), times the gain, up to
 // SHADOW_WORLD; the original's projected shadow darkens to 0.4). Cars lose the sun term of
@@ -218,6 +473,11 @@ const SHADOW_LIFT_MIN: f32 = 0.005;
 // REMASTER: set on the multisampled mesh pipelines, where colour-keyed texels turn into
 // sample coverage instead of a hard discard (alpha to coverage)
 override ALPHA_TO_COVERAGE: bool = false;
+
+// REMASTER spoke blur disc (#77 phase 2, procgen/rimblur.rs): set on its own pipeline (render.rs `Pass::WheelDisc`).
+// The disc keeps still like the calipers (`unspin`), its opacity is the vertex alpha x the wheel's `wheel_tex.z`
+// (`drive::wheel_disc_strength`), and blends as is (no shadow darkening curve)
+override WHEEL_DISC: bool = false;
 
 // CLASSIC world fog (#461): set by render.rs on the Classic `Pass::Mesh` / `Pass::Far` pipelines, whose only unlit draw
 // (`ambient.w` 0) is the world: the D3D world pass (0x438f34 -> 0x43911c -> 0x441098, draw mode 1) goes through the
@@ -271,6 +531,218 @@ const PROP_ENV_GAIN: f32 = 1.6;
 const PROP_ENV_SPREAD: f32 = 0.08;
 const PROP_ENV_SHINE: f32 = 90.0;
 const PROP_ENV_SPEC: f32 = 1.5;
+// REMASTER glass curtain walls (#626, procgen/glass.rs, 09-remaster) [design choice]: the pane atlas (assets/textures/glass,
+// ambientCG Facade005 baked by tools/glass-bake [O]: 4 x 3 panes, half a mullion / transom at each cell edge, the mean pane
+// colour), then the look: the share of the original's pane colour under the reflection (its texel at the pane's centre,
+// GLASS_BASE_LOD mips down, so its painted frames do not show), the strength of the atlas's pane-to-pane tint, the
+// reflection's cube taps, the sun glint's exponent and gain (times SpecularFactor), the frames' gain over their colour,
+// and the roughness between pane (~0.02) and frame (~0.25) (frameless glass, #694; the grid's frames are drawn, below).
+// Since #747 the grid's frames are not sampled from the atlas (a half mullion there is 1.5 texels, its bevel 1-2: stretched
+// over the frame band they showed wobbly edges and a bright rim inside every pane): a flat band of the atlas's mean frame
+// colour GLASS_FRAME_COLOUR (texels of roughness > 0.2 [O]), edges one pixel wide; the atlas gives only the pane's tint
+// (at its centre, GLASS_PANE_LOD mips down), its normal / roughness layer is no longer read by the grid
+const GLASS_ATLAS_PANES: vec2<f32> = vec2<f32>(4.0, 3.0);
+const GLASS_ATLAS_FRAME: vec2<f32> = vec2<f32>(0.0234, 0.0352);
+const GLASS_ATLAS_MEAN: vec3<f32> = vec3<f32>(0.3001, 0.3534, 0.3549);
+const GLASS_FRAME_COLOUR: vec3<f32> = vec3<f32>(0.0693, 0.0771, 0.0945);
+const GLASS_PANE_LOD: f32 = 2.0;
+const GLASS_BASE: f32 = 0.5;
+const GLASS_BASE_LOD: f32 = 3.0;
+const GLASS_TINT_VAR: f32 = 1.0;
+const GLASS_SPREAD: f32 = 0.02;
+// REMASTER glass reach (#626 follow-up) [design choice]: the share of a style's `Reach` where its glass starts to blend from
+// the env cube to the sky alone (`glass_env`)
+const GLASS_REACH_FADE: f32 = 0.7;
+const GLASS_SHINE: f32 = 800.0;
+const GLASS_SPEC: f32 = 4.0;
+const GLASS_FRAME_GAIN: f32 = 2.0;
+const GLASS_ROUGH_EDGE: vec2<f32> = vec2<f32>(0.08, 0.16);
+
+fn glass_on() -> bool {
+    return g.glass_n.x > 0.5;
+}
+
+// how much of a texel is pane (1) or frame (0), from its roughness (the atlas's, or a pack map's from motortex, #694)
+fn glass_pane_w(rough: f32) -> f32 {
+    return 1.0 - smoothstep(GLASS_ROUGH_EDGE.x, GLASS_ROUGH_EDGE.y, rough);
+}
+
+// REMASTER see-through glass (#694 phase 2, re-notes/09-remaster.md 9.50) [design choice]: whether a fragment (`env`, its
+// pane weight `pane_w`) is a see-through pane texel, a "hole": a frameless style with `GlassSee` above 0, more pane than
+// frame, in a view that draws the see-through pass (`g.glass_n.z`; the mirror, the env cube and the previews keep such
+// glass opaque). The opaque pass leaves the holes out, so its colour (the scene copy) holds what lies behind them;
+// `fs_glass_depth` then writes their depth and `fs_glass_see` (glass_ssr.wgsl) draws the pane over the copy. One test for
+// the three passes and `fs_glass_ssr`, so they agree texel for texel.
+fn glass_hole(env: f32, pane_w: f32) -> bool {
+    if (!(env > 10.5 && env < 11.5) || g.glass_n.x < 0.5 || g.glass_n.z < 0.5) {
+        return false;
+    }
+    let st2 = g.glass[3u * u32(clamp(round((env - 11.0) * 64.0), 0.0, 15.0)) + 2u];
+    return st2.y > 0.5 && st2.z > 0.0 && pane_w > 0.5;
+}
+
+// a pane's random number in [0, 1) from its cell and a salt
+fn glass_hash(cell: vec2<f32>, salt: f32) -> f32 {
+    return fract(sin(dot(cell, vec2<f32>(127.1, 311.7)) + salt * 74.7) * 43758.5453);
+}
+
+// REMASTER glass grid frames (#747) [design choice]: how much of a pixel at `l` across its cell (0..1 per axis) is pane, with
+// the frame band at each edge `f` times the atlas's own `w` wide (cell units) and the pixel's footprint `fp` (cell units):
+// straight edges, one pixel of smoothstep, so far frames thin out to their coverage instead of shimmering
+fn glass_grid_pane_w(l: vec2<f32>, f: f32, w: vec2<f32>, fp: vec2<f32>) -> f32 {
+    let d = min(l, vec2<f32>(1.0) - l);
+    let fw = clamp(f * w, vec2<f32>(1e-3), vec2<f32>(0.45));
+    let aa = max(fp, vec2<f32>(1e-5));
+    let p = smoothstep(fw - aa, fw + aa, d);
+    return min(p.x, p.y);
+}
+
+// REMASTER glass curtain walls (#626): one pixel's pane, shared by `fs_remaster` and the screen-space reflection pass
+// (glass_ssr.wgsl): the bowed normal (the cell's tilt; a frameless pack's own normal map), how much is pane (1) or frame
+// (0), the atlas's pane tint, the original's texel at the pane's centre, the style's tint, the sky / env cube reflection
+// along the normal (gamma), its Schlick fresnel and the coat tint the reflection takes; `bn` the bowed normal without detail
+struct GlassPane {
+    gn: vec3<f32>,
+    // the pane's bow alone, without per-pixel normal detail (#626 phase 3: the screen-space rays, which per-pixel detail
+    // would scatter into speckle at a distance; the grid's equals `gn` since #747, a frameless pack's is the face's)
+    bn: vec3<f32>,
+    pane_w: f32,
+    ac: vec3<f32>,
+    tb: vec3<f32>,
+    tint: vec3<f32>,
+    sky: vec3<f32>,
+    fr: f32,
+    coat_k: vec3<f32>,
+}
+
+// The sky alone towards `r` (gamma): the dome when the view has one, else the sky colours
+fn glass_sky(r: vec3<f32>) -> vec3<f32> {
+    if (g.fog3.z > 0.0) {
+        return dome_gamma(dome_radiance(r, 0.0));
+    }
+    return mix(g.sky_bottom.rgb, g.sky_top.rgb, clamp(r.y * 2.0, 0.0, 1.0));
+}
+
+// REMASTER glass reach (#626 follow-up) [design choice]: what glass at `p` mirrors along unit `r` (gamma). The env cube is
+// drawn at the followed car (`g.glass_probe`), so looked up at infinity it pastes the car's surroundings, huge, onto far
+// towers. Within `reach` metres of the probe the cube is parallax-corrected on a sphere of that radius around it (the
+// lookup runs from the probe to where the ray leaves the sphere); from GLASS_REACH_FADE of it out the glass blends to the
+// sky alone (`glass_sky`), which a far mirror shows at its true size. Without a probe in this view (w 0): the cube at
+// infinity, as before; without a cube: the sky.
+fn glass_env(p: vec3<f32>, r: vec3<f32>, reach: f32) -> vec3<f32> {
+    if (g.env.x <= 1.5) {
+        return glass_sky(r);
+    }
+    if (g.glass_probe.w < 0.5) {
+        return env_gamma(cube_soft(r, GLASS_SPREAD));
+    }
+    let d = p - g.glass_probe.xyz;
+    let far = smoothstep(GLASS_REACH_FADE * reach, reach, length(d));
+    var c = vec3<f32>(0.0);
+    if (far < 1.0) {
+        let b = dot(d, r);
+        let t = -b + sqrt(max(b * b - dot(d, d) + reach * reach, 0.0));
+        c = env_gamma(cube_soft(normalize(d + r * t), GLASS_SPREAD));
+    }
+    if (far > 0.0) {
+        c = mix(c, glass_sky(r), far);
+    }
+    return c;
+}
+
+fn glass_pane(p: vec3<f32>, env: f32, layer: f32, uv: vec2<f32>, duv_x: vec2<f32>, duv_y: vec2<f32>, dp_x: vec3<f32>, dp_y: vec3<f32>, face_n: vec3<f32>, clamps: bool, vd: vec3<f32>) -> GlassPane {
+    var o: GlassPane;
+    let gi = u32(clamp(round((env - 11.0) * 64.0), 0.0, 15.0));
+    let st0 = g.glass[3u * gi];
+    let st1 = g.glass[3u * gi + 1u];
+    let st2 = g.glass[3u * gi + 2u];
+    let coat = st1.rgb / max(max(st1.r, max(st1.g, st1.b)), 1e-3);
+    if (st2.y > 0.5) {
+        // REMASTER frameless glass (#694, motortex `GlassRect`, texpack.rs `glass`) [design choice]: no grid and no atlas.
+        // The texture pack's roughness tells pane from frame as the atlas's does (motortex writes 0.02 on the panes, at
+        // least 0.2 elsewhere; without a pack map, or with the pack off, all is frame); the pane's normal is the pack's,
+        // the colour under the reflection the texel itself. `fs_remaster` keeps the frames as the plain textured world.
+        var nr = vec4<f32>(0.5, 0.5, 1.0, 1.0);
+        var texel = vec3<f32>(1.0);
+        let pack = pack_ids(layer);
+        if (flag(4096u) && pack.y >= 0) {
+            nr = select(textureSampleGrad(tex_hi, samp_hq, uv, pack.y, duv_x, duv_y), textureSampleGrad(tex_hi, samp_hq_clamp, uv, pack.y, duv_x, duv_y), clamps);
+        }
+        if (flag(4096u) && pack.x >= 0) {
+            texel = select(textureSampleGrad(tex_hi, samp_hq, uv, pack.x, duv_x, duv_y), textureSampleGrad(tex_hi, samp_hq_clamp, uv, pack.x, duv_x, duv_y), clamps).rgb;
+        } else if (layer >= 0.0) {
+            let cl = i32(layer + 0.5);
+            texel = select(textureSampleGrad(tex, samp_hq, uv, cl, duv_x, duv_y), textureSampleGrad(tex, samp_hq_clamp, uv, cl, duv_x, duv_y), clamps).rgb;
+        }
+        let gn = map_normal(nr, face_n, dp_x, dp_y, duv_x, duv_y);
+        let gdv = clamp(dot(gn, vd), 0.0, 1.0);
+        o.gn = gn;
+        o.bn = face_n;
+        o.pane_w = glass_pane_w(nr.a);
+        o.ac = GLASS_ATLAS_MEAN;
+        o.tb = texel;
+        o.tint = st1.rgb;
+        o.sky = glass_env(p, reflect(-vd, gn), st2.x);
+        o.fr = st1.w + (1.0 - st1.w) * pow(1.0 - gdv, 5.0);
+        o.coat_k = mix(vec3<f32>(1.0), coat, 0.5);
+        return o;
+    }
+    let grid = max(st0.xy, vec2<f32>(1.0));
+    let q = uv * grid;
+    let cell = floor(q);
+    let l = q - cell;
+    // (#747) the frames drawn, not sampled: flat, straight, one pixel of edge; the atlas gives the pane's tint at its centre
+    let fp = 0.5 * (abs(duv_x * grid) + abs(duv_y * grid));
+    let pane_w = glass_grid_pane_w(l, st0.z, GLASS_ATLAS_FRAME, fp);
+    let pane = floor(glass_hash(cell, f32(gi)) * 12.0);
+    let auv = (vec2<f32>(pane - 4.0 * floor(pane / 4.0), floor(pane / 4.0)) + vec2<f32>(0.5)) / GLASS_ATLAS_PANES;
+    let ag_x = duv_x * grid / GLASS_ATLAS_PANES;
+    let ag_y = duv_y * grid / GLASS_ATLAS_PANES;
+    let al = i32(g.glass_n.y + 0.5);
+    let ac = textureSampleLevel(tex, samp_hq, auv, al, GLASS_PANE_LOD);
+    // the pane's bow alone (tangent space, as a normal map texel); the frames keep the face's normal
+    let tilt = (vec2<f32>(glass_hash(cell, f32(gi) + 7.3), glass_hash(cell, f32(gi) + 13.1)) * 2.0 - 1.0) * st0.w * pane_w;
+    let gn = map_normal(vec4<f32>(normalize(vec3<f32>(tilt, 1.0)) * 0.5 + vec3<f32>(0.5), 1.0), face_n, dp_x, dp_y, ag_x, ag_y);
+    let cl = max(i32(layer + 0.5), 0);
+    let cc = (cell + vec2<f32>(0.5)) / grid;
+    let texel = select(textureSampleLevel(tex, samp_hq, cc, cl, GLASS_BASE_LOD), textureSampleLevel(tex, samp_hq_clamp, cc, cl, GLASS_BASE_LOD), clamps).rgb;
+    // (a flat-colour face, layer < 0, has no texel: its colour is already in the baked light, #626 phase 4)
+    o.tb = select(texel, vec3<f32>(1.0), layer < 0.0);
+    let sky = glass_env(p, reflect(-vd, gn), st2.x);
+    let gdv = clamp(dot(gn, vd), 0.0, 1.0);
+    o.gn = gn;
+    o.bn = gn;
+    o.pane_w = pane_w;
+    o.ac = ac.rgb;
+    o.tint = st1.rgb;
+    o.sky = sky;
+    o.fr = st1.w + (1.0 - st1.w) * pow(1.0 - gdv, 5.0);
+    o.coat_k = mix(vec3<f32>(1.0), coat, 0.5);
+    return o;
+}
+
+// REMASTER glass curtain walls (#626, #694): a glass texel's colour from its pane `gp`, before the sun glint. `c_tex` is the
+// textured colour, `c_lit` the light before the texel. A frameless style (`GlassRect`, #694): the panes are the darkened,
+// tinted texel under the reflection, giving way to what lies behind by `see_w` (the see-through pass), and the frames
+// are `c_tex`. A grid style: the flat frame band (#747) and the atlas-varied panes. Shared by `fs_remaster` and the glass
+// met by a reflected ray (`rt_glass`, #739 follow-up).
+fn glass_colour(c_tex: vec3<f32>, c_lit: vec3<f32>, gp: GlassPane, frameless: bool, see_w: f32) -> vec3<f32> {
+    if (frameless) {
+        if (gp.pane_w <= 0.0) {
+            return c_tex;
+        }
+        let panes = mix(c_tex * gp.tint * GLASS_BASE * (1.0 - see_w), gp.sky * gp.coat_k, gp.fr);
+        return mix(c_tex, cap(panes), gp.pane_w);
+    }
+    // frames (flat since #747: the face's own light)
+    let frame = c_lit * GLASS_FRAME_COLOUR * GLASS_FRAME_GAIN;
+    // panes
+    let var_k = mix(vec3<f32>(1.0), gp.ac / GLASS_ATLAS_MEAN, GLASS_TINT_VAR);
+    let body = c_lit * gp.tb * gp.tint * var_k * GLASS_BASE;
+    let panes = mix(body, gp.sky * gp.coat_k, gp.fr);
+    return cap(mix(frame, panes, gp.pane_w));
+}
+
 // REMASTER per-pixel car light [design choice]: Blinn-Phong exponent of the highlight, scaled
 // by (p + 8) / (4 + 8) so it holds the energy of the original's (N.H)^4 lobe.
 const PP_SHINE: f32 = 12.0;
@@ -334,7 +806,6 @@ struct VsOut {
     @location(0) uv: vec2<f32>,
     @location(1) color: vec4<f32>,
     @location(2) layer: f32,
-    @location(3) fog: f32,
     @location(4) env_uv: vec2<f32>,
     @location(5) env: f32,
     @location(6) wpos: vec3<f32>,
@@ -347,6 +818,22 @@ struct VsOut {
     // 0, so it stays > 0 inside any triangle with such a corner; y the far silhouette's alpha; z 1 (0 in every other draw
     // and entry point, which leaves the far test off)
     @location(10) obj: vec3<f32>,
+    // REMASTER light split (#444 phase 2, `vs_remaster_world`, lightsplit.rs): a world corner's share of the baked light that is
+    // the directional light (rgb; a 1 = the corner has shares) and the lamps' share; 0 in every other draw and entry point
+    @location(11) split_sun: vec4<f32>,
+    // (w: the corner's ambient part, lightsplit.rs `ambient_byte`, for the street-lamp pools: `pool_share`)
+    @location(12) split_lamp: vec4<f32>,
+    // REMASTER local lights (#444 phase 4, `vs_remaster_world`): the corner's smoothed normal (lightsplit.rs `smooth_normals`);
+    // 0 in every other draw and entry point. w (#444 phase 5): 1 on a texture painted lit (scene.rs `is_night_lit`)
+    @location(13) snormal: vec4<f32>,
+    // REMASTER unshade (#691, `vs_remaster_world`, lightsplit.rs `Split::world_lift`): what the corner's colour gains without
+    // the 1998 authored shade (rgb; a: the part of the growth that is the directional light's); 0 in every other draw and
+    // entry point
+    @location(14) lift: vec4<f32>,
+    // xyz REMASTER (#740, `remaster_vertex`): the corner's position relative to the camera, whose screen derivatives are
+    // the precise ones (`surf_dp`); 0 in every other entry point. w: the vertex fog (the particles', Classic's), in here
+    // to stay within 16 inter-stage variables (a fragment stage reading `front_facing` counts that too)
+    @location(3) rel: vec4<f32>,
 };
 
 // The flashlight (motorview, `DebugView::flashlight`) [design choice]: a soft round cone from the camera along its view
@@ -369,48 +856,135 @@ fn flashlight(p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
 // Dynamic lights (ours, render.rs PROP_LIGHT_RANGE) [design choice]: (1 - d/range)^2 falloff
 // like the original's point lights (0x4353cc), times a wrapped N.L so the road under a light
 // that sits barely above it is still lit.
-fn dynamic_light(p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+fn point_term(i: u32, p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    let a = g.lights[2u * i];
+    let d = a.xyz - p;
+    let dist = length(d);
+    if (dist < a.w) {
+        let f = 1.0 - dist / a.w;
+        let nl = max(dot(n, d / max(dist, 1e-3)), 0.0);
+        return g.lights[2u * i + 1u].rgb * f * f * (0.35 + 0.65 * nl);
+    }
+    return vec3<f32>(0.0);
+}
+
+// REMASTER ray tracing (#625 phase 5, 09-remaster 9.53.4) [design choice]: the receiver of a light's traced shadow. The
+// main view's world and scene-object pixels (`remaster`) pass a live one when render.rs sets `RT_LIGHT_FLAG` (the car
+// lights and the scene objects' lamps: `on` bit `RX_SPOT`) or `RT_LAMP_FLAG` (the street lamps: `RX_LAMP`); everything
+// else (car bodies, grass, particles, reflection hits, the mirror, the see-through panes) passes `rt_rx_off()` and keeps
+// the atlas (`spot_vis`). `n` is the geometric normal turned to the eye, `foot` the pixel's width (m: the colour key's
+// level at the caster), `px` the pixel (the jitter's noise), `mask` the casters of the light the surface adds (`RT_CAR`:
+// only a car near the way sends a ray, `rt_cars_on`; a street lamp's baked share on the world takes `RT_CAR` too).
+struct RtRx {
+    n: vec3<f32>,
+    foot: f32,
+    px: vec2<f32>,
+    mask: u32,
+    on: u32,
+}
+const RX_SPOT: u32 = 1u;
+const RX_LAMP: u32 = 2u;
+fn rt_rx_off() -> RtRx {
+    return RtRx(vec3<f32>(0.0), 0.0, vec2<f32>(0.0), 0u, 0u);
+}
+
+// How much of a car light, lamp or street lamp at `lp` (ball radius `rad`, the soft edge's size with TAA) reaches `p`: traced
+// for a live receiver with `bit` on (casters `mask` but the light's own instance `skip`, `spot_owner`; no ray for a light
+// whose `term` on the pixel is under `RT_LIGHT_MIN`; `key` its index in its list), else the atlas `layer` (-1: none) where
+// flag 512 says it is drawn
+fn light_vis(rx: RtRx, bit: u32, key: u32, layer: f32, p: vec3<f32>, n: vec3<f32>, lp: vec3<f32>, rad: f32, mask: u32, skip: vec2<u32>, term: vec3<f32>) -> f32 {
+    if ((rx.on & bit) != 0u) {
+        if (lamp_luma(term) < RT_LIGHT_MIN) {
+            return 1.0;
+        }
+        return rt_light_vis(rx, p, lp, rad, mask, skip);
+    }
+    if (layer >= 0.0 && flag(512u)) {
+        return spot_vis(u32(layer + 0.5), p, n);
+    }
+    return 1.0;
+}
+
+// The traced scene's instance (kind, id) a car light sits on (render.rs `dynamic_lights`: `spots[4i + 2].w` the car's grid
+// slot + 1, or minus 1 + a scene object's index; kind 0 = none)
+fn spot_owner(i: u32) -> vec2<u32> {
+    let w = g.spots[4u * i + 2u].w;
+    if (w > 0.5) {
+        return vec2<u32>(RT_CAR, u32(w - 0.5));
+    }
+    if (w < -0.5) {
+        return vec2<u32>(RT_PROP, u32(-w - 0.5));
+    }
+    return vec2<u32>(0u);
+}
+
+// One car light spot (render.rs `dynamic_lights`): the headlight cookie or the tail light's cone, the same falloff and N.L
+fn spot_term(i: u32, p: vec3<f32>, n: vec3<f32>, rx: RtRx) -> vec3<f32> {
+    let a = g.spots[4u * i];
+    let d = p - a.xyz;
+    let dist = length(d);
+    if (dist < a.w && dist > 1e-3) {
+        let l = d / dist;
+        let axis = g.spots[4u * i + 2u].xyz;
+        let z = dot(l, axis);
+        if (z > 0.1) {
+            let up = g.spots[4u * i + 3u].xyz;
+            let x = dot(l, cross(axis, up)) / z;
+            let y = dot(l, up) / z;
+            let f = 1.0 - dist / a.w;
+            let nl = max(dot(n, -l), 0.0);
+            let c = g.spots[4u * i + 1u];
+            // tail lights: a wide cone, fading out towards the side
+            let cone = select(headlight(x, y), smoothstep(0.1, 0.6, z), c.w > 0.5);
+            // REMASTER headlight shadows: a car with an atlas layer (`up.w`) blocks its beam (#625 phase 5: or the traced ray,
+            // for every car light; only where the light reaches, the ray's cost)
+            var vis = 1.0;
+            let term = c.rgb * cone * f * f * (0.35 + 0.65 * nl);
+            if (any(term > vec3<f32>(0.0))) {
+                vis = light_vis(rx, RX_SPOT, i, g.spots[4u * i + 3u].w, p, n, a.xyz, select(RT_HEAD_R, RT_TAIL_R, c.w > 0.5), rx.mask, spot_owner(i), term);
+            }
+            return term * vis;
+        }
+    }
+    return vec3<f32>(0.0);
+}
+
+fn dynamic_light(p: vec3<f32>, n: vec3<f32>, rx: RtRx) -> vec3<f32> {
     var sum = vec3<f32>(0.0);
     let count = u32(g.env.z + 0.5);
     for (var i = 0u; i < count; i++) {
-        let a = g.lights[2u * i];
-        let d = a.xyz - p;
-        let dist = length(d);
-        if (dist < a.w) {
-            let f = 1.0 - dist / a.w;
-            let nl = max(dot(n, d / max(dist, 1e-3)), 0.0);
-            sum += g.lights[2u * i + 1u].rgb * f * f * (0.35 + 0.65 * nl);
-        }
+        sum += point_term(i, p, n);
     }
     let spots = u32(g.spot_n.x + 0.5);
     for (var i = 0u; i < spots; i++) {
-        let a = g.spots[4u * i];
-        let d = p - a.xyz;
-        let dist = length(d);
-        if (dist < a.w && dist > 1e-3) {
-            let l = d / dist;
-            let axis = g.spots[4u * i + 2u].xyz;
-            let z = dot(l, axis);
-            if (z > 0.1) {
-                let up = g.spots[4u * i + 3u].xyz;
-                let x = dot(l, cross(axis, up)) / z;
-                let y = dot(l, up) / z;
-                let f = 1.0 - dist / a.w;
-                let nl = max(dot(n, -l), 0.0);
-                let c = g.spots[4u * i + 1u];
-                // tail lights: a wide cone, fading out towards the side
-                let cone = select(headlight(x, y), smoothstep(0.1, 0.6, z), c.w > 0.5);
-                // REMASTER headlight shadows: a car with an atlas layer (`up.w`) blocks its beam
-                var vis = 1.0;
-                let layer = g.spots[4u * i + 3u].w;
-                if (layer >= 0.0 && flag(512u)) {
-                    vis = spot_vis(u32(layer + 0.5), p, n);
-                }
-                sum += c.rgb * cone * f * f * (0.35 + 0.65 * nl) * vis;
-            }
-        }
+        sum += spot_term(i, p, n, rx);
     }
     return sum;
+}
+
+// REMASTER local lights (#444 phase 4) [design choice]: `dynamic_light` with each light's term taken as its look on an unlit
+// white surface (gamma) and summed in linear light, so two lights add as light does. Gains (stage B, tuned by eye): the car
+// lights `g.wlight.w` (`WORLD_LIGHT_GAIN`: a car's two headlights no longer double up, and a light adds less to a dark but
+// not black road than it did in gamma, so the beam's hot spot keeps its old brightness), the scene objects' `g.wbal.w`
+fn dynamic_light_lin(p: vec3<f32>, n: vec3<f32>, rx: RtRx) -> vec3<f32> {
+    var pts = vec3<f32>(0.0);
+    let count = u32(g.env.z + 0.5);
+    for (var i = 0u; i < count; i++) {
+        pts += lin(point_term(i, p, n));
+    }
+    var sum = vec3<f32>(0.0);
+    let spots = u32(g.spot_n.x + 0.5);
+    for (var i = 0u; i < spots; i++) {
+        sum += lin(spot_term(i, p, n, rx));
+    }
+    // REMASTER planted lamp posts (#673): weighed like the spots
+    let lamps = u32(g.lamp_n.x + 0.5);
+    for (var i = 0u; i < lamps; i++) {
+        if (lamp_world(i)) {
+            sum += lin(lamp_term(i, p, n, rx));
+        }
+    }
+    return sum * g.wlight.w + pts * g.wbal.w;
 }
 
 // REMASTER lamp shadows: how much of lamp layer `layer` reaches `p` (1 = all). The point moves
@@ -449,53 +1023,143 @@ fn spot_vis(layer: u32, p: vec3<f32>, n: vec3<f32>) -> f32 {
 // REMASTER lamp shadows on the baked world: it keeps its pool of light, which a car's shadow
 // only darkens, by `lamp_n.w` times the lamp's cone and (square-rooted) falloff (an estimate: the bake does not
 // say how much of its light is the lamp's [U]). Returns the factor for the colour.
-fn lamp_world_shadow(p: vec3<f32>, n: vec3<f32>) -> f32 {
+fn lamp_world_shadow(p: vec3<f32>, n: vec3<f32>, rx: RtRx) -> f32 {
     var m = 1.0;
     let count = u32(g.lamp_n.x + 0.5);
     for (var i = 0u; i < count; i++) {
-        let layer = g.lamps[2u * i + 1u].w;
-        if (layer < 0.0) {
-            continue;
-        }
-        // the shadow has its own, wider reach and cone than the lamp's light (SpotU)
-        let k = u32(layer + 0.5);
-        let a = g.lamps[2u * i];
-        let range = sp_u.light[k].w;
-        let d = p - a.xyz;
-        let dist = length(d);
-        if (dist < range && dist > 1e-3) {
-            let cs = sp_u.p[k].w;
-            let cone = smoothstep(cs, mix(cs, 1.0, 0.3), -d.y / dist);
-            // sqrt: a gentler falloff than the light's own, so the shadow stays strong near the car
-            let f = sqrt(1.0 - dist / range);
-            let vis = spot_vis(k, p, n);
-            m *= 1.0 - min((1.0 - vis) * g.lamp_n.w * cone * f, 1.0);
-        }
+        let b = lamp_block(i, p, n, rx);
+        m *= 1.0 - min(b.x * g.lamp_n.w * b.y * b.z, 1.0);
     }
     return m;
 }
 
+// REMASTER lamp shadows on the baked world: of street lamp `i` at `p`, x how much a car blocks (1 - vis), y and z its
+// weight (the shadow's cone, the sqrt falloff over its reach; apart, so the old products round as before); zero for a planted lamp post (#673: not in the bake, its
+// light carries its own shadow, `lamp_world_light`) and outside the reach. The shadow has its own, wider reach and cone
+// than the lamp's light: the atlas layer's (SpotU), or with a traced lamp (#625 phase 5) the same from `g.fade.zw` (the
+// reach over the light's range, the cone's cosine), only for a lamp whose shadow holds a car (`lamp_cast`).
+fn lamp_block(i: u32, p: vec3<f32>, n: vec3<f32>, rx: RtRx) -> vec3<f32> {
+    if (lamp_world(i)) {
+        return vec3<f32>(0.0);
+    }
+    let a = g.lamps[2u * i];
+    let d = p - a.xyz;
+    let dist = length(d);
+    if ((rx.on & RX_LAMP) != 0u) {
+        let range = a.w * g.fade.z;
+        if (!lamp_cast(i) || dist >= range || dist <= 1e-3) {
+            return vec3<f32>(0.0);
+        }
+        let cs = g.fade.w;
+        let cone = smoothstep(cs, mix(cs, 1.0, 0.3), -d.y / dist);
+        let f = sqrt(1.0 - dist / range);
+        if (cone * f <= 0.0) {
+            return vec3<f32>(0.0);
+        }
+        return vec3<f32>(1.0 - rt_light_vis(rx, p, a.xyz, RT_LAMP_R, RT_CAR, vec2<u32>(0u)), cone, f);
+    }
+    let layer = lamp_slot(i);
+    if (layer < 0.0) {
+        return vec3<f32>(0.0);
+    }
+    let k = u32(layer + 0.5);
+    let range = sp_u.light[k].w;
+    if (dist < range && dist > 1e-3) {
+        let cs = sp_u.p[k].w;
+        let cone = smoothstep(cs, mix(cs, 1.0, 0.3), -d.y / dist);
+        // sqrt: a gentler falloff than the light's own, so the shadow stays strong near the car
+        let f = sqrt(1.0 - dist / range);
+        return vec3<f32>(1.0 - spot_vis(k, p, n), cone, f);
+    }
+    return vec3<f32>(0.0);
+}
+
+// REMASTER local lights (#444 phase 4 stage B): the lamp share a car's lamp shadow takes, one for all channels (the share's
+// luma), so the shadow darkens without a colour of its own
+fn lamp_luma(fl: vec3<f32>) -> f32 {
+    return dot(fl, vec3<f32>(0.3, 0.59, 0.11));
+}
+
+// REMASTER local lights (#444 phase 4): how much of the lamps' light the cars' shadows block at `p` (0 none .. 1 all), the
+// shadows' reach and cone as `lamp_world_shadow`'s but without its strength: the caller takes it off the lamps' share
+fn lamp_world_block(p: vec3<f32>, n: vec3<f32>, rx: RtRx) -> f32 {
+    var m = 1.0;
+    let count = u32(g.lamp_n.x + 0.5);
+    for (var i = 0u; i < count; i++) {
+        let b = lamp_block(i, p, n, rx);
+        m *= 1.0 - b.x * b.y * b.z;
+    }
+    return 1.0 - m;
+}
+
+// REMASTER planted lamp posts (#673): render.rs adds `LAMP_WORLD_MARK` (16) to the shadow layer in `.w` of a lamp that
+// lights the world too, and (#625 phase 5) `LAMP_CAST_MARK` (32) to a lamp whose traced shadow on the world holds a car.
+// `lamp_cast`: lamp `i` has the cast mark; `lamp_world`: it is a planted one; `lamp_slot`: its shadow layer (-1 none).
+fn lamp_cast(i: u32) -> bool {
+    return g.lamps[2u * i + 1u].w > 23.5;
+}
+fn lamp_w0(i: u32) -> f32 {
+    let w = g.lamps[2u * i + 1u].w;
+    return select(w, w - 32.0, w > 23.5);
+}
+fn lamp_world(i: u32) -> bool {
+    return lamp_w0(i) > 7.5;
+}
+fn lamp_slot(i: u32) -> f32 {
+    let w = lamp_w0(i);
+    return select(w, w - 16.0, w > 7.5);
+}
+
+// REMASTER (#687): the axis of a lamp cone packed as `Globals::lamp_aim` (x, z; y < 0): exactly (0, -1, 0) for a lamp that
+// points straight down, and the cone at the unit direction `l` from the lamp
+fn lamp_axis(b: vec4<f32>) -> vec3<f32> {
+    return vec3<f32>(b.x, -sqrt(max(1.0 - b.x * b.x - b.y * b.y, 0.0)), b.y);
+}
+fn lamp_cone(i: u32, l: vec3<f32>) -> f32 {
+    let b = g.lamp_aim[i];
+    return smoothstep(b.w, b.z, dot(l, lamp_axis(b)));
+}
+
 // REMASTER street lamps (render.rs `LampLight`, 11-dynamic-shadows.md): a downward cone with the
-// same (1 - d/range)^2 falloff and wrapped N.L as the other dynamic lights. Lit objects only;
-// a lamp with a shadow layer (`.w` of its colour) is multiplied by its visibility.
-fn lamp_light(p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+// same (1 - d/range)^2 falloff and wrapped N.L as the other dynamic lights; a lamp with a shadow
+// layer (`lamp_slot`) is multiplied by its visibility. Lamp `i` at `p`.
+fn lamp_term(i: u32, p: vec3<f32>, n: vec3<f32>, rx: RtRx) -> vec3<f32> {
+    let a = g.lamps[2u * i];
+    let d = p - a.xyz;
+    let dist = length(d);
+    if (dist < a.w && dist > 1e-3) {
+        let l = d / dist;
+        let cone = lamp_cone(i, l);
+        let f = 1.0 - dist / a.w;
+        let nl = max(dot(n, -l), 0.0);
+        // (#625 phase 5: or the traced ray, for every lamp, where its light reaches)
+        var vis = 1.0;
+        let term = g.lamps[2u * i + 1u].rgb * cone * f * f * (0.35 + 0.65 * nl);
+        if (any(term > vec3<f32>(0.0))) {
+            vis = light_vis(rx, RX_LAMP, i, lamp_slot(i), p, n, a.xyz, RT_LAMP_R, rx.mask, vec2<u32>(0u), term);
+        }
+        return term * vis;
+    }
+    return vec3<f32>(0.0);
+}
+
+// Every lamp on a lit object (cars, props, rain, spray, smoke).
+fn lamp_light(p: vec3<f32>, n: vec3<f32>, rx: RtRx) -> vec3<f32> {
     var sum = vec3<f32>(0.0);
     let count = u32(g.lamp_n.x + 0.5);
     for (var i = 0u; i < count; i++) {
-        let a = g.lamps[2u * i];
-        let d = p - a.xyz;
-        let dist = length(d);
-        if (dist < a.w && dist > 1e-3) {
-            let l = d / dist;
-            let cone = smoothstep(g.lamp_n.z, g.lamp_n.y, -l.y);
-            let f = 1.0 - dist / a.w;
-            let nl = max(dot(n, -l), 0.0);
-            let layer = g.lamps[2u * i + 1u].w;
-            var vis = 1.0;
-            if (flag(512u) && layer >= 0.0) {
-                vis = spot_vis(u32(layer + 0.5), p, n);
-            }
-            sum += g.lamps[2u * i + 1u].rgb * cone * f * f * (0.35 + 0.65 * nl) * vis;
+        sum += lamp_term(i, p, n, rx);
+    }
+    return sum;
+}
+
+// REMASTER planted lamp posts (#673): the lamps that light the world and the grass (`lamp_world`), whose light no bake holds.
+fn lamp_world_light(p: vec3<f32>, n: vec3<f32>, rx: RtRx) -> vec3<f32> {
+    var sum = vec3<f32>(0.0);
+    let count = u32(g.lamp_n.x + 0.5);
+    for (var i = 0u; i < count; i++) {
+        if (lamp_world(i)) {
+            sum += lamp_term(i, p, n, rx);
         }
     }
     return sum;
@@ -512,7 +1176,7 @@ const RETRO_GAIN: f32 = 1.0;
 const RETRO_MAX: f32 = 4.0;
 const RETRO_F0: f32 = 0.04;
 const RETRO_SHEEN: f32 = 0.6;
-fn retro_light(p: vec3<f32>, n: vec3<f32>, vd: vec3<f32>) -> vec3<f32> {
+fn retro_light(p: vec3<f32>, n: vec3<f32>, vd: vec3<f32>, rx: RtRx) -> vec3<f32> {
     var sum = vec3<f32>(0.0);
     let spots = u32(g.spot_n.x + 0.5);
     for (var i = 0u; i < spots; i++) {
@@ -530,14 +1194,15 @@ fn retro_light(p: vec3<f32>, n: vec3<f32>, vd: vec3<f32>) -> vec3<f32> {
                 let f = 1.0 - dist / RETRO_RANGE;
                 let lobe = pow(max(dot(-l, vd), 0.0), RETRO_K);
                 let enter = smoothstep(0.2, 0.6, abs(dot(n, l)));
-                // a car in the beam blocks the flare (beyond the map's reach: unshadowed, APPROX)
+                // a car in the beam blocks the flare (beyond the map's reach: unshadowed, APPROX; #625 phase 5: traced, any
+                // car or scene object at any distance)
                 var vis = 1.0;
-                let layer = g.spots[4u * i + 3u].w;
-                if (layer >= 0.0 && flag(512u)) {
-                    vis = spot_vis(u32(layer + 0.5), p, n);
-                }
                 // linear falloff: a reflector keeps its flare at a distance, unlike a lit surface
-                sum += c.rgb * cone * f * lobe * enter * vis;
+                let term = c.rgb * cone * f * lobe * enter;
+                if (any(term > vec3<f32>(0.0))) {
+                    vis = light_vis(rx, RX_SPOT, i, g.spots[4u * i + 3u].w, p, n, a.xyz, RT_HEAD_R, rx.mask, spot_owner(i), term);
+                }
+                sum += term * vis;
             }
         }
     }
@@ -754,6 +1419,31 @@ fn prop_env_light(vertex: vec3<f32>) -> vec3<f32> {
 // so up-facing faces take the picture's lower half, where the env_*.iff have their bright clouds (pixmatch track 8:
 // the ASC's roof and rear window match only this way). REMASTER keeps -1 (its blend was tuned on it).
 // `f` = 0.2475 in the software builders (REMASTER), 0.2495 in the D3D converter (0x4402f3, CLASSIC env polygons).
+// CLASSIC Glenz (#549): the Reflection map UV of an env vertex, 3.1 0x458a93..0x458d5a, in the object's own MYO frame (p the
+// vertex, n its normal, eye the camera): the eye ray reflected meets the ellipsoid x² + y² + z²/2 = 5.5² at h (far root);
+// u = 0.1945 (π/2 - acos series of -h.x/5.5 + 1) with the binary's x⁷ term, v = 0.1945 h.z (±5) + 0.03 odo; no hit: odo.
+// The same as render.rs `glenz_uv` (the scene objects' copy, on the CPU): change both.
+fn glenz_uv(p: vec3<f32>, n: vec3<f32>, eye: vec3<f32>, odo: f32) -> vec2<f32> {
+    let e = eye - p;
+    let r = 2.0 * dot(n, e) * n - e;
+    let a = r.x * r.x + r.y * r.y + 0.5 * r.z * r.z;
+    if (a <= 0.0) {
+        return vec2<f32>(odo);
+    }
+    let b = 2.0 * (r.x * p.x + r.y * p.y + 0.5 * r.z * p.z) / a;
+    let c = p.x * p.x + p.y * p.y + 0.5 * p.z * p.z - 30.25;
+    let d = 0.25 * b * b - c / a;
+    let t = -0.5 * b + sqrt(max(d, 0.0));
+    if (d < 0.0 || t < 0.0) {
+        return vec2<f32>(odo);
+    }
+    let h = p + t * r;
+    let x = -h.x / 5.5;
+    let x2 = x * x;
+    let s = x * (1.0 + x2 * (1.0 / 6.0 + x2 * (0.075 + x2 * 0.44642857)));
+    return vec2<f32>(0.1945 * (1.5707964 - s + 1.0), clamp(0.1945 * h.z, -5.0, 5.0) + 0.03 * odo);
+}
+
 fn prop_env_uv(n_world: vec3<f32>, clip: vec4<f32>, v_sign: f32, f: f32) -> vec2<f32> {
     let nv = normalize((g.view * vec4<f32>(n_world, 0.0)).xyz);
     let s = clip.xy / clip.w;
@@ -778,9 +1468,26 @@ fn object_light_amb(n: vec3<f32>, world: vec3<f32>, amb: vec3<f32>, sun: f32) ->
 // sky dome's irradiance (L2 spherical harmonics, already scaled to the luminance of ObjectAmbient),
 // gamma-encoded like the rest of the object light. The normal is turned into the image's frame by
 // the dome's turn (fog3.y), the same turn `dome_radiance` applies. Without a dome: `ambient`.
+// REMASTER rain lightning (#201 phase 7, lightning.rs) [design choice]: `g.gain.w` is the flash of this moment (0 = none:
+// every term below is skipped then, so a dry race and a wet one between the strikes are drawn as before). The flash is a
+// cold white. It multiplies the dome (and its reflections in the wet road and the water), lights the cloud bases from
+// below, and adds to the ambient of the cars and props, to the baked world (a little more on the faces that look up) and
+// to the rain streaks.
+const STORM_TINT: vec3<f32> = vec3<f32>(0.85, 0.9, 1.0);
+const STORM_DOME: f32 = 0.6;
+const STORM_CLOUD: f32 = 0.5;
+const STORM_BAND: f32 = 1.5;
+const STORM_AMBIENT: f32 = 0.35;
+const STORM_WORLD: f32 = 0.25;
+const STORM_RAIN: f32 = 0.9;
+
+fn storm_ambient() -> vec3<f32> {
+    return STORM_TINT * (STORM_AMBIENT * g.gain.w);
+}
+
 fn sky_ambient(n: vec3<f32>) -> vec3<f32> {
     if (g.sky_sh[0].w < 0.5) {
-        return g.ambient.rgb;
+        return g.ambient.rgb + storm_ambient();
     }
     let c = cos(g.fog3.y);
     let s = sin(g.fog3.y);
@@ -788,7 +1495,7 @@ fn sky_ambient(n: vec3<f32>) -> vec3<f32> {
     var e = g.sky_sh[0].rgb + g.sky_sh[1].rgb * d.y + g.sky_sh[2].rgb * d.z + g.sky_sh[3].rgb * d.x;
     e += g.sky_sh[4].rgb * (d.x * d.y) + g.sky_sh[5].rgb * (d.y * d.z) + g.sky_sh[6].rgb * (3.0 * d.z * d.z - 1.0);
     e += g.sky_sh[7].rgb * (d.x * d.z) + g.sky_sh[8].rgb * (d.x * d.x - d.y * d.y);
-    return pow(max(e, vec3<f32>(0.0)), vec3<f32>(1.0 / GAMMA));
+    return pow(max(e, vec3<f32>(0.0)), vec3<f32>(1.0 / GAMMA)) + storm_ambient();
 }
 
 // REMASTER local light (#83) [design choice]: the ambient of a lit object at `p` from the probe
@@ -846,7 +1553,8 @@ fn local_ambient(n: vec3<f32>, p: vec3<f32>, sky: vec3<f32>) -> vec3<f32> {
 
 // REMASTER local light (#192) [design choice]: the share of the sun that reaches a lit object
 // at `p` past the world (tunnels, bridges), baked per probe towards the view's sun (probes.rs
-// `Probe::sun`); 1 outside the bricks and with the option off. The Remaster sun shadow map
+// `Probe::sun`); 1 outside the bricks and with the option off (`g.local.x`: the lighting of lit
+// objects only; the shelter's uses go through `local_sun_raw`). The Remaster sun shadow map
 // casts only the cars.
 fn local_sun(p: vec3<f32>) -> f32 {
     if (g.local.x <= 0.0) {
@@ -858,6 +1566,339 @@ fn local_sun(p: vec3<f32>) -> f32 {
     }
     let s = textureSampleLevel(irr_sun, samp, at.xyz / vec3<f32>(textureDimensions(irr_sun)), 0.0).r;
     return mix(1.0, s, min(g.local.x, 1.0));
+}
+
+// REMASTER shelter (#641) [design choice, re-notes/09-remaster.md 9.47.8]: the probe volume is bound for the rain's
+// shelter, the car shadow on the world, lightning and particle light (`g.local.w`: Local light on, a wet race, or the world's sun shadows (#668);
+// fading in like `x`). Off, every use below returns 1 and its caller keeps its old expression.
+fn probe_on() -> bool {
+    return g.local.w > 0.0;
+}
+
+// A place counts as fully open from this share of the sky straight above (`Probe::open`) up [design choice]: a thin
+// gantry or a canopy's edge high over the road blocks part of the cone, but the wind blows the rain under it; only
+// real cover (a tunnel, a bridge, a roof) keeps it off. Lower = less is sheltered.
+const SHELTER_OPEN_FULL: f32 = 0.5;
+
+// The baked (sun share, open sky above) at `p`, (1, 1) outside the bricks or with the volume off; y is the shelter's
+// (`SHELTER_OPEN_FULL` and up read as 1).
+fn local_shelter(p: vec3<f32>) -> vec2<f32> {
+    let s = local_shelter_auto(p);
+    // REMASTER cover boxes (#649): a box's Rain setting over the automatic open share
+    if (g.cover_n.x < 0.5) {
+        return s;
+    }
+    return vec2<f32>(s.x, cover_mix(p, s.y, 0u));
+}
+
+// `local_shelter` from the probes alone (#641)
+fn local_shelter_auto(p: vec3<f32>) -> vec2<f32> {
+    if (!probe_on()) {
+        return vec2<f32>(1.0);
+    }
+    let at = local_uvw(p);
+    if (at.w < 0.5) {
+        return vec2<f32>(1.0);
+    }
+    let s = textureSampleLevel(irr_sun, samp, at.xyz / vec3<f32>(textureDimensions(irr_sun)), 0.0).rg;
+    let open = clamp(s.y / SHELTER_OPEN_FULL, 0.0, 1.0);
+    return mix(vec2<f32>(1.0), vec2<f32>(s.x, open), min(g.local.w, 1.0));
+}
+
+// How open `p` is to the rain (probes.rs `Probe::open`, the share of the sky straight above that no face covers, over
+// `SHELTER_OPEN_FULL`): 0 in a tunnel or under a roof, 1 in the open, outside the bricks and with the volume off.
+fn local_open(p: vec3<f32>) -> f32 {
+    return local_shelter(p).y;
+}
+
+// The share of the sun that reaches `p` past the world (`Probe::sun`), for what the Local light option does not
+// light: the baked world's car shadows and the particles.
+fn local_sun_raw(p: vec3<f32>) -> f32 {
+    return local_shelter_auto(p).x;
+}
+
+// The sky's share of the light at `p` towards unit `n` (the probes' visibility term), 1 outside the bricks and with
+// the volume off.
+fn local_sky(p: vec3<f32>, n: vec3<f32>) -> f32 {
+    if (!probe_on()) {
+        return 1.0;
+    }
+    let at = local_uvw(p);
+    if (at.w < 0.5) {
+        return 1.0;
+    }
+    let vis = textureSampleLevel(irr_atlas, samp, at.xyz / vec3<f32>(textureDimensions(irr_atlas)), 0.0);
+    let v = clamp(dot(vis, vec4<f32>(1.0, n.y, n.z, n.x)), 0.0, 1.0);
+    return mix(1.0, v, min(g.local.w, 1.0));
+}
+
+// REMASTER Dynamic sky light (#439 phase 3, cumulus.wgsl `cs_shadow`) [design choice]: what the clouds let through
+// of the sun over the ground round the camera, marched each frame; 0 everywhere but a view of the Dynamic sky with
+// clouds (`cloud_on`). Every use sits behind `cloud_on()`, so the other views run their old expressions.
+@group(0) @binding(14) var cloud_shade: texture_2d<f32>;
+
+fn cloud_on() -> bool {
+    return g.sky_shade[0].z > 0.0;
+}
+
+// what reaches `p` (1 = all): a point at another height than the map's shares the sun's way with the ground point
+// along the sun; 1 outside the map
+fn cloud_sun(p: vec3<f32>) -> f32 {
+    let q = p.xz + g.sky_shade[1].xy * (p.y - g.sky_shade[0].w);
+    let uv = (q - g.sky_shade[0].xy) * g.sky_shade[0].z;
+    if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))) {
+        return 1.0;
+    }
+    return textureSampleLevel(cloud_shade, samp, uv, 0.0).r;
+}
+
+// the sun's share at a lit object (cars, props) and at the baked world (a gentle tint: its light is baked)
+fn cloud_lit(p: vec3<f32>) -> f32 {
+    return mix(1.0, cloud_sun(p), g.sky_shade[1].z);
+}
+
+fn cloud_world(p: vec3<f32>) -> f32 {
+    return mix(1.0, cloud_sun(p), g.sky_shade[1].w);
+}
+
+// the baked world's light where `vis` of the sun reaches it, without the car shadow map (fs_remaster's darkening by
+// the sun's share)
+fn cloud_world_dark(vis: f32) -> f32 {
+    let luma = vec3<f32>(0.3, 0.59, 0.11);
+    let sun = dot(g.sun.rgb, luma);
+    let share = sun / (sun + dot(g.ambient.rgb, luma) + 1e-3);
+    return 1.0 - (1.0 - vis) * min(share * SHADOW_SHARE_GAIN, SHADOW_WORLD);
+}
+
+// REMASTER light split (#444 phases 2, 3; lightsplit.rs, 09-remaster 9.48) [design choice]: a baked colour (the world, the
+// fill, the water bed, the tree models, the grass shells and blades) whose vertices carry shares (`sun.a` = 1) and a gain
+// that is not 1 (`g.split`: x the ambient rest, y the directional light, z the lamps); all gains at 1 = the bake as it is,
+// and every caller skips the step
+fn split_on(sun: vec4<f32>) -> bool {
+    return sun.a > 0.5 && (any(g.split.xyz != vec3<f32>(1.0)) || g.day.r > 0.0);
+}
+
+// the gain on the directional share per channel: `g.split.y`, coloured by a placed sun (#444 phase 7, `g.day`)
+fn split_sun_gain() -> vec3<f32> {
+    if (g.day.r > 0.0) {
+        return g.split.y * g.day.rgb;
+    }
+    return vec3<f32>(g.split.y);
+}
+
+// the gain on the ambient rest per channel: `g.split.x`; on a night track's day side (#444 phase 7 stage D, `day_world_on`)
+// white balanced by the lift (the track's ambient colour divided out, `g.wbal`, its luma kept): the night's tinted ambient
+// becomes the day's grey
+fn split_rest_gain() -> vec3<f32> {
+    if (g.day_sun.w > 0.0) {
+        let bal = g.wbal.rgb / max(dot(g.wbal.rgb, vec3<f32>(0.3, 0.59, 0.11)), 1e-3);
+        return g.split.x * mix(vec3<f32>(1.0), bal, g.day_sun.w);
+    }
+    return vec3<f32>(g.split.x);
+}
+
+// what is left of the baked colour: each share times its gain
+fn split_k(fs: vec3<f32>, fl: vec3<f32>) -> vec3<f32> {
+    let k = vec3<f32>(1.0) - fs * (vec3<f32>(1.0) - split_sun_gain()) - fl * (1.0 - g.split.z) - (vec3<f32>(1.0) - fs - fl) * (vec3<f32>(1.0) - split_rest_gain());
+    return max(k, vec3<f32>(0.0));
+}
+
+// REMASTER storm light (#444 phase 3 stage B, render.rs `storm_light`, 09-remaster 9.48) [design choice]: in a wet race a
+// baked colour with shares takes the weather through them (`split_storm_k`) instead of the Dynamic sky's even cloud tint
+// (`cloud_world`) and the flat lightning add; fragments without shares (self-lit corners) keep the old paths.
+fn storm_on(sun: vec4<f32>) -> bool {
+    return g.storm.x > 0.5 && sun.a > 0.5;
+}
+
+// REMASTER night versions (#444 phase 5, render.rs `night_light`, 09-remaster 9.48) [design choice]: a track drawn darker than
+// its own night; its shares are dimmed by `g.split` already, here the light that is not lamp light turns blue (`g.night.rgb`)
+// and a texture painted lit glows (`NIGHT_LIT` by `g.night.w`). Off (all 0) at the track's own night.
+fn night_on() -> bool {
+    return g.night.w > 0.0;
+}
+
+// the brightness a texture painted lit takes at full night (times its texel)
+const NIGHT_LIT: f32 = 1.0;
+
+// REMASTER #663 the strength of a pack texture's night glow map (`NAME_e.png`) at full night: its colour times this, added
+// as the window's own light (no shadow, no texel)
+const NIGHT_EMIT: f32 = 1.0;
+
+// `c` of a fragment with shares (`sun.a` the interpolated flag) whose lamp part is `lp`: the rest tinted
+fn night_tint(c: vec3<f32>, lp: vec3<f32>, sun_a: f32) -> vec3<f32> {
+    let l = min(lp, c);
+    return mix(c, l + (c - l) * g.night.rgb, clamp(sun_a, 0.0, 1.0));
+}
+
+// the share of the sun the Dynamic sky's clouds let through to `p`, at the storm's strength (1 without clouds)
+fn storm_cloud(p: vec3<f32>) -> f32 {
+    if (cloud_on() && g.storm.z > 0.0) {
+        return mix(1.0, cloud_sun(p), g.storm.z);
+    }
+    return 1.0;
+}
+
+// The lightning flash's light on the ambient share (the cold `STORM_TINT`, more on faces that look up, as much as `sky`, the
+// face's share of the open sky, so tunnels stay dark): relative to that share, so bright faces flash and dark ones stay
+// dark, and the hue is kept.
+const STORM_WORLD_FLASH: f32 = 0.6;
+
+fn storm_flash(n: vec3<f32>, sky: f32) -> vec3<f32> {
+    return STORM_TINT * (STORM_WORLD_FLASH * g.gain.w * (0.5 + 0.5 * n.y) * sky);
+}
+
+// `split_k` in the storm: the sun share times the clouds at `p` (`cloud`, `storm_cloud`), the ambient rest plus the flash
+// (`flash`, `storm_flash`). Under the Dynamic sky no lighter than its dry clouds' even tint at `p` (`cloud_world_dark`): a
+// face that holds little of the sun share would otherwise come out lighter in the rain than in the dry (the walls of the
+// night tracks); the flash comes on top [design choice]
+fn split_storm_k(fs: vec3<f32>, fl: vec3<f32>, p: vec3<f32>, cloud: f32, flash: vec3<f32>) -> vec3<f32> {
+    let rest = max(vec3<f32>(1.0) - fs - fl, vec3<f32>(0.0));
+    var k = max(fs * (split_sun_gain() * cloud) + fl * g.split.z + rest * split_rest_gain(), vec3<f32>(0.0));
+    if (cloud_on()) {
+        k = min(k, vec3<f32>(cloud_world_dark(cloud_world(p))));
+    }
+    return k + rest * flash;
+}
+
+// REMASTER local lights (#444 phase 4, 09-remaster 9.48) [design choice]: a baked colour with shares (`sun.a` = 1) takes the
+// dynamic lights through `world_lit` when the switch is on (`g.wlight.x`); off, every caller keeps the gamma-space add
+fn wl_on(sun: vec4<f32>) -> bool {
+    return g.wlight.x > 0.5 && sun.a > 0.5;
+}
+
+// The colour a dynamic light takes on a baked surface: the hue of the corner colour `col`, white balanced against the
+// track's ambient colour (`g.wbal`), its largest channel 1, by `g.wlight.y` (0 = white, as before). The brightness is not
+// used (the bake's hand edits and unexplained shade are in it). Stage B [design choice]: the shares do not take their light
+// out per channel: RedRock's fit puts more red in the lamps than its grey road holds and turned the road cyan (a share's
+// luma would cancel in the hue).
+fn world_tint(col: vec3<f32>) -> vec3<f32> {
+    let m = col * g.wbal.rgb;
+    let top = max(m.r, max(m.g, m.b));
+    let hue = select(vec3<f32>(1.0), m / max(top, 1e-4), top > 1e-3);
+    return mix(vec3<f32>(1.0), hue, g.wlight.y);
+}
+
+// The baked colour `c` (gamma) with the dynamic lights `light` (linear, `dynamic_light_lin`) on the surface colour `tint`:
+// summed in linear light, so a light adds as much to a lit stretch as to a dark one and two lights add up, back in gamma
+// (the texel multiplies after, as before). On a black surface a light at gain 1 (`dynamic_light_lin`) looks as it did added
+// in gamma.
+fn world_lit(c: vec3<f32>, tint: vec3<f32>, light: vec3<f32>) -> vec3<f32> {
+    return pow(lin(c) + lin(tint) * light, vec3<f32>(1.0 / GAMMA));
+}
+
+// REMASTER time of day, night tracks by day (#444 phase 7 stage D, render.rs `day_world`, 09-remaster 9.48) [design choice]:
+// on a night track's day side the scenery takes the time's sun and the day sky in linear light (`world_lit`), on the corner's
+// material: the hue of its ambient rest (`col` times the rest share, white balanced like `world_tint`, its largest channel
+// 1; white where the rest is too dark to tell), as the texel multiplies after. Off (`g.day_sun.w` 0) everywhere else.
+fn day_world_on() -> bool {
+    return g.day_sun.w > 0.0;
+}
+
+fn day_tint(col: vec3<f32>, fs: vec3<f32>, fl: vec3<f32>) -> vec3<f32> {
+    let m = col * max(vec3<f32>(1.0) - fs - fl, vec3<f32>(0.0)) * g.wbal.rgb;
+    let top = max(m.r, max(m.g, m.b));
+    let hue = select(vec3<f32>(1.0), m / max(top, 1e-4), top > 1e-3);
+    return mix(vec3<f32>(1.0), hue, smoothstep(0.02, 0.08, top));
+}
+
+// The day light at a world fragment (linear, for `world_lit`): the sun on normal `n` past `shade` (car and world shadows,
+// clouds), the sky's irradiance towards `n` times the face's share of the open sky (the probes). [APPROX] the bake's
+// authored shade is not taken: on the night tracks the fit leaves many open roads no ambient part (all their light is the
+// city's from above and the lamps'), so it cannot tell shade from light.
+fn day_light(p: vec3<f32>, n: vec3<f32>, shade: f32) -> vec3<f32> {
+    let sun = g.day_sun.rgb * (max(dot(n, g.sun_dir.xyz), 0.0) * shade);
+    let sky = lin(sky_ambient(n)) * (g.day_sky.x * local_sky(p + n * 0.5, n));
+    return sun + sky;
+}
+
+// REMASTER time of day (#444 phase 8, `sky_dyn::TimeTune::day_neutral`): the light a world fragment keeps from the bake by
+// day (`c` before the texel: the rest share and what the gains left of the others, white balanced over the whole world by
+// `split_rest_gain`), turned `g.day_sky.z` of the way to its own grey; the day's sun and sky are added after it in their
+// own colours (`day_light`)
+fn day_neutral(c: vec3<f32>) -> vec3<f32> {
+    return mix(c, vec3<f32>(dot(c, vec3<f32>(0.3, 0.59, 0.11))), g.day_sky.z);
+}
+
+// What a lit window (a texture painted lit, a self-lit corner: `w` 1) keeps of its glow by day; a lamp head (`lamp` 1, #745)
+// keeps `g.day_sky.w` of it
+fn day_glass(w: f32, lamp: f32) -> f32 {
+    return mix(1.0, mix(g.day_sky.y, g.day_sky.w, lamp), clamp(w, 0.0, 1.0) * g.day_sun.w);
+}
+
+// The normal the dynamic lights take on a world fragment with shares: the smoothed one (`snormal`), with a texture pack's
+// normal map bent by the smoothing as it bends the face normal [APPROX]; the face's where there is none
+fn world_light_normal(sn: vec3<f32>, n0: vec3<f32>, nn: vec3<f32>, packed: bool) -> vec3<f32> {
+    if (dot(sn, sn) < 0.25) {
+        return select(n0, nn, packed);
+    }
+    let ns = normalize(sn);
+    return select(ns, normalize(nn + ns - n0), packed);
+}
+
+// REMASTER street-lamp pools (#444 phase 4 stage C, render.rs `world_pools`, 09-remaster 9.48) [design choice]: the lamps'
+// part of the light at `p` with the normal `n`, in units of the ambient light, from the MYW positive lights that made the baked
+// pools, with the track's fitted formula (`g.pool_n.w`, lightsplit.rs `pool_term`: f = 1 - d/reach, hard N.L as in the bake)
+fn pool_light(p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    var sum = vec3<f32>(0.0);
+    let count = u32(g.pool_n.x + 0.5);
+    let form = u32(g.pool_n.w + 0.5);
+    for (var i = 0u; i < count; i++) {
+        let a = g.pools[2u * i];
+        let to = a.xyz - p;
+        let d = length(to);
+        if (d < a.w) {
+            let b = g.pools[2u * i + 1u];
+            let f = 1.0 - d / a.w;
+            let ndl = max(dot(n, to / max(d, 1e-3)), 0.0);
+            var k = f * f * b.w;
+            switch form {
+                case 0u: {
+                    k = min(k, 0.4) * ndl;
+                }
+                case 1u: {
+                    k = k * ndl;
+                }
+                case 2u: {
+                    k = f * b.w * ndl;
+                }
+                default: {}
+            }
+            sum += b.rgb * k;
+        }
+    }
+    return sum;
+}
+
+// The lamp share a world fragment with shares takes (`sun` / `lamp`: the interpolated `split_sun` / `split_lamp`): near the
+// camera (`g.pool_c`, the hand-over `g.pool_n.yz`) the per-pixel pool laid on the corner's material, rest share / ambient part
+// (`lamp.w`, lightsplit.rs `ambient_byte`): at a corner with the face normal that is the baked share
+// (`pools_give_the_lamp_share_back_at_a_corner`), so nothing jumps and what the fit does not explain stays in the bake; beyond
+// the hand-over the baked share `lamp.rgb`. The shares are interpolated over the corners that have them (divided by the
+// interpolated flag `sun.a`) and the change fades out towards a corner without (a self-lit plaza: else its rest share of 1
+// over an ambient part of 0 made a glowing rim, RuhrStadt). Likewise towards a corner whose ambient part is 0 (authored
+// shade keeps its baked pool), over the last `POOL_AMB_FLOOR` of the part, which it never divides by less than.
+const POOL_AMB_FLOOR: f32 = 0.1;
+
+fn pool_share(sun: vec4<f32>, lamp: vec4<f32>, p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    if (g.pool_n.x < 0.5 || lamp.w <= 0.0 || sun.a <= 0.0) {
+        return lamp.rgb;
+    }
+    let k = 1.0 / sun.a;
+    let amb = lamp.w * k;
+    let fade = (1.0 - smoothstep(g.pool_n.y, g.pool_n.z, distance(p, g.pool_c.xyz))) * min(amb / POOL_AMB_FLOOR, 1.0) * min(sun.a, 1.0);
+    if (fade <= 0.0) {
+        return lamp.rgb;
+    }
+    let fl = lamp.rgb * k;
+    let rest = max(vec3<f32>(1.0) - sun.rgb * k - fl, vec3<f32>(0.0));
+    return lamp.rgb + (rest / max(amb, POOL_AMB_FLOOR) * pool_light(p, n) - fl) * fade;
+}
+
+// REMASTER rain (#639, render.rs `rain_shadow_take`) [design choice]: the share of a sun shadow's strength the rain leaves
+// (1 dry: every old expression; 0 = none behind the overcast). `shadow_vis`, `car_cascade` and `cascade_vis` take it, so
+// the cars, props, grass, skid marks and the world's shade fade together; the lamps' and headlights' maps keep theirs.
+fn rain_keep() -> f32 {
+    return 1.0 - g.storm.w;
 }
 
 // REMASTER car shadows: how much of the sun reaches `p` (1 = all), 3x3 PCF on the comparison
@@ -886,15 +1927,229 @@ fn shadow_vis(p: vec3<f32>, bias: f32) -> f32 {
         }
     }
     let e = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
-    let inside = smoothstep(0.0, 0.06, e) * select(0.0, 1.0, lp.z > 0.0 && lp.z < 1.0);
+    var inside = smoothstep(0.0, 0.06, e) * select(0.0, 1.0, lp.z > 0.0 && lp.z < 1.0);
+    if (g.storm.w > 0.0) {
+        inside = inside * rain_keep();
+    }
     return mix(1.0, sum / 9.0, inside);
+}
+
+// REMASTER world sun shadows (#444 phase 6): the view samples the cascades (render.rs `CASCADE_FLAG`)
+fn cascade_on() -> bool {
+    return flag(8192u);
+}
+
+// layer `k` at `p`: (3x3 PCF visibility, the layer's weight: 0 outside it, rising over the blend band at its edge)
+fn cascade_layer(k: i32, p: vec3<f32>) -> vec2<f32> {
+    let lp = cs_u.vp[k] * vec4<f32>(p, 1.0);
+    let uv = vec2<f32>(lp.x * 0.5 + 0.5, 0.5 - lp.y * 0.5);
+    let e = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+    if (e <= 0.0 || lp.z <= 0.0 || lp.z >= 1.0) {
+        return vec2<f32>(1.0, 0.0);
+    }
+    let z = lp.z - cs_u.l[k].z;
+    var sum = 0.0;
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            sum += textureSampleCompareLevel(cs_map, sh_samp, uv + vec2<f32>(f32(x), f32(y)) * cs_u.l[k].w, k, z);
+        }
+    }
+    return vec2<f32>(sum / 9.0, smoothstep(0.0, cs_u.c.w, e));
+}
+
+// How much of the live sun the world lets reach `p` (normal `n` for the lift; `facing` multiplies the lookup: the world's
+// own shade on faces turned away), as a shadow factor (1 = all), and how much the cascades cover `p` (0 past them, where
+// the probes' `local_sun` is the shade). The sharpest layer that holds `p` wins; at its edge it blends into the next.
+// `world`: a world face (its depth test fades out as the face turns from the sun, `CASCADE_GRAZE`).
+fn cascade_vis(p: vec3<f32>, n: vec3<f32>, facing: f32, world: bool) -> vec2<f32> {
+    let cover = 1.0 - smoothstep(cs_u.p.y, cs_u.p.z, distance(p, cs_u.c.xyz));
+    if (cover <= 0.0) {
+        return vec2<f32>(1.0, 0.0);
+    }
+    let ndl = clamp(dot(n, g.sun_dir.xyz), 0.0, 1.0);
+    var acc = 0.0;
+    var left = 1.0;
+    for (var k = 0; k < 3; k++) {
+        let r = cascade_layer(k, p + n * (cs_u.l[k].x * CASCADE_NORMAL_TEXELS * (1.0 - ndl)));
+        acc += left * r.y * r.x;
+        left = left * (1.0 - r.y);
+        if (left <= 0.0) {
+            break;
+        }
+    }
+    // past every layer: lit
+    var depth_vis = acc + left;
+    if (world) {
+        depth_vis = mix(1.0, depth_vis, smoothstep(0.0, CASCADE_GRAZE, dot(n, g.sun_dir.xyz)));
+    }
+    let vis = depth_vis * facing;
+    var k = cover * cs_u.p.x;
+    if (g.storm.w > 0.0) {
+        k = k * rain_keep();
+    }
+    return vec2<f32>(mix(1.0, vis, k), cover);
+}
+
+// REMASTER world sun shadows (#444 phase 6 stage B) [design choice]: the cars cast into the near layers too (their own
+// layers, render.rs `CAR_CASCADES`), sharper than the car map, whose window spans the field; the sun mode only
+fn cascade_cars() -> bool {
+    return cascade_on() && cs_u.q.y > 0.5 && sh_u.p.w <= 0.0;
+}
+
+// The cars' shadow at `p` from their layers: (the visibility over the layers that hold `p`, the weight left for the car map
+// past them). `lift`: a lit object (the car map's #340 lift and depth bias in the layer's texels, so a car does not shade
+// itself in acne); the world casts nothing into these layers and takes the layer's own bias
+fn car_cascade(p: vec3<f32>, n: vec3<f32>, lift: bool) -> vec2<f32> {
+    let ndl = clamp(dot(n, g.sun_dir.xyz), 0.0, 1.0);
+    var acc = 0.0;
+    var left = 1.0;
+    for (var k = 0; k < 2; k++) {
+        if (f32(k) >= cs_u.q.y) {
+            break;
+        }
+        var q = p;
+        var bias = cs_u.l[k].z;
+        if (lift) {
+            let texel = cs_u.l[k].x;
+            q = p + n * max(texel * SHADOW_NORMAL_TEXELS * (1.0 - ndl), SHADOW_LIFT_MIN);
+            bias = max(texel * SHADOW_DEPTH_TEXELS, SHADOW_LIFT_MIN) / cs_u.l[k].y;
+        }
+        let lp = cs_u.vp[k] * vec4<f32>(q, 1.0);
+        let uv = vec2<f32>(lp.x * 0.5 + 0.5, 0.5 - lp.y * 0.5);
+        let e = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+        if (e <= 0.0 || lp.z <= 0.0 || lp.z >= 1.0) {
+            continue;
+        }
+        var sum = 0.0;
+        for (var y = -1; y <= 1; y++) {
+            for (var x = -1; x <= 1; x++) {
+                sum += textureSampleCompareLevel(cs_map, sh_samp, uv + vec2<f32>(f32(x), f32(y)) * cs_u.l[k].w, k + 3, lp.z - bias);
+            }
+        }
+        let w = smoothstep(0.0, cs_u.c.w, e);
+        acc += left * w * sum / 9.0;
+        left = left * (1.0 - w);
+    }
+    // (#639: with the car map past the layers faded too, the whole visibility goes to 1 by `rain_keep`)
+    if (g.storm.w > 0.0) {
+        acc = mix(1.0 - left, acc, rain_keep());
+    }
+    return vec2<f32>(acc, left);
+}
+
+// The dry clouds' share of the sun at `p` within the cascades: the same rule as a sun shadow, at `CASCADE_CLOUDS`
+fn cloud_cascade(p: vec3<f32>) -> f32 {
+    return mix(1.0, cloud_sun(p), cs_u.q.x);
+}
+
+// The world's facing term at a face with smoothed normal `ns` (phase 4's, so a hill does not show its polygons)
+fn cascade_facing(ns: vec3<f32>) -> f32 {
+    return smoothstep(0.0, CASCADE_FACING, dot(ns, g.sun_dir.xyz));
+}
+
+// How dark a sun shadow makes the baked world (#444 phase 6) [design choice]: `dark` (the car shadow's strength), capped
+// by the 1998 light's own sun share (`sun`: the light split's directional share, a = 1 known) times SUN_SHADOW_SHARE_K, so
+// authored shade (under bridges, in tunnels) has little left to lose and does not go double dark
+fn sun_shadow_dark(dark: f32, sun: vec4<f32>) -> f32 {
+    if (sun.a < 0.5) {
+        return dark;
+    }
+    return min(dark, dot(sun.rgb, vec3<f32>(0.3, 0.59, 0.11)) * cs_u.p.w);
+}
+
+// REMASTER unshade (#691, lightsplit.rs `Split::world_lift`, 09-remaster 9.48) [design choice]: where the moving sun
+// shadows stand in, the baked world gives up the 1998 authored shade (the tracks' negative lights and the hand edits
+// round them: fixed dark patches under bridges, beside buildings and on open roads): the corner colour becomes the
+// material of its unshaded neighbours under the light without those lights, its shares follow, and the sun's shade falls
+// under a cover that is no tunnel.
+// (lightsplit.rs `LIFT_LUMA_FLOOR` / `LIFT_K_MAX`, the same numbers)
+const LIFT_LUMA_FLOOR: f32 = 0.004;
+const LIFT_K_MAX: f32 = 64.0;
+
+// The world's cover gate with the unshade step: x the gate (`cascade_open`, opened by the step's strength: with the 1998
+// shade gone the sun's shade falls under every cover, a deck's shadow is one piece; a cover box's Shade setting stays over
+// it), y the probes' own gate, z what a cover box leaves of the gate (0 in a `Shade off` box: the 1998 look, no lift).
+// No automatic exception for tunnels [design choice, the user's views of 2026-11-28]: the sky a place sees, the open
+// road round it, lines with the sky at both ends and the baked lamp share were tried, and none tells the Olympos tunnel
+// (light slots, open air behind both walls, lamps) from the Olympos arches (lamps) and the Atlantika overpass; a tunnel
+// in the sun's shade stays lamp-lit. With the step off (`cs_u.r.x` 0): (`cascade_open`, `cascade_open`, 1), so every old
+// expression runs.
+fn world_gate(p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    if (cs_u.r.x <= 0.0) {
+        let o = cascade_open(p, n);
+        return vec3<f32>(o, o, 1.0);
+    }
+    let a = cascade_open_auto(p, n);
+    var keep = 1.0;
+    var gate = max(a, cs_u.r.x);
+    if (g.cover_n.x >= 0.5) {
+        let boxed = cover_mix(p, gate, 1u);
+        keep = min(boxed / max(gate, 1e-3), 1.0);
+        gate = boxed;
+    }
+    return vec3<f32>(gate, a, keep);
+}
+
+// a world fragment whose corners carry a lift, in a view that takes it out
+fn unshade_on(lift: vec4<f32>) -> bool {
+    return cascade_on() && cs_u.r.x > 0.0 && any(lift.rgb > vec3<f32>(0.0));
+}
+
+// How much of its lift the world at `p` takes (`gate`: its `world_gate`): the step's strength by the sun's elevation (the
+// moving shadows' own fade), none in a `Shade off` cover box; in the open at every distance, under cover only as far as the
+// cascades reach (past them the 1998 shade stands in for the moving one).
+fn unshade_w(p: vec3<f32>, gate: vec3<f32>) -> f32 {
+    let cover = 1.0 - smoothstep(cs_u.p.y, cs_u.p.z, distance(p, cs_u.c.xyz));
+    return cs_u.r.x * cs_u.p.x * mix(cover, 1.0, gate.y) * gate.z;
+}
+
+struct Unshaded {
+    color: vec3<f32>,
+    sun: vec4<f32>,
+    lamp: vec4<f32>,
+    // the colour gained, per channel
+    wv: vec3<f32>,
+};
+
+// A baked colour `c` with its shares and lift at the weight `w` (lightsplit.rs `unshade` is the CPU twin): the colour gains
+// `w` of the lift (never past white); by the luma it grew, `k`, the directional share takes the part `lift.a` of the growth,
+// the lamps' light stays what it was (so their share shrinks), and the ambient part (`lamp.w`) grows so that rest share /
+// ambient part is still 1 / the light (`pool_share` lays the pools on the same material).
+fn unshade(c: vec3<f32>, sun: vec4<f32>, lamp: vec4<f32>, lift: vec4<f32>, w: f32) -> Unshaded {
+    let luma = vec3<f32>(0.3, 0.59, 0.11);
+    let add = lift.rgb * w;
+    let k = clamp((dot(c, luma) + dot(add, luma)) / max(dot(c, luma), LIFT_LUMA_FLOOR), 1.0, LIFT_K_MAX);
+    let back = (k - 1.0) * lift.a * sun.a;
+    let rest = max(dot(vec3<f32>(sun.a) - sun.rgb - lamp.rgb, luma), 1e-3);
+    let amb = min(lamp.w * (1.0 + (k - 1.0) * (1.0 - lift.a) / rest), 1.0);
+    return Unshaded(min(c + add, max(c, vec3<f32>(1.0))), vec4<f32>((sun.rgb + vec3<f32>(back)) / k, sun.a), vec4<f32>(lamp.rgb / k, amb), add);
+}
+
+// REMASTER world sun shadows: the cascades' caster pass, with the texture's colour key (fences and cards cast their shape)
+struct ShadowUvOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) layer: f32,
+};
+
+@vertex
+fn vs_shadow_uv(v: VsIn) -> ShadowUvOut {
+    return ShadowUvOut(sh_u.vp * (g.model * vec4<f32>(v.pos, 1.0)), v.uv, v.layer);
+}
+
+@fragment
+fn fs_shadow_alpha(i: ShadowUvOut) {
+    let t = textureSample(tex, samp, i.uv, max(i32(i.layer + 0.5), 0));
+    if (i.layer >= 0.0 && t.a < 0.5) {
+        discard;
+    }
 }
 
 // REMASTER generated brake calipers (procgen.rs `CALIPER_ENV`) sit in the wheel mesh but must
 // not spin: turned back by the wheel's spin angle (`spot_n.z` of the car uniform, 0 on bodies)
 // before the wheel's model matrix spins them, so they keep their place.
 fn unspin(p: vec3<f32>, env: f32) -> vec3<f32> {
-    if (env < 4.5 || env > 5.5) {
+    if (!WHEEL_DISC && (env < 4.5 || env > 5.5)) {
         return p;
     }
     let s = sin(g.spot_n.z);
@@ -999,7 +2254,12 @@ fn hg_phase(cos_t: f32, g_: f32) -> f32 {
 
 // the in-scatter colour (linear light) of a ray towards `dir`
 fn fog_colour(dir: vec3<f32>) -> vec3<f32> {
-    return g.fog4.rgb + lin(g.sun.rgb) * (hg_phase(dot(dir, g.sun_dir.xyz), g.fog3.x) * g.fog2.w);
+    let c = g.fog4.rgb + lin(g.sun.rgb) * (hg_phase(dot(dir, g.sun_dir.xyz), g.fog3.x) * g.fog2.w);
+    if (cloud_on()) {
+        // REMASTER Dynamic sky (#439 phase 3): the glow as dim as the clouds make the sun at the camera
+        return g.fog4.rgb + (c - g.fog4.rgb) * cloud_sun(g.cam_pos.xyz);
+    }
+    return c;
 }
 
 // the height haze's transmittance from the camera to `world` (closed form over the exponential profile)
@@ -1178,6 +2438,12 @@ fn vs_main(v: VsIn, @builtin(vertex_index) vi: u32) -> VsOut {
             if (paint) {
                 o.env_uv = prop_env_uv(n, o.clip, 1.0, 0.2495);
                 o.env = D3D_ENV;
+                // CLASSIC Glenz (#549): the Reflection map's UV rides in `uv` (the paint is untextured); `env_uv` stays
+                // Reflection's, for the Phong map (`fs_glenz`). The car's frame is ours with z negated (`to_view`)
+                if (g.glenz.w > 0.5) {
+                    let flip = vec3<f32>(1.0, 1.0, -1.0);
+                    o.uv = glenz_uv(v.pos * flip, v.normal * flip, g.glenz_eye.xyz, g.glenz.z);
+                }
             }
         } else {
             // CLASSIC 0x43faac / 0x43ecfc: a scene object (draw mode 2, 0x440517) through the D3D converter: per vertex
@@ -1201,14 +2467,14 @@ fn vs_main(v: VsIn, @builtin(vertex_index) vi: u32) -> VsOut {
         }
     }
     o.color = vec4<f32>(min(c * g.gain.rgb, vec3<f32>(1.0)), v.color.a);
-    o.layer = v.layer;
-    o.fog = fog_at(world.xyz);
+    o.layer = wheel_layer(v.layer);
+    o.rel.w = fog_at(world.xyz);
     if (g.ambient.w > 0.5 || D3D_WORLD) {
         // CLASSIC 0x4402c7 / 0x440b44 (#460): objects fog by depth on the D3D converter's own ramp, not the software
         // path's CueStart one; the far test and silhouette alpha of 0x43fc4a / 0x440c33 go to `fs_main` / `fs_far`. The
         // world too (#461): its mode 1 colours face x WorldBrightness (0x440161) after the far test 0x44013a, then the same fog
         let sz = d3d_depth(world.xyz);
-        o.fog = g.params.w * clamp((sz - D3D_FOG_START) / (D3D_FOG_FULL - D3D_FOG_START), 0.0, 1.0);
+        o.rel.w = g.params.w * clamp((sz - D3D_FOG_START) / (D3D_FOG_FULL - D3D_FOG_START), 0.0, 1.0);
         o.obj = vec3<f32>(f32(sz <= D3D_FAR_TEST), clamp(D3D_FAR_RAMP * (sz - D3D_FAR_START), 0.0, 1.0), g.params.w);
     }
     // CHEAT tribute to tron: every draw is a non-indexed triangle list, so the vertex index gives the corner
@@ -1246,7 +2512,7 @@ fn vs_ghost(v: VsIn, @builtin(vertex_index) vi: u32) -> VsOut {
     let c = clamp(face * GHOST_FACE * (1.0 - sz) * d3d_light(n, g.model[3].xyz, D3D_SPEC_PROP), vec3<f32>(GHOST_MIN), vec3<f32>(GHOST_MAX));
     o.color = vec4<f32>(min(c * g.gain.rgb, vec3<f32>(1.0)), 1.0);
     o.layer = -1.0;
-    o.fog = 0.0;
+    o.rel.w = 0.0;
     o.obj = vec3<f32>(1.0, 0.0, 0.0);
     let corner = vi % 3u;
     o.bary = vec3<f32>(f32(corner == 0u), f32(corner == 1u), f32(corner == 2u));
@@ -1280,7 +2546,7 @@ fn vs_flat(v: VsIn) -> VsOut {
     }
     o.color = vec4<f32>(v.color.rgb * shade, 1.0);
     o.layer = -1.0;
-    o.fog = 0.0;
+    o.rel.w = 0.0;
     return o;
 }
 
@@ -1294,6 +2560,11 @@ fn fs_flat(i: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
 // REMASTER front-end hologram (`Frame::hologram`): additive cyan. The edges keep the vertex
 // alpha as their strength; the shell glows towards the silhouette (fresnel).
 const HOLO: vec3<f32> = vec3<f32>(0.25, 0.7, 1.0);
+
+// the hologram's colour: its own times its gain (a weekly run's best-lap ghosts, #578 / #718), else the cyan
+fn holo_colour() -> vec3<f32> {
+    return select(HOLO, g.holo_tint.rgb * g.holo_tint.w, g.holo_tint.w > 0.0);
+}
 
 // the hologram clip (`HoloClip`: sky_geom = circle + chord or rectangle, myw_n.z mode, .w gain): soft 2 px edge.
 // The coverage of the clip region (the circle / rectangle and the listed glass cards) at window pixel p.
@@ -1332,7 +2603,7 @@ fn fs_holo(i: VsOut) -> @location(0) vec4<f32> {
     // spot_n.w = the road's fade distance (0: none): full to half of it, gone at it
     let far = g.spot_n.w;
     let fade = select(1.0, 1.0 - smoothstep(0.5 * far, far, distance(i.wpos, g.cam_pos.xyz)), far > 0.0);
-    return vec4<f32>(HOLO * i.color.a * fade * holo_gain(i.clip.xy), 1.0);
+    return vec4<f32>(holo_colour() * i.color.a * fade * holo_gain(i.clip.xy), 1.0);
 }
 
 @fragment
@@ -1340,7 +2611,7 @@ fn fs_holo_fill(i: VsOut) -> @location(0) vec4<f32> {
     let n = normalize(i.wnormal);
     let v = normalize(g.cam_pos.xyz - i.wpos);
     let rim = pow(1.0 - abs(dot(n, v)), 2.5);
-    return vec4<f32>(HOLO * (0.015 + 0.16 * rim) * holo_gain(i.clip.xy), 1.0);
+    return vec4<f32>(holo_colour() * (0.015 + 0.16 * rim) * holo_gain(i.clip.xy), 1.0);
 }
 
 // DEBUG (motorview, render.rs `DebugShade` in spot_n.y): is this a mesh pixel to replace?
@@ -1372,11 +2643,105 @@ fn debug_view(i: VsOut, t: vec3<f32>, light: vec3<f32>) -> vec3<f32> {
         case 4u: {
             return light;
         }
+        // REMASTER light split (#444): the shares (`split_sun.a` 0 = none: grey)
+        case 7u, 8u, 9u: {
+            if (i.split_sun.a < 0.5) {
+                return vec3<f32>(0.25);
+            }
+            let fs = i.split_sun.rgb;
+            let fl = i.split_lamp.rgb;
+            let ls = (fs.r + fs.g + fs.b) / 3.0;
+            let ll = (fl.r + fl.g + fl.b) / 3.0;
+            switch u32(g.spot_n.y + 0.5) {
+                case 8u: {
+                    return fs;
+                }
+                case 9u: {
+                    return fl;
+                }
+                default: {
+                    return vec3<f32>(ls, 0.35 * (1.0 - ls - ll), ll);
+                }
+            }
+        }
+        // REMASTER local lights (#444 phase 4): the smoothed normal (as case 1), the dynamic lights' surface colour
+        case 10u: {
+            if (dot(i.snormal.xyz, i.snormal.xyz) < 0.25) {
+                return vec3<f32>(0.25);
+            }
+            return normalize(i.snormal.xyz) * vec3<f32>(0.5, 0.5, -0.5) + 0.5;
+        }
+        case 11u: {
+            if (i.split_sun.a < 0.5) {
+                return vec3<f32>(0.25);
+            }
+            return world_tint(i.color.rgb);
+        }
+        // REMASTER street-lamp pools (#444 phase 4 stage C): the lamp share as the world takes it (`pool_share`; case 9 the
+        // baked one), on the smoothed normal without a texture pack's normal map
+        case 12u: {
+            if (i.split_sun.a < 0.5) {
+                return vec3<f32>(0.25);
+            }
+            let n0 = i.wnormal * inverseSqrt(max(dot(i.wnormal, i.wnormal), 1e-12));
+            return pool_share(i.split_sun, i.split_lamp, i.wpos, world_light_normal(i.snormal.xyz, n0, n0, false));
+        }
+        // REMASTER night versions (#444 phase 5): what glows at night
+        case 13u: {
+            if (i.snormal.w > 0.1) {
+                return vec3<f32>(1.0, 0.45, 0.0);
+            }
+            if (dot(i.snormal.xyz, i.snormal.xyz) < 0.25) {
+                return vec3<f32>(0.12);
+            }
+            return select(vec3<f32>(0.45), vec3<f32>(1.0), i.split_sun.a < 0.5);
+        }
         default: {
             let d = distance(i.wpos, g.cam_pos.xyz);
             return vec3<f32>(1.0 - clamp(log2(1.0 + d) / log2(2001.0), 0.0, 1.0));
         }
     }
+}
+
+// DEBUG (#444 phase 6, case 14): the cascade a pixel reads (red the near one, green, blue the far one, blended at their
+// edges) times the world's shade there (the world with its facing term); grey past them or off. Remaster only (group 2).
+fn cascade_debug(i: VsOut) -> vec3<f32> {
+    if (!cascade_on()) {
+        return vec3<f32>(0.25);
+    }
+    let n_raw = i.wnormal * inverseSqrt(max(dot(i.wnormal, i.wnormal), 1e-12));
+    let lit = g.ambient.w > 0.5;
+    // as fs_remaster: the side the eye is on, the open sky gate on the world
+    let back = !lit && dot(n_raw, g.cam_pos.xyz - i.wpos) < 0.0;
+    let n0 = select(n_raw, -n_raw, back);
+    let ns = select(world_light_normal(i.snormal.xyz, n_raw, n_raw, false), -world_light_normal(i.snormal.xyz, n_raw, n_raw, false), back);
+    let facing = select(cascade_facing(ns), 1.0, lit);
+    let open = select(world_gate(i.wpos, n0).x, 1.0, lit);
+    var col = vec3<f32>(0.0);
+    var left = 1.0;
+    let ndl = clamp(dot(n0, g.sun_dir.xyz), 0.0, 1.0);
+    for (var k = 0; k < 3; k++) {
+        let r = cascade_layer(k, i.wpos + n0 * (cs_u.l[k].x * CASCADE_NORMAL_TEXELS * (1.0 - ndl)));
+        col += left * r.y * select(select(vec3<f32>(0.3, 0.4, 1.0), vec3<f32>(0.3, 1.0, 0.3), k == 1), vec3<f32>(1.0, 0.3, 0.3), k == 0) * r.x;
+        left = left * (1.0 - r.y);
+    }
+    let cover = 1.0 - smoothstep(cs_u.p.y, cs_u.p.z, distance(i.wpos, cs_u.c.xyz));
+    let shade = (col + left * vec3<f32>(0.8)) * facing;
+    return mix(vec3<f32>(0.25), mix(vec3<f32>(0.8), shade, open), cover);
+}
+
+// DEBUG (#693, case 15): the world's covered gate (`cascade_open`, #665, with the cover boxes): red where the world keeps
+// its baked light (covered: no sun shade), green where it takes the cascades' shade, over the texel's brightness; grey
+// without the cascades or on lit objects. Remaster only (group 2).
+fn gate_debug(i: VsOut, t: vec3<f32>) -> vec3<f32> {
+    if (!cascade_on() || g.ambient.w > 0.5) {
+        return vec3<f32>(0.25);
+    }
+    let n_raw = i.wnormal * inverseSqrt(max(dot(i.wnormal, i.wnormal), 1e-12));
+    let n0 = select(n_raw, -n_raw, dot(n_raw, g.cam_pos.xyz - i.wpos) < 0.0);
+    let open = world_gate(i.wpos, n0).x;
+    let k = 0.4 + 0.6 * select(0.5, dot(t, vec3<f32>(0.333)), i.layer >= 0.0);
+    return mix(vec3<f32>(1.0, 0.15, 0.1), vec3<f32>(0.15, 0.9, 0.2), open) * k;
 }
 
 // CHEAT tribute to tron (#320, `0x48e964`, 08 section 8.14): render.rs `TRON_FLAG`
@@ -1410,7 +2775,7 @@ fn tron_shade(i: VsOut, w: vec3<f32>) -> vec3<f32> {
         line = line || ((code & (1u << k)) != 0u && px[k] < TRON_HALF_PX);
     }
     let c = select(vec3<f32>(0.0, 0.0, b), vec3<f32>(0.0, 0.0, 1.0), line);
-    return mix(c, vec3<f32>(0.0), i.fog);
+    return mix(c, vec3<f32>(0.0), i.rel.w);
 }
 
 // REMASTER Neon grid (#320 phase 3, design choice; 09-remaster "Tron: Neon grid"): the Tron Legacy take on the Glide
@@ -1460,13 +2825,27 @@ fn neon_shade(i: VsOut, c: vec3<f32>, w: vec3<f32>, n: vec3<f32>, vd: vec3<f32>)
     return cap(col) * (1.0 - fog_at(i.wpos));
 }
 
+// #718 phase 2 (design choice): a weekly run's other player near the followed car is dithered away, `g.fade.x` of its
+// pixels by a 4x4 Bayer pattern on the screen (the TAA and the MSAA resolve soften it). Called last in each entry point:
+// a discard before a texture sample breaks the uniformity naga checks.
+fn fade_cut(p: vec2<f32>) -> bool {
+    if (g.fade.x <= 0.0) {
+        return false;
+    }
+    let x = u32(p.x) & 3u;
+    let y = u32(p.y) & 3u;
+    let v = x ^ y;
+    let rank = ((v & 1u) << 3u) | ((y & 1u) << 2u) | (v & 2u) | ((y & 2u) >> 1u);
+    return (f32(rank) + 0.5) / 16.0 < g.fade.x;
+}
+
 // CLASSIC far silhouettes (#460, `Pass::Far`): an object or world (#461) triangle with no corner nearer than 0.7 x far takes the D3D
 // converter's far branch 0x440bbb: flat colour 0x4ec124 (the packed CueColour, 0x43a048), no texture (so no colour
 // key either), alpha clamp(7 (sz - 0.8)) per vertex, list 0x4ebe10 drawn first in the flush 0x442028 with FOGENABLE 0,
 // SRCBLEND INVSRCALPHA, DESTBLEND SRCALPHA (0x442148..0x442183), z test and write on: CueColour (1 - a) + frame a.
 @fragment
 fn fs_far(i: VsOut) -> @location(0) vec4<f32> {
-    if (!d3d_far_poly(i)) {
+    if (!d3d_far_poly(i) || fade_cut(i.clip.xy)) {
         discard;
     }
     return vec4<f32>(g.fog.rgb, i.obj.y);
@@ -1487,6 +2866,10 @@ fn fs_main(i: VsOut) -> @location(0) vec4<f32> {
     if ((textured && t.a < 0.5) || d3d_far_poly(i)) {
         discard;
     }
+    // (after the samples above, like the test before it)
+    if (fade_cut(i.clip.xy)) {
+        discard;
+    }
     if (flag(TRON_FLAG)) {
         return vec4<f32>(tron_shade(i, bary_w), 1.0);
     }
@@ -1498,17 +2881,32 @@ fn fs_main(i: VsOut) -> @location(0) vec4<f32> {
     if (textured) {
         c = c * t.rgb;
     }
+    // CLASSIC Glenz (#549): its first pass, the Reflection map at the traced UV, takes the env texel's place (3.1 list
+    // 0x530f18, drawn at 0x45ac1d: MODULATE, opaque, fogged as every env list); WRAP addressing (`samp`)
+    let ge = textureSample(tex, samp, i.uv, max(i32(g.glenz.x + 0.5), 0));
     if (i.env > D3D_ENV - 0.5) {
         // the D3D env polygon (`D3D_ENV`: Reflection car paint, env-mapped scene objects; list 0x4ebe08, drawn at
         // 0x4424c4): MODULATE with the plain texel [D, #458: pixmatch track 8 matches without 3DAccBrightness (car
         // region lum 1.01) and is 1.31x bright with it, so the gain does not reach the surface 0x4ebe04]
-        c = min(c * e.rgb, vec3<f32>(1.0));
+        c = min(c * select(e.rgb, ge.rgb, g.glenz.w > 0.5), vec3<f32>(1.0));
     }
     // CLASSIC + flashlight (motorview only): added to the lit colour in gamma space, before the fog hides it
     if (g.flash_col.w > 0.0) {
         c = min(c + flashlight(i.wpos, i.wnormal) * select(vec3<f32>(1.0), t.rgb, textured) * i.albedo, vec3<f32>(1.0));
     }
-    return vec4<f32>(mix(c, g.fog.rgb, i.fog), i.color.a);
+    return vec4<f32>(mix(c, g.fog.rgb, i.rel.w), i.color.a);
+}
+
+// CLASSIC Glenz's second pass (#549, render.rs `Pass::Glenz`): a copy of each env polygon with its colour and the plain
+// Reflection UV, MODULATEd with the Phong map and added ONE / ONE, unfogged (3.1 0x458f7e..0x459578, list 0x530f20 drawn
+// at 0x45ad4a). Everything else adds nothing.
+@fragment
+fn fs_glenz(i: VsOut) -> @location(0) vec4<f32> {
+    let p = textureSample(tex, samp, i.env_uv, max(i32(g.glenz.y + 0.5), 0));
+    if (i.env < D3D_ENV - 0.5 || d3d_far_poly(i) || fade_cut(i.clip.xy)) {
+        discard;
+    }
+    return vec4<f32>(min(i.color.rgb, vec3<f32>(1.0)) * p.rgb, 0.0);
 }
 
 // REMASTER paint finish of a paint vertex tag (scene.rs `METALLIC_ENV`, `PEARL_ENV`): 0 gloss (1), 2 pearl (1.75),
@@ -1539,11 +2937,52 @@ fn live_paint(c: vec3<f32>, env: f32) -> vec4<f32> {
     return vec4<f32>(o * (1.0 + gain), finish);
 }
 
+// CLASSIC wheel spin blur (0x40ca90): a wheel's alloy layer drawn as its blurred level's (`g.wheel_tex`)
+fn wheel_layer(layer: f32) -> f32 {
+    if (g.wheel_tex.x >= 0.0 && abs(layer - g.wheel_tex.x) < 0.5) {
+        return g.wheel_tex.y;
+    }
+    return layer;
+}
+
 // REMASTER: the vertex stage only places things; lit objects keep their unlit colour and
 // marks for fs_remaster (1 = Reflection, 4.75 / 5 / 5.25 = gloss / metallic / pearl finish), which does its own fog (the
 // vertex fog is for the particles).
 @vertex
 fn vs_remaster(v: VsIn, @builtin(vertex_index) vi: u32) -> VsOut {
+    return remaster_vertex(v, vi);
+}
+
+// REMASTER light split (#444 phase 2): the world with its second stream (render.rs `SPLIT_ATTRS`, `lightsplit::world_shares`)
+@vertex
+fn vs_remaster_world(v: VsIn, @location(6) split_sun: vec4<f32>, @location(7) split_lamp: vec4<f32>, @location(8) split_n: vec4<f32>, @location(9) lift: vec4<f32>, @builtin(vertex_index) vi: u32) -> VsOut {
+    var o = remaster_vertex(v, vi);
+    o.split_sun = split_sun;
+    o.split_lamp = split_lamp;
+    o.lift = lift;
+    o.snormal = vec4<f32>((g.model * vec4<f32>(split_n.xyz, 0.0)).xyz, split_n.w);
+    return o;
+}
+
+// REMASTER (#740) [O]: a fragment's position derivatives (the face normal, the normal maps' tangent frames). Those of
+// the world position carry its f32 rounding: about 3e-5 m at 500 m from the origin (Atlantika's café, -380, 466) against
+// a step of a few mm per pixel, a 1 % tilt that differs from pixel to pixel, which a mirror (frameless glass) turned
+// into grain over its reflection, RT or not. The camera-relative position (`VsOut::rel`) holds small numbers, so its
+// derivatives are clean; a stage that leaves it 0 gets the world position's.
+struct SurfDp {
+    x: vec3<f32>,
+    y: vec3<f32>,
+}
+
+fn surf_dp(i: VsOut) -> SurfDp {
+    let rel = any(i.rel.xyz != vec3<f32>(0.0));
+    var o: SurfDp;
+    o.x = select(dpdx(i.wpos), dpdx(i.rel.xyz), rel);
+    o.y = select(dpdy(i.wpos), dpdy(i.rel.xyz), rel);
+    return o;
+}
+
+fn remaster_vertex(v: VsIn, vi: u32) -> VsOut {
     var o: VsOut;
     // CHEAT tribute to tron (#320): the corner of the non-indexed triangle, as vs_main (the Neon grid's edges)
     let corner = vi % 3u;
@@ -1551,11 +2990,12 @@ fn vs_remaster(v: VsIn, @builtin(vertex_index) vi: u32) -> VsOut {
     let world = g.model * vec4<f32>(unspin(v.pos, v.env), 1.0);
     o.clip = g.view_proj * world;
     o.uv = v.uv;
-    o.layer = v.layer;
+    o.layer = wheel_layer(v.layer);
     o.env_uv = vec2<f32>(0.0);
     o.env = 0.0;
-    o.fog = fog_at(world.xyz);
+    o.rel.w = fog_at(world.xyz);
     o.wpos = world.xyz;
+    o.rel = vec4<f32>(world.xyz - g.cam_pos.xyz, o.rel.w);
     o.wnormal = (g.model * vec4<f32>(unspin(v.normal, v.env), 0.0)).xyz;
     let live = live_paint(v.color.rgb, v.env);
     // REMASTER (#467): a lit textured scene-object face (cars and wheels set myw_n.y = 1) takes the base the original's
@@ -1564,7 +3004,10 @@ fn vs_remaster(v: VsIn, @builtin(vertex_index) vi: u32) -> VsOut {
     let prop_tex = g.ambient.w > 0.5 && g.myw_n.y < 0.5 && v.layer >= 0.0;
     let col = select(live.rgb, D3D_PROP_TEX_FACE * g.obj_bright.rgb, prop_tex);
     o.albedo = select(vec3<f32>(1.0), col * g.gain.rgb, g.ambient.w > 0.5);
-    o.color = vec4<f32>(min(col * g.gain.rgb, vec3<f32>(1.0)), v.color.a);
+    // (REMASTER cliff material, #725: a tagged face's colour is its light times the piece's Tint, which may brighten the
+    // rock past 1, procgen/fill.rs `TINT_MAX`; every other face keeps the limit at 1)
+    let colour_max = select(1.0, CLIFF_COLOUR_MAX, v.env > CLIFF_ENV - 0.5 && v.env < CLIFF_ENV + 1.5);
+    o.color = vec4<f32>(min(col * g.gain.rgb, vec3<f32>(colour_max)), select(v.color.a, v.color.a * g.wheel_tex.z, WHEEL_DISC));
     if (g.ambient.w > 0.5 && v.env > 0.5 && v.env < 2.5) {
         // gloss: 0 Flat / Gouraud, 1 Reflection (the Classic blend), 4.75 Enhanced paint (paint.wgsl's gloss finish)
         o.env = select(select(0.0, 1.0, g.env.x > 0.5), 4.75, g.env.x > 1.5);
@@ -1596,10 +3039,22 @@ fn vs_remaster(v: VsIn, @builtin(vertex_index) vi: u32) -> VsOut {
     if (v.env > 7.5 && v.env < 8.5) {
         o.env = 8.0;
     }
+    // glass curtain walls (procgen/glass.rs `GLASS_ENV`, #626): 11 + the style index / 64, when the option is on
+    if (v.env > 10.5 && v.env < 11.5 && glass_on()) {
+        o.env = v.env;
+    }
+    // REMASTER cliff material (#725, procgen/fill.rs `CLIFF_ENV`): 20 + the share of gravel, for `remaster`'s mix
+    if (v.env > CLIFF_ENV - 0.5 && v.env < CLIFF_ENV + 1.5) {
+        o.env = v.env;
+    }
     if (g.ambient.w > 0.5 && (o.env < 1.5 || o.env > 7.5) && !flag(1u)) {
         // per-pixel light off: the Classic vertex light and sphere map
         let n = normalize(o.wnormal);
-        o.color = vec4<f32>(min(v.color.rgb * object_light_amb(n, world.xyz, local_ambient(n, world.xyz, sky_ambient(n)), local_sun(world.xyz)) * g.gain.rgb, vec3<f32>(1.0)), v.color.a);
+        var sun_share = local_sun(world.xyz);
+        if (cloud_on()) {
+            sun_share = sun_share * cloud_lit(world.xyz);
+        }
+        o.color = vec4<f32>(min(v.color.rgb * object_light_amb(n, world.xyz, local_ambient(n, world.xyz, sky_ambient(n)), sun_share) * g.gain.rgb, vec3<f32>(1.0)), v.color.a);
         o.env_uv = sphere_uv(n, world.xyz);
     }
     // env-mapped scene objects (scene.rs `PROP_ENV`, 9): the Classic light and texture coordinates
@@ -1619,7 +3074,7 @@ fn lamp_shadow_debug(i: VsOut) -> vec3<f32> {
     let count = u32(g.lamp_n.x + 0.5);
     let n = normalize(i.wnormal);
     for (var k = 0u; k < count; k++) {
-        let layer = g.lamps[2u * k + 1u].w;
+        let layer = lamp_slot(k);
         if (layer >= 0.0 && flag(512u)) {
             let l = u32(layer + 0.5);
             let tint = vec3<f32>(f32(l % 2u), f32((l / 2u) % 2u), 1.0 - f32(l % 2u));
@@ -1687,11 +3142,710 @@ fn flake_hash(c: vec3<i32>) -> vec3<f32> {
     return vec3<f32>(v) / 4294967295.0;
 }
 
+// REMASTER rain (#201 phase 5, 09-remaster 9.47.5) [design choice]: wet and dirty cars. `g.car_fx` x how wet the paint is,
+// y the mud, z the part (1 body, 2 wheel), w the wheel radius; `g.car_frame` the body's wheel frame in car-local view space
+// (forward = -z): half track, front axle z, rear axle z, hub height. Both 0 on every other draw, in Classic and when dry.
+// water beads (the cell's size, the amount and the run are `g.car_bead`, live: grime.rs CAR_BEAD_*; #201 phase 5b):
+// on the sides and the glass the cells are this many times taller (the water runs down in streaks)
+const CARWET_STREAK: f32 = 3.0;
+// a face whose car-space normal points up more than this holds round beads
+const CARWET_TOP: f32 = 0.35;
+// the cells holding a bead on fully wet paint: `g.car_bead.y`, of which the sides and the glass keep this share (the water runs off)
+const CARWET_SIDE: f32 = 0.6;
+// a bead's radius as a share of its cell: smallest, largest
+const CARWET_SIZE_MIN: f32 = 0.18;
+const CARWET_SIZE_MAX: f32 = 0.40;
+// how strongly a bead mirrors the surroundings
+const CARWET_ENV: f32 = 0.35;
+// a bead's sun glint: Blinn-Phong exponent and gain
+const CARWET_SHINE: f32 = 900.0;
+const CARWET_GLINT: f32 = 3.0;
+// a bead's darker rim (the lens bends the paint away)
+const CARWET_RIM: f32 = 0.35;
+// beads fade into the sheen when a cell spans fewer pixels than this (twice this: fully shown), so they never shimmer
+const CARWET_PX: f32 = 2.0;
+// running beads: a lane (a row of cells across the way the water runs) goes at this share of the run (0.5 + 0.25 x 0..4),
+// and a bead stretches along its way by this much at CARWET_TAIL_RUN m/s (on the sides it also loses CARWET_FLAT of its height,
+// so the tall streaks of a standing car become flat ones)
+const CARWET_TAIL: f32 = 0.6;
+const CARWET_TAIL_RUN: f32 = 1.5;
+const CARWET_FLAT: f32 = 0.6;
+// the beads' hash repeats along their way every this many cells (the flow wraps at four times that, grime.rs BEAD_WRAP)
+const CARWET_REPEAT: i32 = 1023;
+// bead sizes (#655): three layers of beads, small / medium / big, each its own lattice, so a bead's speed follows its size
+// (a bead must stay inside its cell: one lattice can not move beads at different speeds). A layer's cell is this many times
+// `g.car_bead.x`
+const CARWET_CELL_SMALL: f32 = 0.6;
+const CARWET_CELL_MEDIUM: f32 = 1.0;
+const CARWET_CELL_BIG: f32 = 1.6;
+// the share of the cells holding a bead (`g.car_bead.y`) each layer takes (they add up to 1: the paint holds as much water as
+// before, in many small drops and few big ones)
+const CARWET_SHARE_SMALL: f32 = 0.55;
+const CARWET_SHARE_MEDIUM: f32 = 0.3;
+const CARWET_SHARE_BIG: f32 = 0.15;
+// a layer's base speed, in ITS OWN cells per base cell of the flow (a lane adds 0, 0.25 or 0.5 of it): m/s = this x the cell
+// scale x the run. Keep them multiples of 0.25: the flow wraps at 4096 base cells and the hash repeats every 1024 cells, so a
+// wrap is seamless only when 4096 x speed is a multiple of 1024
+const CARWET_RUN_SMALL: f32 = 0.5;
+const CARWET_RUN_MEDIUM: f32 = 0.75;
+const CARWET_RUN_BIG: f32 = 1.25;
+// the water film's extra mirror: Schlick F0 and gain
+const CARWET_F0: f32 = 0.04;
+const CARWET_COAT: f32 = 0.6;
+// mud on the body: full up to the hubs, gone this high over them, fading over CARDIRT_FADE (m)
+const CARDIRT_HIGH: f32 = 0.22;
+const CARDIRT_FADE: f32 = 0.3;
+// the wheel arches: full within this many wheel radii of the axle, gone at CARDIRT_ARCH_OUT
+const CARDIRT_ARCH_IN: f32 = 1.0;
+const CARDIRT_ARCH_OUT: f32 = 1.55;
+// ... at this share
+const CARDIRT_ARCH: f32 = 0.85;
+// ahead of the front axle the body takes this share (the wheels throw the mud backwards)
+const CARDIRT_FRONT: f32 = 0.25;
+// the rear behind the rear axle (below CARDIRT_REAR_HIGH m over the hubs) at this share
+const CARDIRT_REAR: f32 = 0.6;
+const CARDIRT_REAR_HIGH: f32 = 0.25;
+// the rims at this share towards the tyre, CARDIRT_HUB of it at the hub
+const CARDIRT_RIM: f32 = 0.8;
+const CARDIRT_HUB: f32 = 0.6;
+// the mud's colour (gamma), its opacity, this much darker when soaked, its wet sheen
+const CARDIRT_COL: vec3<f32> = vec3<f32>(0.42, 0.38, 0.32);
+const CARDIRT_ALPHA: f32 = 0.75;
+const CARDIRT_WET: f32 = 0.85;
+const CARDIRT_SHEEN: f32 = 0.25;
+// the mud's noise: coarse and fine cell sizes (m), the fine one's share, the soft edge; CARDIRT_SPAN: how far up the mask
+// the noise carries specks (0: a hard line at the mask's edge)
+const CARDIRT_COARSE: f32 = 0.22;
+const CARDIRT_FINE: f32 = 0.05;
+const CARDIRT_FINE_SHARE: f32 = 0.35;
+const CARDIRT_EDGE: f32 = 0.12;
+const CARDIRT_SPAN: f32 = 0.8;
+// mud x mask x this over 1 - CARDIRT_SPAN x noise is covered (0.3 mud: specks, 0.6: the lowest band filled)
+const CARDIRT_GAIN: f32 = 1.9;
+
+// REMASTER rain: the surroundings along `r`, as the paint finds them: this frame's env cube (Enhanced paint), else the
+// sphere-mapped env layer `e`, else a dim grey from the track's light
+fn car_env(r: vec3<f32>, e: vec3<f32>) -> vec3<f32> {
+    if (g.env.x > 1.5) {
+        return env_gamma(textureSampleLevel(env_cube, samp, r, 0.0).rgb);
+    }
+    if (g.env.x > 0.5) {
+        return e;
+    }
+    return (g.ambient.rgb + 0.5 * g.sun.rgb) * PAINT_PLAIN_ENV;
+}
+
+// REMASTER rain: smooth value noise 0..1 over unit cells (the paint flakes' hash at the corners)
+fn grime_noise(p: vec3<f32>) -> f32 {
+    let c = floor(p);
+    let f = p - c;
+    let u = f * f * (3.0 - 2.0 * f);
+    let i = vec3<i32>(c);
+    let x00 = mix(flake_hash(i).x, flake_hash(i + vec3<i32>(1, 0, 0)).x, u.x);
+    let x10 = mix(flake_hash(i + vec3<i32>(0, 1, 0)).x, flake_hash(i + vec3<i32>(1, 1, 0)).x, u.x);
+    let x01 = mix(flake_hash(i + vec3<i32>(0, 0, 1)).x, flake_hash(i + vec3<i32>(1, 0, 1)).x, u.x);
+    let x11 = mix(flake_hash(i + vec3<i32>(0, 1, 1)).x, flake_hash(i + vec3<i32>(1, 1, 1)).x, u.x);
+    return mix(mix(x00, x10, u.y), mix(x01, x11, u.y), u.z);
+}
+
+// REMASTER rain (#655): one layer `k` of a car part's water beads (see CARWET_CELL_*): its cells are `scale` x `g.car_bead.x`, it
+// holds `share` of the beads and its lanes run at `run0` (+ 0, 0.25 or 0.5) cells per base cell of the flow. `q` the cell
+// plane's coordinates (m), `plane` 0 top, 1 nose and tail, 2 sides; returns `c` with this layer's bead on it, if the pixel
+// is in one.
+fn car_bead_layer(c: vec3<f32>, k: i32, scale: f32, share: f32, run0: f32, q: vec2<f32>, plane: i32, ax_u: vec3<f32>, ax_v: vec3<f32>, inv: f32, n: vec3<f32>, vd: vec3<f32>, dp_x: vec3<f32>, dp_y: vec3<f32>, e: vec3<f32>, vis: f32, wet: f32, cover: f32) -> vec3<f32> {
+    let size = max(g.car_bead.x, 1e-3) * scale;
+    var cell = q / size;
+    // running: the lattice slides back (+z in view space) at its lane's share of the run; the cells' hash repeats
+    // every CARWET_REPEAT + 1 cells along the way, a multiple of what the flow wraps by
+    let top = plane == 0;
+    let runs = plane != 1;
+    var along = select(cell.x, cell.y, top);
+    let lane = select(floor(cell.y), floor(cell.x), top);
+    // the lane's speed in this layer's cells per base cell of the flow, so in m/s: speed x scale x the run
+    let speed = run0 + 0.25 * floor(flake_hash(vec3<i32>(i32(lane), 7, plane + 3 * k)).x * 3.0);
+    if (runs) {
+        along = along - g.car_bead.z * speed;
+        cell = select(vec2<f32>(along, cell.y), vec2<f32>(cell.x, along), top);
+    }
+    let id = floor(cell);
+    let along_id = select(i32(id.x), i32(id.y), top);
+    let across_id = select(i32(id.y), i32(id.x), top);
+    let h = flake_hash(vec3<i32>(across_id, select(along_id, along_id & CARWET_REPEAT, runs), plane + 3 * k));
+    if (h.x >= g.car_bead.y * share * wet * select(1.0, CARWET_SIDE, plane > 0)) {
+        return c;
+    }
+    let rad = mix(CARWET_SIZE_MIN, CARWET_SIZE_MAX, h.z);
+    // the bead's radii along the cell's two axes: it stretches along its way, a side's bead also flattens
+    let motion = select(0.0, min(abs(g.car_bead.w) * speed * scale / CARWET_TAIL_RUN, 1.0), runs);
+    var rr = vec2<f32>(rad);
+    if (top) {
+        rr.y = min(rad * (1.0 + CARWET_TAIL * motion), 0.5);
+    } else if (runs) {
+        rr.x = min(rad * (1.0 + CARWET_TAIL * motion), 0.5);
+        rr.y = rad * (1.0 - CARWET_FLAT * motion);
+    }
+    let d = (cell - id - 0.5) - (h.yz - 0.5) * (1.0 - 2.0 * rr);
+    let dn = d / rr;
+    let s = length(dn);
+    if (s >= 1.0) {
+        return c;
+    }
+    // shown once a cell spans a few pixels
+    let px = size / max(max(length(dp_x), length(dp_y)), 1e-6);
+    let show = smoothstep(CARWET_PX, 2.0 * CARWET_PX, px);
+    if (show <= 0.0) {
+        return c;
+    }
+    // a dome: the normal tilts outwards towards the bead's edge, the less the longer the bead is that way
+    let t = (ax_u * dn.x * (rad / rr.x) + ax_v * dn.y * (rad / rr.y)) * inv;
+    let nb = normalize(n * sqrt(max(1.0 - s * s, 0.05)) + t);
+    let hv = normalize(g.sun_dir.xyz + vd);
+    let glint = pow(max(dot(nb, hv), 0.0), CARWET_SHINE) * CARWET_GLINT * g.sun.w * vis;
+    let bead = c * (1.0 - CARWET_RIM * smoothstep(0.55, 1.0, s)) + CARWET_ENV * car_env(reflect(-vd, nb), e) + glint * g.sun.rgb;
+    return mix(c, bead, show * (1.0 - cover));
+}
+
+// REMASTER rain: a car part's shaded colour `c` (gamma) with its mud, its water film and its water beads. `light` is the
+// diffuse light (ambient, sun, dynamic lights), `e` the sphere-mapped env layer, `vis` the sun's visibility.
+fn car_weather(c0: vec3<f32>, n: vec3<f32>, vd: vec3<f32>, wpos: vec3<f32>, dp_x: vec3<f32>, dp_y: vec3<f32>, light: vec3<f32>, e: vec3<f32>, vis: f32) -> vec3<f32> {
+    var c = c0;
+    let wet = g.car_fx.x;
+    let dirt = g.car_fx.y;
+    let body = g.car_fx.z < 1.5;
+    let radius = max(g.car_fx.w, 0.1);
+    let lp = car_space(wpos);
+    let ndv = clamp(dot(n, vd), 0.0, 1.0);
+    let fr = CARWET_F0 + (1.0 - CARWET_F0) * pow(1.0 - ndv, 5.0);
+    // mud: where the wheels throw it (body), or the rim towards the tyre (wheel; car_space is the wheel's own, it turns)
+    var cover = 0.0;
+    if (dirt > 0.0) {
+        var mask = 0.0;
+        if (body) {
+            let hub_y = g.car_frame.w;
+            let low = 1.0 - smoothstep(hub_y + CARDIRT_HIGH - CARDIRT_FADE, hub_y + CARDIRT_HIGH, lp.y);
+            let df = length(vec2<f32>(lp.y - hub_y, lp.z - g.car_frame.y));
+            let dr = length(vec2<f32>(lp.y - hub_y, lp.z - g.car_frame.z));
+            let arch = CARDIRT_ARCH * (1.0 - smoothstep(radius * CARDIRT_ARCH_IN, radius * CARDIRT_ARCH_OUT, min(df, dr)));
+            let rear = CARDIRT_REAR * smoothstep(g.car_frame.z, g.car_frame.z + 0.5, lp.z) * (1.0 - smoothstep(hub_y + CARDIRT_REAR_HIGH - CARDIRT_FADE, hub_y + CARDIRT_REAR_HIGH, lp.y));
+            // forward is -z: less ahead of the front axle
+            let front = mix(CARDIRT_FRONT, 1.0, smoothstep(g.car_frame.y - 0.4, g.car_frame.y, lp.z));
+            mask = max(max(low, arch), rear) * front;
+        } else {
+            mask = CARDIRT_RIM * mix(CARDIRT_HUB, 1.0, smoothstep(0.2 * radius, 0.8 * radius, length(lp.yz)));
+        }
+        let noise = mix(grime_noise(lp / CARDIRT_COARSE), grime_noise(lp / CARDIRT_FINE + 17.0), CARDIRT_FINE_SHARE);
+        // the mask's lower part fills first, its edge breaks into specks; more mud reaches higher
+        cover = CARDIRT_ALPHA * smoothstep(0.0, CARDIRT_EDGE, mask * dirt * CARDIRT_GAIN - 1.0 + CARDIRT_SPAN * noise);
+        let mud = CARDIRT_COL * mix(1.0, CARDIRT_WET, wet) * light + wet * CARDIRT_SHEEN * fr * car_env(reflect(-vd, n), e);
+        c = mix(c, cap(mud), cover);
+    }
+    if (!body || wet <= 0.0) {
+        return c;
+    }
+    // the water film: a little more mirror over the paint, none on the mud
+    c = c + wet * CARWET_COAT * fr * car_env(reflect(-vd, n), e) * (1.0 - cover);
+    // the beads: the car-space normal picks the cells' plane (top: round, sides: tall streaks, which run back along the car;
+    // the nose and the tail keep their beads still)
+    let sx = dot(g.model[0].xyz, g.model[0].xyz);
+    let ln = normalize(vec3<f32>(dot(g.model[0].xyz, n), dot(g.model[1].xyz, n), dot(g.model[2].xyz, n)));
+    var q = lp.xz;
+    var plane = 0;
+    var ax_u = g.model[0].xyz;
+    var ax_v = g.model[2].xyz;
+    if (ln.y <= CARWET_TOP) {
+        let side_x = abs(ln.x) > abs(ln.z);
+        q = select(vec2<f32>(lp.x, lp.y / CARWET_STREAK), vec2<f32>(lp.z, lp.y / CARWET_STREAK), side_x);
+        plane = select(1, 2, side_x);
+        ax_u = select(g.model[0].xyz, g.model[2].xyz, side_x);
+        ax_v = g.model[1].xyz / CARWET_STREAK;
+    }
+    let inv = inverseSqrt(max(sx, 1e-12));
+    // three layers, small to big (the big beads are drawn last, over the small)
+    c = car_bead_layer(c, 0, CARWET_CELL_SMALL, CARWET_SHARE_SMALL, CARWET_RUN_SMALL, q, plane, ax_u, ax_v, inv, n, vd, dp_x, dp_y, e, vis, wet, cover);
+    c = car_bead_layer(c, 1, CARWET_CELL_MEDIUM, CARWET_SHARE_MEDIUM, CARWET_RUN_MEDIUM, q, plane, ax_u, ax_v, inv, n, vd, dp_x, dp_y, e, vis, wet, cover);
+    c = car_bead_layer(c, 2, CARWET_CELL_BIG, CARWET_SHARE_BIG, CARWET_RUN_BIG, q, plane, ax_u, ax_v, inv, n, vd, dp_x, dp_y, e, vis, wet, cover);
+    return c;
+}
+
+// REMASTER velocity blur (#690, 09-remaster 9.17): what the car shadows left of this fragment's colour (1 = none), in the
+// colour space of `c` (gamma), set where the world's darkening is applied (`remaster`, `grass_light`). The `_shade` entry
+// points write it to the scene pass's second target, which vblur.wgsl divides out of its taps and puts back on the centre,
+// so the blur takes exactly the shadow that was drawn. A new receiver of the car shadow sets it too; lit objects and the
+// early returns leave 1.
+var<private> px_shade: f32 = 1.0;
+
+// `px_shade` in the target's space (linear with HDR)
+fn shade_out() -> f32 {
+    return select(px_shade, pow(px_shade, GAMMA), linear());
+}
+
+// The car shadows' factor from a colour with them (`c`) and the same colour without them (`free`), after a step that is not
+// a plain multiply (the day light of a night track); 1 where both are black
+fn shade_ratio(c: vec3<f32>, free: vec3<f32>) -> f32 {
+    let luma = vec3<f32>(0.3, 0.59, 0.11);
+    let f = dot(free, luma);
+    return select(1.0, clamp(dot(c, luma) / max(f, 1e-4), 0.02, 1.0), f > 1e-4);
+}
+
+// REMASTER see-through glass (#694 phase 2): `glass_see_pass` is set by the see-through pass's entry point (glass_ssr.wgsl
+// `fs_glass_see`) before it calls `remaster`, which then keeps only the hole texels (`glass_hole`) and draws their pane
+// without what lies behind it; it leaves the share of the scene behind that the pane lets through in `px_see` (a gamma
+// space factor: tint x see-through x (1 - fresnel) x pane) and the pane in `px_pane` (for the screen-space reflections).
+var<private> glass_see_pass: bool = false;
+var<private> px_see: vec3<f32> = vec3<f32>(0.0);
+var<private> px_pane: GlassPane;
+
+struct ShadeOut {
+    @location(0) c: vec4<f32>,
+    @location(1) shade: f32,
+}
+
 @fragment
 fn fs_remaster(i: VsOut) -> @location(0) vec4<f32> {
+    let c = remaster(i);
+    if (fade_cut(i.clip.xy)) {
+        discard;
+    }
+    return c;
+}
+
+// REMASTER velocity blur (#690): `fs_remaster` plus the car shadows' factor
+@fragment
+fn fs_remaster_shade(i: VsOut) -> ShadeOut {
+    let c = remaster(i);
+    if (fade_cut(i.clip.xy)) {
+        discard;
+    }
+    return ShadeOut(c, shade_out());
+}
+
+// REMASTER see-through glass (#694 phase 2, render.rs `Pass::GlassDepth`): the depth of the pane texels the opaque pass
+// left out (`glass_hole`, derived as `remaster` does: the pack roughness under the same mapping, the colour key), written
+// right after it, so the nearest pane wins the see-through pass and everything that reads the depth later (halos, smoke,
+// the water, ambient occlusion, the fog volume, the blurs) takes the pane as the surface. No colour.
+@fragment
+fn fs_glass_depth(i: VsOut) {
+    let vd = normalize(g.cam_pos.xyz - i.wpos);
+    let dp = surf_dp(i);
+    let dp_x = dp.x;
+    let dp_y = dp.y;
+    let wscale = pack_world(i.layer);
+    let fn_raw = cross(dp_x, dp_y);
+    let fn_w = fn_raw * inverseSqrt(max(dot(fn_raw, fn_raw), 1e-20));
+    let face_n = select(-fn_w, fn_w, dot(fn_w, vd) >= 0.0);
+    let uv = select(i.uv, world_uv(i.wpos, face_n, wscale), flag(4096u) && wscale.x > 0.0);
+    let duv_x = dpdx(uv);
+    let duv_y = dpdy(uv);
+    let clamps = layer_clamps(i.layer) && !(flag(4096u) && wscale.x > 0.0);
+    let cl = max(i32(i.layer + 0.5), 0);
+    var t = select(textureSampleGrad(tex, samp_hq, uv, cl, duv_x, duv_y), textureSampleGrad(tex, samp_hq_clamp, uv, cl, duv_x, duv_y), clamps);
+    var pane_w = 0.0;
+    if (flag(4096u)) {
+        let pack = pack_ids(i.layer);
+        if (pack.x >= 0) {
+            t = select(textureSampleGrad(tex_hi, samp_hq, uv, pack.x, duv_x, duv_y), textureSampleGrad(tex_hi, samp_hq_clamp, uv, pack.x, duv_x, duv_y), clamps);
+        }
+        if (pack.y >= 0 && dot(i.wnormal, i.wnormal) > 1e-6) {
+            let pr = select(textureSampleGrad(tex_hi, samp_hq, uv, pack.y, duv_x, duv_y), textureSampleGrad(tex_hi, samp_hq_clamp, uv, pack.y, duv_x, duv_y), clamps);
+            pane_w = glass_pane_w(pr.a);
+        }
+    }
+    if (!glass_hole(i.env, pane_w) || (i.layer >= 0.0 && t.a < 0.5)) {
+        discard;
+    }
+}
+
+// REMASTER ray tracing (#625 phase 2, 09-remaster 9.53) [design choice]: car paint mirrors the traced scene. The main
+// view's paint pixels (render.rs `RT_REFL_FLAG`, only with `rt_bind`) send one ray along the mirrored eye ray; a hit
+// takes the place of the env cube's texel, a miss keeps the cube (sky, the world past `RT_REFL_FAR`).
+const RT_REFL_FLAG: u32 = 32768u;
+// the ray starts this far off the face (m), along its geometric normal, so it does not hit its own triangle
+const RT_REFL_BIAS: f32 = 0.02;
+// how far a reflection reaches (m; render.rs `PROBE_FAR`, the env cube's far plane); the Reflection distance slider's 400 m,
+// scaled by `g.rt_tune.y` (#760 phase 2)
+const RT_REFL_FAR: f32 = 400.0;
+// the texel of `layer` at `uv` for a ray cone `foot` uv units wide there: the texture pack's colour where it has one,
+// else the layer's
+fn rt_texel(layer: f32, uv: vec2<f32>, foot: f32) -> vec4<f32> {
+    let l = i32(layer + 0.5);
+    let clamps = layer_clamps(layer);
+    let pack = pack_ids(layer);
+    if (flag(4096u) && pack.x >= 0) {
+        let lod = log2(max(foot * f32(textureDimensions(tex_hi).x), 1.0));
+        return select(textureSampleLevel(tex_hi, samp_hq, uv, pack.x, lod), textureSampleLevel(tex_hi, samp_hq_clamp, uv, pack.x, lod), clamps);
+    }
+    let lod = log2(max(foot * f32(textureDimensions(tex).x), 1.0));
+    return select(textureSampleLevel(tex, samp_hq, uv, l, lod), textureSampleLevel(tex, samp_hq_clamp, uv, l, lod), clamps);
+}
+
+// The colour of the hit `h` of a reflected ray from `o` along the unit vector `r` (`rt_env`), in gamma space as `remaster`
+// would draw it before the surface limit. `cone` is the pixel's ray cone (Akenine-Möller et al., "Texture Level of Detail Strategies for Real-Time Ray Tracing"):
+// x its width on the paint (m), y its spread (rad) after the mirror, from the screen derivatives (`remaster`), so the hit
+// texel's level follows the distance and the paint's curvature (the asphalt sparkled at level 0).
+//  world / fill: the bake, vertex colour × gain × texel, through its light split stream where it has one (phase 3:
+//                the night, the time of day; APPROX: no unshade, storm, pools, cascades, car shadows, local lights);
+//  cars / props: the vertex path's object light at the hit (`object_light_amb`: the sky ambient, the probes' sun
+//                share and the clouds), no shadow ray of its own and the base paint colour (APPROX: no live paint, no
+//                finish, no MYW point lights); self-lit lamp parts as they are;
+// then the fog at the hit point (the Enhanced curve under Volumetric, whose pass fogs only the drawn depth).
+fn rt_hit_colour(h: RtHit, o: vec3<f32>, r: vec3<f32>, cone: vec2<f32>) -> vec3<f32> {
+    let s = rt_surface(h, r);
+    let hp = o + r * h.t;
+    let textured = s.layer >= 0.0;
+    var c = s.color.rgb;
+    if (s.kind == RT_CAR || s.kind == RT_PROP) {
+        if (textured && s.kind == RT_PROP) {
+            c = vec3<f32>(D3D_PROP_TEX_FACE) * g.obj_bright.rgb;
+        }
+        if (s.env < 3.5 || s.env > 4.5) {
+            var sun = local_sun(hp);
+            // REMASTER ray tracing (#625 phase 4): with the RT shadows its own sun ray (against everything)
+            if (rt_shadow_on()) {
+                sun = rt_sun_vis(hp, s.normal, RT_ALL, hp.xz * 64.0, cone.x + cone.y * h.t, 1u);
+            }
+            if (cloud_on()) {
+                sun = sun * cloud_lit(hp);
+            }
+            // (`object_light_amb` without the scene objects' MYW records and tint, which only the vertex stage sees)
+            let amb = local_ambient(s.normal, hp, sky_ambient(s.normal));
+            // (#625 phase 3: and the car lights, point lights and street lamps on it, as `dl` on a drawn car)
+            var dyn = vec3<f32>(0.0);
+            if (g.env.z + g.spot_n.x + g.lamp_n.x > 0.5) {
+                dyn = dynamic_light(hp, s.normal, rt_rx_off()) + lamp_light(hp, s.normal, rt_rx_off());
+            }
+            c = c * clamp(amb + max(dot(s.normal, g.sun_dir.xyz), 0.0) * sun * g.sun.rgb + dyn, vec3<f32>(0.0), vec3<f32>(1.0));
+        }
+    }
+    // REMASTER ray tracing (#625 phase 3): a world or fill hit with a light split stream (rt.rs's split pool) takes it as
+    // `remaster` takes it for the drawn world (#444): the shares' gains, the night version's tint and its textures painted
+    // lit, a night track's day light by day (APPROX: no unshade lift, street-lamp pools, storm, car or cascade shadows,
+    // `day_glass`; the interpolated normal for the split stream's)
+    if ((s.kind == RT_WORLD || s.kind == RT_FILL) && s.split_sun.a > 0.0) {
+        let base = c;
+        if (split_on(s.split_sun)) {
+            c = c * split_k(s.split_sun.rgb, s.split_lamp.rgb);
+        }
+        if (night_on()) {
+            c = night_tint(c, base * s.split_lamp.rgb * g.split.z, s.split_sun.a);
+            if (s.lit > 0.1) {
+                c = mix(c, vec3<f32>(NIGHT_LIT), g.night.w);
+            }
+        }
+        if (day_world_on()) {
+            var shade = local_sun_raw(hp + s.normal * 0.5);
+            if (cloud_on()) {
+                shade = shade * cloud_lit(hp);
+            }
+            let k = 1.0 / s.split_sun.a;
+            let light = day_light(hp, s.normal, shade) * min(s.split_sun.a, 1.0);
+            var tint = day_tint(base, s.split_sun.rgb * k, s.split_lamp.rgb * k);
+            if (g.day_sky.z > 0.0) {
+                c = day_neutral(c);
+                tint = mix(tint, vec3<f32>(1.0), g.day_sky.z);
+            }
+            c = cap(world_lit(c, tint, light));
+        }
+    }
+    // REMASTER ray tracing (#625 phase 3): the dynamic lights on a reflected world, as `remaster` adds them (the headlight
+    // beams and tail light glow on the road, point lights, planted lamp posts): in linear light through the stream's
+    // tint with local lights on and shares, else added in gamma space (a world face's albedo is 1)
+    if ((s.kind == RT_WORLD || s.kind == RT_FILL) && g.env.z + g.spot_n.x + g.lamp_n.x > 0.5) {
+        if (wl_on(s.split_sun)) {
+            let wlin = dynamic_light_lin(hp, s.normal, rt_rx_off());
+            if (any(wlin > vec3<f32>(0.0))) {
+                c = cap(world_lit(c, world_tint(s.color.rgb), wlin));
+            }
+        } else {
+            c = cap(c + dynamic_light(hp, s.normal, rt_rx_off()) + lamp_world_light(hp, s.normal, rt_rx_off()));
+        }
+    }
+    c = min(c * g.gain.rgb, vec3<f32>(1.0));
+    // (the cone's width at the hit, onto the face it meets at an angle)
+    let foot = (cone.x + cone.y * h.t) / max(abs(dot(s.normal, r)), 0.2);
+    if ((s.kind == RT_WORLD || s.kind == RT_FILL) && s.env > 10.5 && s.env < 11.5 && glass_on()) {
+        c = rt_glass(s, hp, r, foot, c);
+    } else if (textured) {
+        c = c * rt_texel(s.layer, s.uv, foot * s.uv_per_m).rgb;
+    }
+    c = cap(c);
+    return select(fog_mix(c, hp, fog_at(hp)), fog_remaster(c, hp), flag(2048u));
+}
+
+// REMASTER ray tracing (#739 follow-up, 09-remaster 9.53.2) [design choice]: a glass face (world or fill, env 11 + style)
+// met by a reflected ray, drawn as `remaster` draws it (`glass_pane`, `glass_colour`) instead of its Classic painted
+// texel: `c_lit` the hit's light (before the texel), `foot` the cone's width there (m). The pane's derivatives come from
+// the triangle's edges, each scaled to `foot` (the texel level, and a tangent frame for the pack's normal map; world and
+// fill instances have no model transform). APPROX: the pane mirrors `glass_env` (the env cube within the style's
+// reach, else the sky), not a second traced ray; a see-through pane stays opaque; no sun glint.
+fn rt_glass(s: RtSurf, hp: vec3<f32>, r: vec3<f32>, foot: f32, c_lit: vec3<f32>) -> vec3<f32> {
+    let k1 = foot * inverseSqrt(max(dot(s.dp1, s.dp1), 1e-8));
+    let k2 = foot * inverseSqrt(max(dot(s.dp2, s.dp2), 1e-8));
+    let gp = glass_pane(hp, s.env, s.layer, s.uv, s.duv1 * k1, s.duv2 * k2, s.dp1 * k1, s.dp2 * k2, s.normal, layer_clamps(s.layer), -r);
+    let gi = u32(clamp(round((s.env - 11.0) * 64.0), 0.0, 15.0));
+    return glass_colour(c_lit * gp.tb, c_lit, gp, g.glass[3u * gi + 2u].y > 0.5, 0.0);
+}
+
+// REMASTER ray tracing (#625 phase 3, 09-remaster 9.53.2) [design choice]: the lamps in reflections, as light. The halos
+// are camera-facing sprites, not in the traced scene, so the reflected ray is tested against a ball at each light the
+// shader knows (no BVH): the street lamps of `g.lamps` and the car lights of `g.spots`, a car light from its front and
+// sides like its halo, none from behind (a tail light from behind the car). The ball's radius (m) and its gain over the
+// light's colour (capped at 1 per channel; well over 1, as a light is far brighter than what it lights: glass and paint
+// mirror only their Fresnel share, 5-20 %, and at 1.5 a car's lamps vanished in a shop window on Goldbridge); the
+// profile (1 - b^2 / R^2)^2 over the ray's miss distance b gives it a soft edge. No fog (like the halos, which fade
+// themselves).
+const RT_LAMP_R: f32 = 0.35;
+const RT_LAMP_GAIN: f32 = 8.0;
+const RT_HEAD_R: f32 = 0.2;
+const RT_TAIL_R: f32 = 0.12;
+const RT_CAR_LAMP_GAIN: f32 = 8.0;
+// the half width of a car light's fade around side-on (cosine to its beam)
+const RT_CAR_LAMP_SIDE: f32 = 0.4;
+
+// how much of a ball of radius `rad` at `c` the ray `o` + t `r` (unit) passes through before `tmax`, 0..1. The ball's near
+// side counts: a car light sits on the body, so the ray meets the body at the ball's centre or before it
+fn rt_ball(o: vec3<f32>, r: vec3<f32>, c: vec3<f32>, rad: f32, tmax: f32) -> f32 {
+    let d = c - o;
+    let t = dot(d, r);
+    let x = 1.0 - (dot(d, d) - t * t) / (rad * rad);
+    return select(0.0, x * x, x > 0.0 && t > 0.0 && t - rad < tmax);
+}
+
+// the lamps along the ray `o` + t `r` (unit) nearer than `tmax` (gamma, added light)
+fn rt_lamps(o: vec3<f32>, r: vec3<f32>, tmax: f32) -> vec3<f32> {
+    var c = vec3<f32>(0.0);
+    let lamps = u32(g.lamp_n.x + 0.5);
+    for (var i = 0u; i < lamps; i++) {
+        c += min(g.lamps[2u * i + 1u].rgb, vec3<f32>(1.0)) * rt_ball(o, r, g.lamps[2u * i].xyz, RT_LAMP_R, tmax);
+    }
+    c *= RT_LAMP_GAIN;
+    let spots = u32(g.spot_n.x + 0.5);
+    for (var i = 0u; i < spots; i++) {
+        let col = g.spots[4u * i + 1u];
+        // (the halos are seen from the side too: their directions, render.rs `halo_facing`, point partly sideways; half
+        // the glow side-on, all of it head-on, none from behind)
+        let facing = smoothstep(-RT_CAR_LAMP_SIDE, RT_CAR_LAMP_SIDE, -dot(r, g.spots[4u * i + 2u].xyz));
+        if (facing > 0.0) {
+            let rad = select(RT_HEAD_R, RT_TAIL_R, col.w > 0.5);
+            c += min(col.rgb, vec3<f32>(1.0)) * (facing * RT_CAR_LAMP_GAIN) * rt_ball(o, r, g.spots[4u * i].xyz, rad, tmax);
+        }
+    }
+    return c;
+}
+
+// REMASTER ray tracing (#625 phases 2-3): what the surface at `p` (geometric normal `face_n`, turned to the eye) mirrors
+// along the unit vector `r`, for the main view's reflective surfaces (render.rs `RT_REFL_FLAG`): the traced scene where
+// the ray hits it (`rt_hit_colour`), else `miss` (the surface's own env cube or sky: the world past `RT_REFL_FAR`), plus
+// the lamps on the way (`rt_lamps`). `cone` as `rt_hit_colour`'s, also the level of the colour-key test (`rt_trace`,
+// #740). In a module that does not trace (rt_stub.wgsl: the
+// see-through glass pass) every ray misses, so that gets `miss` and the lamps.
+fn rt_env(p: vec3<f32>, face_n: vec3<f32>, r: vec3<f32>, cone: vec2<f32>, miss: vec3<f32>) -> vec3<f32> {
+    // (the interpolated normal can mirror the eye ray into the body)
+    if (dot(r, face_n) <= 0.0) {
+        return miss;
+    }
+    let o = p + face_n * RT_REFL_BIAS;
+    // (#760 phase 2: the reflection distance slider, a factor on the 400 m)
+    let reach = RT_REFL_FAR * g.rt_tune.y;
+    let h = rt_trace(o, r, 0.0, reach, RT_ALL, RT_FLAG_NONE, cone);
+    var c = miss;
+    var far = reach;
+    if (h.hit) {
+        c = rt_hit_colour(h, o, r, cone);
+        far = h.t;
+    }
+    return c + rt_lamps(o, r, far);
+}
+
+// REMASTER ray tracing (#625 phase 4, 09-remaster 9.53.3) [design choice]: the sun's shadow traced. The main view's pixels
+// (render.rs `RT_SHADOW_FLAG`, only with `rt_bind` and where the car map is drawn in its sun mode) send one ray towards the
+// sun in place of the lookups of the car map, the cars' cascade layers and, on lit objects, the world's cascades and the
+// probes' `local_sun`: lit objects against everything, the baked world against the cars (and the scene objects where the
+// cascades, which hold them, are off). Its stub (`rt_available` false: the see-through pass) keeps the lookups.
+const RT_SHADOW_FLAG: u32 = 65536u;
+// the ray starts this far off the face (m), along its geometric normal turned to the eye, plus the slope part times
+// 1 - N.L (the low-poly bodies' faces near the terminator: the car map's #340 lift in metres)
+const RT_SHADOW_BIAS: f32 = 0.02;
+const RT_SHADOW_SLOPE: f32 = 0.06;
+// how far a shadow ray looks for a caster (m)
+const RT_SHADOW_FAR: f32 = 2000.0;
+// the half angle (rad) of the cone the sun ray is jittered in per TAA frame (soft edges growing with the caster's distance);
+// no jitter without TAA (`g.fade.y` 0)
+const RT_SUN_CONE: f32 = 0.05;
+// how many rays the sun takes per pixel and frame with TAA (#758): for the car parts (whose paint and highlights show the
+// noise as a stipple) and for the world, where only the cars cast (their shadow edges); the other lit objects, the scenery,
+// keep one (their pixels cover much of the screen: each ray costs about 0.4 ms at 1440p)
+const RT_SUN_RAYS: u32 = 4u;
+const RT_SUN_RAYS_WORLD: u32 = 2u;
+
+fn rt_shadow_on() -> bool {
+    return flag(RT_SHADOW_FLAG) && rt_available();
+}
+
+// The TAA jitter of a shadow ray (#625 phases 4-5, #743): a point of the disk of radius `r` across the unit direction `l`.
+// Each pixel starts from its own interleaved gradient noise (Jimenez 2014) and steps on per frame by the R2 sequence
+// (Roberts 2018: its points fill the unit square evenly after any number of frames), so the 16 frames TAA averages cover
+// the disk without the cross-hatch of a plain per-frame shift; `g.fade.y` is the frame (kept in 0..1023 to stay exact)
+fn rt_jitter(px: vec2<f32>, l: vec3<f32>, r: f32) -> vec3<f32> {
+    return rt_jitter_turn(px, l, r, 0.0);
+}
+
+// `rt_jitter` with the point turned `turn` of a circle round the light's axis (0.5: the opposite point of the disk)
+fn rt_jitter_turn(px: vec2<f32>, l: vec3<f32>, r: f32, turn: f32) -> vec3<f32> {
+    let n = f32(u32(g.fade.y) % 1024u);
+    let b1 = fract(52.9829189 * fract(dot(px, vec2<f32>(0.06711056, 0.00583715))));
+    let b2 = fract(52.9829189 * fract(dot(px.yx + vec2<f32>(17.0, 59.0), vec2<f32>(0.06711056, 0.00583715))));
+    let u1 = fract(b1 + n * 0.75487766);
+    let u2 = fract(b2 + n * 0.56984029);
+    let t = normalize(cross(l, select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(l.y) > 0.9)));
+    let b = cross(l, t);
+    let a = 6.2831853 * fract(u2 + turn);
+    return (t * cos(a) + b * sin(a)) * (r * sqrt(u1));
+}
+
+// What reaches `p` of the sun (1 = all, 0 = a caster in `mask` is in the way), `face_n` the geometric normal turned to the
+// eye, `px` the pixel (the jitter's noise), `foot` the receiver's pixel width (m: the colour key's level at the caster).
+// With TAA `rays` rays go to points of the sun cone evenly turned round its axis and their results are averaged: one
+// hit-or-miss ray a frame left a stipple in every soft edge after TAA's history (the car's body in a tree's shade, #758),
+// as the lamps' (#743, `rt_light_vis`); no TAA, or `rays` 1: one ray to the sun's centre or a jittered point
+fn rt_sun_vis(p: vec3<f32>, face_n: vec3<f32>, mask: u32, px: vec2<f32>, foot: f32, rays: u32) -> f32 {
+    // (#760 phase 2: the softness slider scales the cone; at 0 % one ray to the centre, a hard edge)
+    let soft = g.fade.y > 0.0 && g.rt_tune.x > 0.0;
+    var n = 1u;
+    if (soft) {
+        n = max(rays, 1u);
+    }
+    // (one call site of the ray in a loop: two inlined copies cost ~1 ms of the whole shader, #743)
+    var sum = 0.0;
+    for (var k = 0u; k < n; k++) {
+        var l = g.sun_dir.xyz;
+        if (soft) {
+            l = normalize(l + rt_jitter_turn(px, l, RT_SUN_CONE * g.rt_tune.x, f32(k) / f32(n)));
+        }
+        let ndl = clamp(dot(face_n, l), 0.0, 1.0);
+        let o = p + face_n * (RT_SHADOW_BIAS + RT_SHADOW_SLOPE * (1.0 - ndl));
+        let h = rt_trace(o, l, 0.0, RT_SHADOW_FAR, mask, RT_FLAG_FIRST_HIT, vec2<f32>(foot, 0.0));
+        sum += select(1.0, 0.0, h.hit);
+    }
+    return sum / f32(n);
+}
+
+// REMASTER ray tracing (#625 phase 5, 09-remaster 9.53.4) [design choice]: the shadows of the lamps and car lights
+// traced, with no limit on their number (the atlas has 4 lamp and 2 headlight layers and only the cars cast into it). The
+// main view (render.rs `rt_bind`) sets `RT_LIGHT_FLAG` for the car lights and the scene objects' lamps (Light shadows:
+// Headlights or All) and `RT_LAMP_FLAG` for the street lamps (All); `remaster` then passes a live `RtRx` to the light
+// functions, whose `light_vis` sends one ray per light that reaches the pixel. The ray stops `RT_LIGHT_END` short of the
+// light, so the lamp head or the bumper around a car light does not block it; with TAA its end is jittered over the
+// light's ball (the halo radii of `rt_lamps`: soft edges by the lamp's size).
+const RT_LIGHT_FLAG: u32 = 131072u;
+const RT_LAMP_FLAG: u32 = 262144u;
+const RT_LIGHT_END: f32 = 0.3;
+// a light that adds less than this to the pixel (luma, gamma 0..1: half a step of 8 bits) sends no ray (counts as unblocked)
+const RT_LIGHT_MIN: f32 = 0.002;
+// the size of a light's ball for its shadow ray (a factor on `rad`: the halo radii also size the reflected light balls, so the
+// shadows' softness is tuned here alone; 1 = the ball as drawn). Only with TAA, which averages the jittered rays (#743)
+const RT_LIGHT_SOFT: f32 = 3.0;
+// how many rays a light's shadow takes per pixel and frame with TAA, to the points of its ball evenly turned round its axis
+const RT_LIGHT_RAYS: u32 = 2u;
+
+fn rt_light_on() -> bool {
+    return flag(RT_LIGHT_FLAG) && rt_available();
+}
+fn rt_lamp_on() -> bool {
+    return flag(RT_LAMP_FLAG) && rt_available();
+}
+
+// A ball around each car body (m from its origin, as render.rs `CASTER_RADIUS` with a margin): a shadow ray that only the
+// cars can block (the world's, `RT_CAR`) is sent only when it passes one
+const RT_CAR_BOUND: f32 = 3.0;
+
+// Does the segment `p` .. `q` pass a car body's ball (`g.rt_cars`), other than the car `skip` (kind RT_CAR, its slot)?
+fn rt_cars_on(p: vec3<f32>, q: vec3<f32>, skip: vec2<u32>) -> bool {
+    let d = q - p;
+    let dd = max(dot(d, d), 1e-6);
+    let n = u32(g.rt_car_n.x + 0.5);
+    for (var k = 0u; k < n; k++) {
+        let c = g.rt_cars[k];
+        if (skip.x == RT_CAR && u32(c.w + 0.5) == skip.y) {
+            continue;
+        }
+        let t = clamp(dot(c.xyz - p, d) / dd, 0.0, 1.0);
+        let e = p + d * t - c.xyz;
+        if (dot(e, e) < RT_CAR_BOUND * RT_CAR_BOUND) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// What reaches `p` of the light at `lp` (ball radius `rad`): 1 = all, 0 = a caster in `mask` other than the instance
+// `skip` is in the way. With TAA two rays go to opposite points of the light's ball and their results are averaged: one
+// hit-or-miss ray a frame leaves visible noise in a soft edge after TAA's history, two halve it (#743)
+fn rt_light_vis(rx: RtRx, p: vec3<f32>, lp: vec3<f32>, rad: f32, mask: u32, skip: vec2<u32>) -> f32 {
+    // (one call site of the ray in a loop: two inlined copies cost ~1 ms of the whole shader even without TAA)
+    // (#760 phase 2: the softness slider scales the ball; at 0 % one ray to its centre, a hard edge)
+    let soft = g.fade.y > 0.0 && g.rt_tune.x > 0.0;
+    var n = 1u;
+    var l0 = vec3<f32>(0.0);
+    if (soft) {
+        n = RT_LIGHT_RAYS;
+        l0 = normalize(lp - p);
+    }
+    var sum = 0.0;
+    for (var k = 0u; k < n; k++) {
+        var q = lp;
+        if (soft) {
+            q = lp + rt_jitter_turn(rx.px, l0, rad * RT_LIGHT_SOFT * g.rt_tune.x, f32(k) / f32(n));
+        }
+        sum += rt_light_ray(rx, p, q, mask, skip);
+    }
+    return sum / f32(n);
+}
+
+// One shadow ray from `p` to the point `q` of a light: 1 = it gets there, 0 = blocked
+fn rt_light_ray(rx: RtRx, p: vec3<f32>, q: vec3<f32>, mask: u32, skip: vec2<u32>) -> f32 {
+    // (only the cars cast: no ray unless one is near the way, `rt_cars_on`)
+    if (mask == RT_CAR && !rt_cars_on(p, q, skip)) {
+        return 1.0;
+    }
+    let d = q - p;
+    let dist = length(d);
+    if (dist <= RT_LIGHT_END + RT_SHADOW_BIAS + RT_SHADOW_SLOPE) {
+        return 1.0;
+    }
+    let l = d / dist;
+    let ndl = clamp(dot(rx.n, l), 0.0, 1.0);
+    let o = p + rx.n * (RT_SHADOW_BIAS + RT_SHADOW_SLOPE * (1.0 - ndl));
+    return select(1.0, 0.0, rt_blocked(o, l, dist - RT_LIGHT_END, mask, vec2<f32>(rx.foot, 0.0), skip, RT_FLAG_NONE));
+}
+
+fn remaster(i_in: VsOut) -> vec4<f32> {
+    // (a copy: the unshade step below rewrites the baked colour and its shares for everything after it)
+    var i = i_in;
+    // REMASTER cliff material (#725): the tag is the share of gravel (`cliff_w`, -1 on every other face); with it taken,
+    // the face is a plain world face (env 0) to everything below: the lights, the storm, the sun's highlight
+    var cliff_w = -1.0;
+    if (i.env > CLIFF_ENV - 0.5 && i.env < CLIFF_ENV + 1.5) {
+        cliff_w = clamp(i.env - CLIFF_ENV, 0.0, 1.0);
+        i.env = 0.0;
+    }
     let lit = g.ambient.w > 0.5 && dot(i.wnormal, i.wnormal) > 1e-6;
     let vd = normalize(g.cam_pos.xyz - i.wpos);
     let n0 = i.wnormal * inverseSqrt(max(dot(i.wnormal, i.wnormal), 1e-12));
+    // REMASTER unshade (#691): the world's cover gate (`world_gate`, used by the cascades' step below) and, where the
+    // corners carry a lift, the baked colour and shares without the 1998 authored shade (`unshade`)
+    var gate = vec3<f32>(1.0);
+    var un_wv = vec3<f32>(0.0);
+    if (!lit && cascade_on()) {
+        // (the world is two-sided: the side the eye is on)
+        gate = world_gate(i.wpos, select(n0, -n0, dot(n0, vd) < 0.0));
+        if (unshade_on(i.lift)) {
+            let un = unshade(i.color.rgb, i.split_sun, i.split_lamp, i.lift, unshade_w(i.wpos, gate));
+            i.color = vec4<f32>(un.color, i.color.a);
+            i.split_sun = un.sun;
+            i.split_lamp = un.lamp;
+            un_wv = un.wv;
+        }
+    }
     // interpolated normals can turn away from the eye at silhouettes
     let n = normalize(n0 + vd * max(0.0, 0.05 - dot(n0, vd)));
     let pixel_light = flag(1u);
@@ -1704,8 +3858,12 @@ fn fs_remaster(i: VsOut) -> @location(0) vec4<f32> {
     let env_uv = select(i.env_uv, sphere_uv(n, i.wpos), pixel_light && i.env < 8.5);
     // sample in uniform control flow, then decide
     // (the tangent frame of the normal maps, from the screen derivatives)
-    let dp_x = dpdx(i.wpos);
-    let dp_y = dpdy(i.wpos);
+    let dp = surf_dp(i);
+    let dp_x = dp.x;
+    let dp_y = dp.y;
+    // REMASTER ray tracing (#625 phases 2-3): the pixel's ray cone after the mirror (`rt_env`), here in uniform control
+    // flow
+    let rt_cone = vec2<f32>(length(fwidth(i.wpos)), length(fwidth(fin_reflect_dir(n, vd))));
     // REMASTER World mapping (#521): a pack texture set to it ignores its UVs; the face normal from the
     // screen derivatives (flat per triangle), turned to the eye
     let wscale = pack_world(i.layer);
@@ -1728,7 +3886,17 @@ fn fs_remaster(i: VsOut) -> @location(0) vec4<f32> {
     var pr = vec4<f32>(0.5, 0.5, 1.0, 1.0);
     var nn = n;
     var packed_n = false;
-    if (flag(4096u)) {
+    var glow = vec3<f32>(0.0);
+    if (cliff_w >= 0.0) {
+        // REMASTER cliff material (#725): the embedded rock and gravel in the place of the layer's 256² texel and of a
+        // pack's maps, whatever the Texture pack setting; its normal and roughness then go the pack maps' way (the
+        // relight of the baked light, the sun's highlight)
+        let m = cliff_texel(uv, duv_x, duv_y, cliff_w);
+        t = vec4<f32>(m.colour, 1.0);
+        pr = m.nr;
+        nn = map_normal(pr, n, dp_x, dp_y, duv_x, duv_y);
+        packed_n = true;
+    } else if (flag(4096u)) {
         let pack = pack_ids(i.layer);
         if (pack.x >= 0) {
             if (clamps) {
@@ -1746,6 +3914,15 @@ fn fs_remaster(i: VsOut) -> @location(0) vec4<f32> {
             nn = map_normal(pr, n, dp_x, dp_y, duv_x, duv_y);
             packed_n = true;
         }
+        // REMASTER #663 the night glow map, on the world at a night version (or in the `night` debug view)
+        let em = pack_emit(i.layer);
+        if (em >= 0 && !lit && (night_on() || u32(g.spot_n.y + 0.5) == 13u)) {
+            if (clamps) {
+                glow = textureSampleGrad(tex_glow, samp_hq_clamp, uv, em, duv_x, duv_y).rgb;
+            } else {
+                glow = textureSampleGrad(tex_glow, samp_hq, uv, em, duv_x, duv_y).rgb;
+            }
+        }
     }
     // colour key: sharpened to about one pixel of coverage ramp
     let key = clamp((t.a - 0.5) / max(fwidth(t.a), 1e-4) + 0.5, 0.0, 1.0);
@@ -1753,27 +3930,133 @@ fn fs_remaster(i: VsOut) -> @location(0) vec4<f32> {
     if (textured && (select(t.a < 0.5, key <= 0.0, ALPHA_TO_COVERAGE))) {
         discard;
     }
+    // REMASTER see-through glass (#694 phase 2): the opaque pass leaves the hole texels out (what lies behind them stays in
+    // the colour, for the scene copy); the see-through pass (`glass_see_pass`) draws those alone
+    if (glass_hole(i.env, select(0.0, glass_pane_w(pr.a), packed_n)) != glass_see_pass) {
+        discard;
+    }
     var c = i.color.rgb;
+    // REMASTER light split (#444 phase 2, lightsplit.rs, 09-remaster 9.48) [design choice]: the baked world light by source, each
+    // share times its gain, before the dynamic terms (`split_on` / `split_k`); in a storm (#444 phase 3 stage B) the clouds
+    // on the sun share and the lightning on the ambient share too (`storm_on`, `split_storm_k`)
+    let storm = !lit && storm_on(i.split_sun);
+    var storm_sun = 1.0;
+    if (storm) {
+        storm_sun = storm_cloud(i.wpos);
+        var flash = vec3<f32>(0.0);
+        if (g.gain.w > 0.0 && (i.env < 1.5 || (i.env > 7.5 && i.env < 8.5) || (i.env > 10.5 && i.env < 11.5))) {
+            // REMASTER shelter (#641): as much as the face sees of the sky, so a tunnel does not flash
+            flash = storm_flash(n0, local_sky(i.wpos + n0 * 0.5, n0));
+        }
+        c = c * split_storm_k(i.split_sun.rgb, i.split_lamp.rgb, i.wpos, storm_sun, flash);
+    } else if (!lit && split_on(i.split_sun)) {
+        c = c * split_k(i.split_sun.rgb, i.split_lamp.rgb);
+    }
+    // REMASTER street-lamp pools (#444 phase 4 stage C): near the camera the lamps' share of the baked light per pixel
+    // (`pool_share`), at the lamps' gain as the split step left it; the car's lamp shadow below takes this share
+    var flp = i.split_lamp.rgb;
+    if (!lit && i.split_sun.a > 0.0 && g.pool_n.x > 0.5) {
+        flp = pool_share(i.split_sun, i.split_lamp, i.wpos, world_light_normal(i.snormal.xyz, n0, nn, packed_n));
+        c = max(c + i.color.rgb * ((flp - i.split_lamp.rgb) * g.split.z), vec3<f32>(0.0));
+    }
+    // REMASTER night versions (#444 phase 5): the night's tint on what is not lamp light, and the glow of textures painted lit
+    if (!lit && night_on()) {
+        if (i.split_sun.a > 0.0) {
+            c = night_tint(c, i.color.rgb * flp * g.split.z, i.split_sun.a);
+        }
+        if (i.snormal.w > 0.1) {
+            c = mix(c, vec3<f32>(NIGHT_LIT), g.night.w);
+        }
+    }
     // REMASTER car shadows: lit objects and the world look up the sun's depth map (flag 128)
     var vis = 1.0;
-    if (flag(128u)) {
-        if (lit) {
-            // the map's texel in metres: `shadow_matrix` sets depth = 2 r + 16, p.y = 1 / size
-            let texel = (sh_u.p.x - 16.0) * sh_u.p.y;
-            let ndl = clamp(dot(n0, g.sun_dir.xyz), 0.0, 1.0);
-            let lift = max(texel * SHADOW_NORMAL_TEXELS * (1.0 - ndl), SHADOW_LIFT_MIN);
-            let bias = max(texel * SHADOW_DEPTH_TEXELS, SHADOW_LIFT_MIN) / sh_u.p.x;
-            vis = shadow_vis(i.wpos + n0 * lift, bias);
-        } else {
-            vis = shadow_vis(i.wpos, sh_u.p.z);
+    // REMASTER ray tracing (#625 phase 4): or trace the sun (`rt_sun_vis`; set only with flag 128 in its sun mode)
+    let rt_sh = rt_shadow_on();
+    if (rt_sh) {
+        vis = rt_sun_vis(i.wpos, face_n, select(select(RT_CAR | RT_PROP, RT_CAR, cascade_on()), RT_ALL, lit), i.clip.xy, rt_cone.x, select(RT_SUN_RAYS_WORLD, select(1u, RT_SUN_RAYS, g.car_fx.z > 0.5), lit));
+    } else if (flag(128u)) {
+        // REMASTER world sun shadows (#444 phase 6 stage B): near the camera the cars' cascade layers, the map only for
+        // the weight left past them
+        var cc = vec2<f32>(0.0, 1.0);
+        if (cascade_cars()) {
+            cc = car_cascade(i.wpos, n0, lit);
+        }
+        if (cc.y > 0.0) {
+            if (lit) {
+                // the map's texel in metres: `shadow_matrix` sets depth = 2 r + 16, p.y = 1 / size
+                let texel = (sh_u.p.x - 16.0) * sh_u.p.y;
+                let ndl = clamp(dot(n0, g.sun_dir.xyz), 0.0, 1.0);
+                let lift = max(texel * SHADOW_NORMAL_TEXELS * (1.0 - ndl), SHADOW_LIFT_MIN);
+                let bias = max(texel * SHADOW_DEPTH_TEXELS, SHADOW_LIFT_MIN) / sh_u.p.x;
+                vis = shadow_vis(i.wpos + n0 * lift, bias);
+            } else {
+                vis = shadow_vis(i.wpos, sh_u.p.z);
+            }
+        }
+        if (cascade_cars()) {
+            vis = cc.x + cc.y * vis;
         }
         if (lit && sh_u.p.w > 0.0) {
             vis = 1.0;
         }
     }
-    // REMASTER local light: the world's shade on lit objects (#192)
-    if (lit) {
-        vis = vis * local_sun(i.wpos);
+    // REMASTER world sun shadows (#444 phase 6): the world's shade from the cascades (the world: with its facing term);
+    // `cover` 0 = past them
+    var vis_w = 1.0;
+    var cover = 0.0;
+    // (#444 phase 7 stage D: the cascades' shade as it is, under cover too, for the scenery's day sun)
+    var sun_w = 1.0;
+    if (cascade_on()) {
+        // (the world is two-sided: a face seen from its back is lit on the side the eye is on)
+        let back = !lit && dot(n0, vd) < 0.0;
+        let nv = select(n0, -n0, back);
+        let ns = select(select(world_light_normal(i.snormal.xyz, n0, nn, packed_n), n0, lit), -world_light_normal(i.snormal.xyz, n0, nn, packed_n), back);
+        let cv = cascade_vis(i.wpos, nv, select(cascade_facing(ns), 1.0, lit), !lit);
+        vis_w = cv.x;
+        cover = cv.y;
+        sun_w = cv.x;
+        // under cover (a tunnel, a roof: the probes' open sky above) the baked world keeps its light, as the shelter
+        // keeps the car shadow off it (#641, #652): the 1998 light lit a tunnel as if it were open. Looked up one probe
+        // step off the face, so a ceiling or a wall does not read the open probes beyond it
+        if (!lit) {
+            vis_w = mix(1.0, vis_w, gate.x);
+        }
+    }
+    // REMASTER local light: the world's shade on lit objects (#192); within the cascades theirs (with the RT shadows the ray
+    // above holds the world)
+    if (lit && !rt_sh) {
+        if (cascade_on()) {
+            vis = vis * vis_w * mix(local_sun(i.wpos), 1.0, cover);
+        } else {
+            vis = vis * local_sun(i.wpos);
+        }
+    }
+    // REMASTER shelter (#641, #652): no car shadow on the baked world where the world hides the sun (a tunnel, under a
+    // bridge, a cliff's or a building's shade) [design choice]: the baked road keeps its light, but a car's shadow
+    // laid over a shaded stretch (sun share 0) would be the only shadow there, so the probes' sun share scales it. #641
+    // kept it in open-sky shade (a cliff, a grandstand), which made it vanish at one spot and stay at the next; not in
+    // the overhead mode of the dark tracks, whose map is the lamps'
+    if (!lit && flag(128u) && sh_u.p.w <= 0.0 && probe_on()) {
+        let keep = local_sun_raw(i.wpos + n0 * 0.5);
+        if (keep < 1.0) {
+            vis = mix(1.0, vis, keep);
+        }
+    }
+    // REMASTER Dynamic sky (#439 phase 3): the clouds' shadow, on lit objects and (gently) on the baked world, there
+    // as a sun shadow (not in the overhead mode of the dark tracks: its map and darkness are the lamps', below)
+    // (#690: `cloud_v` the clouds' part of the world's `vis`, which the blur keeps)
+    var cloud_v = 1.0;
+    if (cloud_on()) {
+        if (lit) {
+            vis = vis * cloud_lit(i.wpos);
+        } else if (!storm && cascade_on()) {
+            // (#444 phase 6 stage B: within the cascades a sun shadow like any other)
+            cloud_v = cloud_cascade(i.wpos);
+            vis = vis * cloud_v;
+        } else if (!storm && (!flag(128u) || sh_u.p.w <= 0.0)) {
+            cloud_v = cloud_world(i.wpos);
+            vis = vis * cloud_v;
+        }
     }
     // REMASTER: the MYW point lights per pixel
     var ml = vec3<f32>(0.0);
@@ -1781,20 +4064,108 @@ fn fs_remaster(i: VsOut) -> @location(0) vec4<f32> {
         ml = myw_light_pp(nn, i.wpos, vd);
     }
     let sign = i.env > 7.5 && i.env < 8.5;
-    if (lit && (i.env < 1.5 || sign) && pixel_light) {
+    // REMASTER glass curtain walls (#626): lit as the world (the dynamic lights reach their frames), drawn below
+    let glass = i.env > 10.5 && i.env < 11.5;
+    if (lit && (i.env < 1.5 || sign || glass) && pixel_light) {
         c = cap(i.albedo * object_light_pp(nn, vd, vis, ml, amb));
     }
-    if (!lit && flag(128u)) {
+    // (#444 phase 7 stage D: the car shadows and the clouds, for the scenery's day sun; not the overhead mode's lamp shadow)
+    let car_vis = select(vis, 1.0, flag(128u) && sh_u.p.w > 0.0);
+    // REMASTER velocity blur (#690): the colour as it would be without the car shadows, through the steps below that are not a
+    // plain multiply (the night tracks' day light)
+    var c_free = c;
+    if (!lit && (flag(128u) || cascade_on())) {
         // baked world: darken by the sun's strength (before the dynamic lights are added:
         // the sun's shadow does not dim a headlight pool)
         let luma = vec3<f32>(0.3, 0.59, 0.11);
         let sun = dot(g.sun.rgb, luma);
         let share = sun / (sun + dot(g.ambient.rgb, luma) + 1e-3);
-        let dark = select(min(share * SHADOW_SHARE_GAIN, SHADOW_WORLD), OVERHEAD_WORLD, sh_u.p.w > 0.0);
+        let overhead = flag(128u) && sh_u.p.w > 0.0;
+        var dark = select(min(share * SHADOW_SHARE_GAIN, SHADOW_WORLD), OVERHEAD_WORLD * (1.0 - g.day.w), overhead);
+        // REMASTER storm light (#444 phase 3 stage B): the sun mode's car shadow fades with the overcast and where the
+        // clouds already take the sun
+        if (storm && !overhead) {
+            dark = dark * (g.storm.y * storm_sun);
+        }
+        // REMASTER world sun shadows (#444 phase 6): the world's shade joins the car shadow, one strength for both
+        if (cascade_on()) {
+            dark = sun_shadow_dark(dark, i.split_sun);
+            vis = vis * vis_w;
+        }
+        // REMASTER time of day, night tracks by day (#444 phase 7 stage D): the city's light from above goes out by day, its
+        // shadows with it; the day's sun brings its own (`day_light`)
+        if (day_world_on()) {
+            dark = dark * (1.0 - g.day_sun.w);
+        }
+        // REMASTER velocity blur (#690): the same darkening without the cars' part (the clouds and the world's shade stay)
+        let free = 1.0 - (1.0 - cloud_v * vis_w) * dark;
+        c_free = c * free;
         c = c * (1.0 - (1.0 - vis) * dark);
+        px_shade = (1.0 - (1.0 - vis) * dark) / max(free, 1e-3);
     }
-    if (!lit && flag(512u) && g.lamp_n.x > 0.5 && dot(i.wnormal, i.wnormal) > 1e-6) {
-        c = c * lamp_world_shadow(i.wpos, n0);
+    if (!lit && !storm && cloud_on() && select(!cascade_on(), sh_u.p.w > 0.0, flag(128u))) {
+        // the clouds' shadow alone: the car shadows off, or in the overhead mode
+        let k = cloud_world_dark(cloud_world(i.wpos));
+        c = c * k;
+        c_free = c_free * k;
+    }
+    // REMASTER time of day, night tracks by day (#444 phase 7 stage D, `day_world_on`): the scenery's day sun and sky, on the
+    // smoothed normal turned to the eye's side (the world is two-sided); the sun past the car shadows, the cascades and,
+    // past them, the probes; then a lit window dims to glass (`day_glass`: a texture painted lit, a self-lit corner)
+    if (!lit && day_world_on()) {
+        if (i.split_sun.a > 0.0) {
+            let dn = select(world_light_normal(i.snormal.xyz, n0, nn, packed_n), -world_light_normal(i.snormal.xyz, n0, nn, packed_n), dot(n0, vd) < 0.0);
+            // (`car_vis` holds the clouds' shadow too)
+            let probe = mix(local_sun_raw(i.wpos + dn * 0.5), 1.0, cover);
+            let shade = car_vis * sun_w * probe;
+            let k = 1.0 / i.split_sun.a;
+            let light = day_light(i.wpos, dn, shade) * min(i.split_sun.a, 1.0);
+            var tint = day_tint(i.color.rgb, i.split_sun.rgb * k, i.split_lamp.rgb * k);
+            // (#444 phase 8: the baked hue out, `day_neutral`; 0 on every track but the tuned ones)
+            if (g.day_sky.z > 0.0) {
+                let cn = day_neutral(c);
+                c_free = c_free * (cn / max(c, vec3<f32>(1e-5)));
+                c = cn;
+                tint = mix(tint, vec3<f32>(1.0), g.day_sky.z);
+            }
+            c = cap(world_lit(c, tint, light));
+            // REMASTER velocity blur (#690): the same without the car shadows (`day_light` is linear in its shade: the sun's
+            // part at the car-free shade, the clouds kept)
+            let shade_free = select(cloud_v, 1.0, flag(128u) && sh_u.p.w > 0.0) * sun_w * probe;
+            let light_free = light + g.day_sun.rgb * (max(dot(dn, g.sun_dir.xyz), 0.0) * (shade_free - shade) * min(i.split_sun.a, 1.0));
+            c_free = cap(world_lit(c_free, tint, light_free));
+            px_shade = shade_ratio(c, c_free);
+        }
+        // (a self-lit corner: no shares and its colour at 250 or more, lightsplit.rs `selflit`; a world draw has its normal)
+        if (dot(i.snormal.xyz, i.snormal.xyz) > 0.25) {
+            let self_lit = (1.0 - clamp(i.split_sun.a, 0.0, 1.0)) * step(0.5, min(i.color.r, min(i.color.g, i.color.b)));
+            // (#745: the spare byte is 127 on a window, 32 on a lamp head, which goes dark by day: `g.day_sky.w`)
+            let lamp = select(0.0, 1.0, i.snormal.w > 0.1 && i.snormal.w < 0.6);
+            c = c * day_glass(max(select(0.0, 1.0, i.snormal.w > 0.1), self_lit), lamp);
+        }
+    }
+    // REMASTER local lights (#444 phase 4): a world fragment with shares takes the dynamic lights in linear light (`world_lit`)
+    let wl = !lit && wl_on(i.split_sun);
+    // REMASTER ray tracing (#625 phase 5): the lamps' and car lights' shadows on the world and the scene objects traced
+    // (`RtRx`), against the cars (each ray only near one, `rt_cars_on`). The car bodies keep the atlas: traced against
+    // everything they cost 2.4-6.4 ms at 1440p in a NeoCity night pack [O], the world's rays 1.4-2 ms; a scene object
+    // against everything cost 8 ms there (the fronts fill the screen).
+    var rx = rt_rx_off();
+    let rt_spots = rt_light_on();
+    let rt_lamps_on = rt_lamp_on();
+    // (a car or wheel draw: `myw_n.y` 1; the scene objects' batch is 2)
+    let car_draw = lit && g.myw_n.y > 0.5 && g.myw_n.y < 1.5;
+    if ((rt_spots || rt_lamps_on) && !car_draw) {
+        rx = RtRx(face_n, rt_cone.x, i.clip.xy, RT_CAR, select(0u, RX_SPOT, rt_spots) | select(0u, RX_LAMP, rt_lamps_on));
+    }
+    if (!lit && (flag(512u) || rt_lamps_on) && g.lamp_n.x > 0.5 && dot(i.wnormal, i.wnormal) > 1e-6) {
+        if (wl) {
+            // a car's shadow takes the lamps' part of the light, as the gains left it (the bake's lamp share; its luma, so
+            // the shadow keeps the hue: RedRock's red lamp share left a green shadow, stage B)
+            c = max(c - i.color.rgb * (lamp_luma(flp) * g.split.z * g.wlight.z * lamp_world_block(i.wpos, n0, rx)), vec3<f32>(0.0));
+        } else {
+            c = c * lamp_world_shadow(i.wpos, n0, rx);
+        }
     }
     // REMASTER texture pack: the baked world light stays; the normal map moves it by the ratio of
     // the sun on the mapped normal to the sun on the face (ambient kept), within a clamp
@@ -1806,38 +4177,94 @@ fn fs_remaster(i: VsOut) -> @location(0) vec4<f32> {
         c = c * clamp(ratio, PACK_RELIGHT_MIN, PACK_RELIGHT_MAX);
     }
     var dl = vec3<f32>(0.0);
+    // REMASTER local lights (#444 phase 4): with `wl` the lights in linear light on the smoothed normal (`wlin`)
+    var wlin = vec3<f32>(0.0);
+    var nw = n0;
+    if (wl) {
+        nw = world_light_normal(i.snormal.xyz, n0, nn, packed_n);
+    }
     // shadows and skid marks have no normal and stay as they are
     if (g.env.z + g.spot_n.x + g.lamp_n.x > 0.5 && dot(i.wnormal, i.wnormal) > 1e-6) {
-        let nd = select(n0, nn, packed_n);
-        dl = dynamic_light(i.wpos, nd);
-        if (lit) {
-            dl += lamp_light(i.wpos, nd);
-        }
-        if (i.env < 1.5 || sign) {
-            c = cap(c + dl * i.albedo);
+        if (wl) {
+            wlin = dynamic_light_lin(i.wpos, nw, rx);
+        } else {
+            let nd = select(n0, nn, packed_n);
+            dl = dynamic_light(i.wpos, nd, rx);
+            if (lit) {
+                dl += lamp_light(i.wpos, nd, rx);
+            } else {
+                // REMASTER planted lamp posts (#673)
+                dl += lamp_world_light(i.wpos, nd, rx);
+            }
+            if (i.env < 1.5 || sign || glass) {
+                c = cap(c + dl * i.albedo);
+            }
         }
     }
     // REMASTER + flashlight (motorview only): the torch cone, before the texture multiplies
     if (g.flash_col.w > 0.0) {
-        let fl = flashlight(i.wpos, select(n0, nn, packed_n));
-        dl += fl;
-        if (i.env < 1.5 || sign) {
-            c = cap(c + fl * i.albedo);
+        if (wl) {
+            wlin += lin(flashlight(i.wpos, nw));
+        } else {
+            let fl = flashlight(i.wpos, select(n0, nn, packed_n));
+            dl += fl;
+            if (i.env < 1.5 || sign || glass) {
+                c = cap(c + fl * i.albedo);
+            }
         }
+    }
+    if (wl && (i.env < 1.5 || sign || glass) && any(wlin > vec3<f32>(0.0))) {
+        c = cap(world_lit(c, world_tint(i.color.rgb), wlin));
+    }
+    // REMASTER rain lightning (#201 phase 7): the flash lights the baked world from above (cars and props have it in their
+    // ambient, `sky_ambient`)
+    // (a world fragment with shares has it in its ambient share: `split_storm_k`)
+    if (!lit && !storm && g.gain.w > 0.0 && (i.env < 1.5 || sign || glass)) {
+        // REMASTER shelter (#641): as much as the face sees of the sky, so a tunnel does not flash
+        c = cap(c + STORM_TINT * (STORM_WORLD * g.gain.w * (0.5 + 0.5 * n0.y) * local_sky(i.wpos + n0 * 0.5, n0)) * i.albedo);
     }
     // the paint models below add the point lights to their dynamic light
     dl += ml;
     // CHEAT tribute to tron (#320): the Neon grid from the lit, untextured colour
     if (flag(TRON_FLAG)) {
+        px_shade = 1.0;
         return vec4<f32>(out_rgb(neon_shade(i, c, bary_w, n, vd)), select(1.0, key, ALPHA_TO_COVERAGE && textured));
     }
     if (debug_on(i)) {
+        px_shade = 1.0;
         var dbg = debug_view(i, t.rgb, c);
         if (u32(g.spot_n.y + 0.5) == 6u) {
             dbg = lamp_shadow_debug(i);
         }
+        if (u32(g.spot_n.y + 0.5) == 14u) {
+            dbg = cascade_debug(i);
+        }
+        if (u32(g.spot_n.y + 0.5) == 15u) {
+            dbg = gate_debug(i, t.rgb);
+        }
+        // (#691, case 16) the lift a world pixel takes, per channel; blue where the unshade step opened the cover gate;
+        // grey without the cascades or on lit objects
+        if (u32(g.spot_n.y + 0.5) == 16u) {
+            dbg = select(un_wv + vec3<f32>(0.0, 0.0, 0.5 * (gate.x - gate.y)), vec3<f32>(0.25), lit || !cascade_on());
+        }
+        // (#691 round 3, case 17) the world after the unshade step: its corner colour times the texel, without the gains and
+        // the sun's shade; what is dark here is 1998 shade still in the bake. Lit objects grey
+        if (u32(g.spot_n.y + 0.5) == 17u) {
+            dbg = select(i.color.rgb * select(vec3<f32>(1.0), t.rgb, textured), vec3<f32>(0.25), lit);
+        }
+        // #663 the night glow maps over what glows as a whole
+        if (u32(g.spot_n.y + 0.5) == 13u) {
+            dbg = max(dbg, glow);
+        }
+        // REMASTER ray tracing (#625, cases 18 rt-match, 19 rt-dist, 20 rt-inst): the traced scene along the eye's ray
+        // through this pixel (rt.wgsl `rt_debug`; rt_stub.wgsl's flat colour in a pipeline that does not trace)
+        if (u32(g.spot_n.y + 0.5) >= 18u && u32(g.spot_n.y + 0.5) <= 20u) {
+            dbg = rt_debug(i, u32(g.spot_n.y + 0.5) - 18u);
+        }
         return vec4<f32>(out_rgb(dbg), select(1.0, key, ALPHA_TO_COVERAGE && textured));
     }
+    // (the baked light before the texel, for the glass's frames and panes)
+    let c_lit = c;
     if (textured) {
         c = c * t.rgb;
     }
@@ -1845,15 +4272,63 @@ fn fs_remaster(i: VsOut) -> @location(0) vec4<f32> {
     // REMASTER reflective signs (09-remaster 9.14): retro-reflection of the headlights plus a
     // faint sheen of the surroundings, added after the surface limit so it reaches the bloom
     var retro = vec3<f32>(0.0);
-    if (sign) {
+    // the pack's sun highlight below: the plain world (env 0), the frames of frameless glass (#694)
+    var spec_k = select(0.0, 1.0, i.env < 0.5);
+    if (glass) {
+        // REMASTER glass curtain walls (#626, procgen/glass.rs) [design choice]: each cell of the style's grid takes one
+        // pane of the atlas (a hash per cell) for its tint; the frame band, `Frame` times the atlas's, is drawn (#747:
+        // straight, flat, one pixel of edge). Frames: the atlas's mean frame colour under the baked light. Panes: the
+        // original's colour at the pane's centre, darkened and tinted, with the atlas's pane-to-pane variation, under
+        // a Schlick reflection (F0 = `Reflect`) of this frame's env cube (Enhanced car shading), else the dome, else
+        // the sky colours, on a normal tilted per pane by `Bow`; a sharp sun glint added after the surface limit
+        var gp = glass_pane(i.wpos, i.env, i.layer, uv, duv_x, duv_y, dp_x, dp_y, face_n, clamps, vd);
+        // REMASTER ray tracing (#625 phase 3): the pane mirrors the traced scene along its bowed normal; where the ray
+        // misses, `glass_env` (the cube within the style's reach, the sky past it). The screen-space pass is not drawn
+        // then (render.rs `rt_reflects`); the see-through panes trace here too, in their pass (#739, `rt_see_pipes`)
+        if (flag(RT_REFL_FLAG)) {
+            gp.sky = rt_env(i.wpos, face_n, reflect(-vd, gp.gn), rt_cone, gp.sky);
+        }
+        let gn = gp.gn;
+        let pane_w = gp.pane_w;
+        // REMASTER frameless glass (#694): the frames are the textured world as drawn without glass (exactly so where
+        // pane_w is 0, the pack's highlight too); the panes the darkened, tinted texel under the reflection
+        let gi = u32(clamp(round((i.env - 11.0) * 64.0), 0.0, 15.0));
+        if (g.glass[3u * gi + 2u].y > 0.5) {
+            spec_k = 1.0 - pane_w;
+            if (pane_w > 0.0) {
+                // REMASTER see-through (#694 phase 2, `fs_glass_see`): the pane's body gives way to the scene behind it by
+                // `GlassSee`, under the same reflection; nothing at the hole's rim (pane_w 0.5), so the pane meets the
+                // opaque band around it without a step
+                var see_w = 0.0;
+                if (glass_see_pass) {
+                    see_w = g.glass[3u * gi + 2u].z * clamp(pane_w * 2.0 - 1.0, 0.0, 1.0);
+                    px_see = gp.tint * (see_w * (1.0 - gp.fr) * pane_w);
+                    px_pane = gp;
+                }
+                c = glass_colour(c, c_lit, gp, true, see_w);
+                let hv = normalize(g.sun_dir.xyz + vd);
+                let glint = select(0.0, pow(max(dot(gn, hv), 0.0), GLASS_SHINE) * g.sun.w * GLASS_SPEC * vis * pane_w, dot(gn, g.sun_dir.xyz) > 0.0);
+                retro = glint * g.sun.rgb;
+            }
+        } else {
+        c = glass_colour(c, c_lit, gp, false, 0.0);
+        let hv = normalize(g.sun_dir.xyz + vd);
+        let glint = select(0.0, pow(max(dot(gn, hv), 0.0), GLASS_SHINE) * g.sun.w * GLASS_SPEC * vis * pane_w, dot(gn, g.sun_dir.xyz) > 0.0);
+        retro = glint * g.sun.rgb;
+        }
+    } else if (sign) {
         if (flag(256u)) {
             let r = reflect(-vd, n);
             var sheen = mix(g.sky_bottom.rgb, g.sky_top.rgb, clamp(r.y * 2.0, 0.0, 1.0));
             if (g.env.x > 1.5) {
                 sheen = env_gamma(textureSampleLevel(env_cube, samp, r, 0.0).rgb);
             }
+            // REMASTER ray tracing (#625 phase 3): the traced scene and the lamps in the sheen
+            if (flag(RT_REFL_FLAG)) {
+                sheen = rt_env(i.wpos, face_n, r, rt_cone, sheen);
+            }
             let fr = RETRO_F0 + (1.0 - RETRO_F0) * pow(1.0 - ndv, 5.0);
-            retro = sheen * fr * RETRO_SHEEN + retro_light(i.wpos, n, vd) * t.rgb;
+            retro = sheen * fr * RETRO_SHEEN + retro_light(i.wpos, n, vd, rx) * t.rgb;
         }
     } else if (i.env > 8.5) {
         // env-mapped scene object (scene.rs `PROP_ENV`): the Classic picture's role (the surface is
@@ -1861,7 +4336,12 @@ fn fs_remaster(i: VsOut) -> @location(0) vec4<f32> {
         // env cube; the picture stays as a floor so a dark night does not blank them
         var refl = e.rgb;
         if (g.env.x > 1.5) {
-            refl = PROP_ENV_BASE * e.rgb + PROP_ENV_GAIN * env_gamma(cube_soft(reflect(-vd, n), PROP_ENV_SPREAD));
+            var around = env_gamma(cube_soft(reflect(-vd, n), PROP_ENV_SPREAD));
+            // REMASTER ray tracing (#625 phase 3): the traced scene in the cube's place (one sharp ray)
+            if (flag(RT_REFL_FLAG)) {
+                around = rt_env(i.wpos, face_n, reflect(-vd, n), rt_cone, around);
+            }
+            refl = PROP_ENV_BASE * e.rgb + PROP_ENV_GAIN * around;
             // the sun's glint and the point lights on the face
             let nl = dot(n, g.sun_dir.xyz);
             let hv = normalize(g.sun_dir.xyz + vd);
@@ -1899,6 +4379,10 @@ fn fs_remaster(i: VsOut) -> @location(0) vec4<f32> {
         } else if (g.env.x > 0.5) {
             env = e.rgb;
         }
+        // REMASTER ray tracing (#625 phase 3): the lacquer mirrors the traced scene
+        if (flag(RT_REFL_FLAG)) {
+            env = rt_env(i.wpos, face_n, reflect(-vd, n), rt_cone, env);
+        }
         let fr = CARBON_F0 + (1.0 - CARBON_F0) * pow(1.0 - ndv, 5.0);
         let coat = select(0.0, pow(max(dot(n, hv), 0.0), CARBON_COAT_SHINE) * g.sun.w * CARBON_COAT_SPEC * vis, dot(n, g.sun_dir.xyz) > 0.0);
         c = cap(mix(base + fibre * g.sun.rgb * t.rgb * 2.0, env, fr) + coat * g.sun.rgb);
@@ -1923,6 +4407,11 @@ fn fs_remaster(i: VsOut) -> @location(0) vec4<f32> {
         } else if (g.env.x > 0.5) {
             env = e.rgb;
             env_soft = env;
+        }
+        // REMASTER ray tracing (#625 phase 2): the traced scene where the mirrored ray hits it (`rt_env`); the
+        // flakes' softened picture stays the cube's
+        if (flag(RT_REFL_FLAG)) {
+            env = rt_env(i.wpos, face_n, r, rt_cone, env);
         }
         let nl = max(dot(n, g.sun_dir.xyz), 0.0) * vis;
         let light = cap(max(amb + nl * g.sun.rgb + dl, vec3<f32>(0.0)));
@@ -1950,6 +4439,10 @@ fn fs_remaster(i: VsOut) -> @location(0) vec4<f32> {
         } else if (g.env.x > 0.5) {
             env = e.rgb;
         }
+        // REMASTER ray tracing (#625 phase 3): the traced scene in the cube's place (one sharp ray)
+        if (flag(RT_REFL_FLAG)) {
+            env = rt_env(i.wpos, face_n, reflect(-vd, n), rt_cone, env);
+        }
         env = mix(env, vec3<f32>(dot(env, vec3<f32>(0.3, 0.59, 0.11))), METAL_GREY);
         let hue = i.albedo / max(max(i.albedo.r, max(i.albedo.g, i.albedo.b)), 1e-3);
         let f0 = METAL_F0 * hue;
@@ -1964,23 +4457,34 @@ fn fs_remaster(i: VsOut) -> @location(0) vec4<f32> {
         let fr = select(0.0, GLOSS_F0 + (1.0 - GLOSS_F0) * pow(1.0 - ndv, 5.0), flag(4u));
         c = cap(mix(c * (0.4 + 1.1 * e.rgb), e.rgb, fr));
     }
+    // REMASTER rain (#201 phase 5): wet paint and mud on a car's body and rims (`car_weather`); lamps (4), carbon (6) and
+    // tyres (7) stay as they are
+    if (lit && g.car_fx.z > 0.5 && g.car_fx.x + g.car_fx.y > 0.0 && i.env < 5.5 && (i.env < 3.5 || i.env > 4.5)) {
+        let wnl = max(dot(n, g.sun_dir.xyz), 0.0) * vis;
+        c = cap(car_weather(c, n, vd, i.wpos, dp_x, dp_y, cap(max(amb + wnl * g.sun.rgb + dl, vec3<f32>(0.0))), e.rgb, vis));
+    }
     // REMASTER texture pack: the sun's highlight on the smoother patches of a roughness map (plain
     // asphalt, r about 1, gets none)
-    if (packed_n && i.env < 0.5 && pr.a < 0.95 && dot(nn, g.sun_dir.xyz) > 0.0) {
+    if (packed_n && spec_k > 0.0 && pr.a < 0.95 && dot(nn, g.sun_dir.xyz) > 0.0) {
         let rough = max(pr.a, 0.05);
         let shine = 2.0 / (rough * rough) - 2.0;
         let hv = normalize(g.sun_dir.xyz + vd);
         let fade = 1.0 - smoothstep(0.6, 0.95, rough);
-        let sp = pow(max(dot(nn, hv), 0.0), shine) * (shine + 8.0) / 64.0 * g.sun.w * PACK_SPEC * vis * fade;
+        let sp = pow(max(dot(nn, hv), 0.0), shine) * (shine + 8.0) / 64.0 * g.sun.w * PACK_SPEC * vis * fade * spec_k;
         c = cap(c + sp * g.sun.rgb);
     }
     var a = select(i.color.a, select(1.0, key, textured), ALPHA_TO_COVERAGE);
-    if (linear() && !ALPHA_TO_COVERAGE) {
+    if (linear() && !ALPHA_TO_COVERAGE && !WHEEL_DISC) {
         // blended (shadows, skid marks): 1 - (1 - a)^2.2 darkens in linear light as much as
         // a darkens a black blend in gamma space
         a = 1.0 - pow(1.0 - a, GAMMA);
     }
-    let fog = select(i.fog, fog_at(i.wpos), flag(2u));
+    // REMASTER #663 night versions: a pack texture's night glow map, the window's own light at the night's excess (after the
+    // shading, so no shadow or reflection dims it; under the fog)
+    if (night_on()) {
+        c = c + glow * (g.night.w * NIGHT_EMIT);
+    }
+    let fog = select(i.rel.w, fog_at(i.wpos), flag(2u));
     // the fog is mixed in gamma space, like the original, so the tracks keep their haze
     return vec4<f32>(out_rgb(fog_mix(surface_limit(c) + retro, i.wpos, fog)), a);
 }
@@ -2093,7 +4597,19 @@ fn fs_skid(i: SkidOut) -> @location(0) vec4<f32> {
     let uneven = mix(1.0 - SKID_NOISE, 1.0, skid_noise(i.wpos.xz * 1.3));
     var a = saturate(i.color.a) * edge * pattern * uneven * SKID_ALPHA;
     // earth colours take the ground's light [APPROX: ambient plus the sun on level ground]
-    let light = clamp(g.ambient.rgb + g.sun.rgb * max(g.sun_dir.y, 0.0), vec3<f32>(0.0), vec3<f32>(1.0));
+    var light = clamp(g.ambient.rgb + g.sun.rgb * max(g.sun_dir.y, 0.0), vec3<f32>(0.0), vec3<f32>(1.0));
+    if (cascade_on()) {
+        // REMASTER world sun shadows (#444 phase 6 stage B): the world's shade and the clouds as on the road under the mark
+        // (level ground, no facing term; no light lost under cover, `cascade_open`)
+        let up = vec3<f32>(0.0, 1.0, 0.0);
+        var sun_k = mix(1.0, cascade_vis(i.wpos, up, 1.0, false).x, cascade_open(i.wpos, up));
+        if (cloud_on()) {
+            sun_k = sun_k * cloud_cascade(i.wpos);
+        }
+        light = clamp(g.ambient.rgb + g.sun.rgb * (max(g.sun_dir.y, 0.0) * sun_k), vec3<f32>(0.0), vec3<f32>(1.0));
+    } else if (cloud_on()) {
+        light = clamp(g.ambient.rgb + g.sun.rgb * (max(g.sun_dir.y, 0.0) * cloud_world(i.wpos)), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
     let c = select(min(i.color.rgb * light * g.gain.rgb, vec3<f32>(1.0)), i.color.rgb, rubber);
     if (linear()) {
         // as fs_remaster's blended draws: 1 - (1 - a)^2.2 darkens in linear light as much as a
@@ -2212,6 +4728,11 @@ fn flare_shape(q: vec2<f32>, kind: i32) -> vec3<f32> {
 // REMASTER: halos with a computed shape (flag 16) instead of the 32-colour sprites; the
 // texture's tint comes in the normal (render.rs halo_quads). Lens flares and additive
 // particles share the pass and have no tint: they keep their textures, as in fs_halo.
+// the bolt's profile across its quad (-1..1): the core's and the glow's falloff, and the glow's share
+const BOLT_CORE: f32 = 30.0;
+const BOLT_SPREAD: f32 = 4.0;
+const BOLT_GLOW: f32 = 0.3;
+
 @fragment
 fn fs_halo_remaster(i: VsOut) -> @location(0) vec4<f32> {
     let t = textureSample(tex, samp, i.uv, max(i32(i.layer + 0.5), 0));
@@ -2221,6 +4742,13 @@ fn fs_halo_remaster(i: VsOut) -> @location(0) vec4<f32> {
         // REMASTER computed lens flare element, kind = -alpha - 1 (render.rs FLARES_PROC)
         let tint = i.wnormal * i.color.rgb;
         return vec4<f32>(tint * flare_shape(i.uv * 2.0 - 1.0, i32(-i.color.a - 0.5)), 1.0);
+    }
+    if (i.color.a > 4.5 && i.color.a < 5.5) {
+        // REMASTER lightning bolt (#201 phase 7, render.rs `bolt_quads`, alpha 5): a white-hot core across the channel in a
+        // soft glow; the colour carries the bolt's brightness (hot over the bloom threshold in HDR)
+        let q = i.uv.y * 2.0 - 1.0;
+        let shape = exp(-q * q * BOLT_CORE) + BOLT_GLOW * exp(-q * q * BOLT_SPREAD);
+        return vec4<f32>(i.color.rgb * shape, 1.0);
     }
     if (flag(16u) && i.color.a > 1.5 && i.color.a < 3.5) {
         let q = i.uv * 2.0 - 1.0;
@@ -2265,8 +4793,74 @@ fn map_normal(nr: vec4<f32>, n: vec3<f32>, dp_x: vec3<f32>, dp_y: vec3<f32>, duv
 // to the tail (vblur.wgsl `fs_spark` is the same shape, drawn after the velocity blur).
 const SPARK_HDR_GAIN: f32 = 4.0;
 
+// REMASTER (#757 phase 3) the Olympos VTOL's jets, drawn with the sparks [design choice: the look of the user's reference
+// GIF, a pale blue-white column of even width with white shock diamonds, fading through lavender to a pink tail]. The
+// quads come from render.rs `jet_quad`: normal x = kind + thrust / 2 (kind 1 plume, 2 nozzle glow), y = the flicker
+// phase, z = the plume's length (m); a plume's uv.x runs nozzle 0 .. tail 1, uv.y across. The twin of this code is in
+// vblur.wgsl `jet_shape` (keep both the same).
+const JET_CORE: vec3<f32> = vec3<f32>(0.86, 0.94, 1.0);
+const JET_MID: vec3<f32> = vec3<f32>(0.80, 0.80, 1.0);
+const JET_TAIL: vec3<f32> = vec3<f32>(0.92, 0.66, 0.90);
+const JET_DIAMOND_RGB: vec3<f32> = vec3<f32>(1.0, 1.0, 1.0);
+// the plume's brightness at full thrust, and its core's share
+const JET_BRIGHT: f32 = 0.55;
+const JET_CORE_SHARE: f32 = 0.6;
+// shock diamonds, arrowheads as in the reference: spacing (m), the tip's length towards the nozzle and the fade's down
+// the plume (m), width (a share of the plume's half width), first one's distance from the nozzle (m), how fast they fade
+// along the plume (m), brightness, the thrust share from which they show
+const JET_DIAMOND_GAP: f32 = 1.3;
+const JET_DIAMOND_TIP: f32 = 0.35;
+const JET_DIAMOND_TAIL: f32 = 0.3;
+const JET_DIAMOND_WIDTH: f32 = 0.5;
+const JET_DIAMOND_START: f32 = 0.6;
+const JET_DIAMOND_DECAY: f32 = 3.0;
+const JET_DIAMOND: f32 = 1.4;
+const JET_DIAMOND_FROM: f32 = 0.5;
+// the edge's ripple (share of the width) and the tail's fade (share of the length)
+const JET_RIPPLE: f32 = 0.12;
+const JET_FADE: f32 = 0.55;
+// the nozzle glow's brightness at idle and at full thrust
+const JET_GLOW_IDLE: f32 = 0.3;
+const JET_GLOW_FULL: f32 = 0.9;
+
+// (gamma colour, intensity) of a jet fragment
+fn jet_shape(uv: vec2<f32>, n: vec3<f32>) -> vec4<f32> {
+    let kind = floor(n.x + 0.01);
+    let thrust = clamp((n.x - kind) * 2.0, 0.0, 1.0);
+    let ph = n.y * 6.2831853;
+    if (kind > 1.5) {
+        let q = uv * 2.0 - 1.0;
+        let r2 = dot(q, q);
+        let glow = exp(-r2 * 6.0) * (1.0 - smoothstep(0.7, 1.0, sqrt(r2)));
+        return vec4<f32>(JET_CORE, glow * mix(JET_GLOW_IDLE, JET_GLOW_FULL, thrust));
+    }
+    let len = max(n.z, 1e-3);
+    let d = uv.x * len;
+    // a wavy edge travelling down the plume
+    let wave = 1.0 + JET_RIPPLE * (sin(d * 2.3 - ph) + 0.6 * sin(d * 5.3 - ph * 1.7 + 1.1));
+    let a = (uv.y * 2.0 - 1.0) / max(wave, 0.3);
+    let body = mix(exp(-a * a * 1.2), exp(-a * a * 5.0), JET_CORE_SHARE) * (1.0 - smoothstep(0.8, 1.0, abs(a)));
+    // shock diamonds: a point towards the nozzle widening over the tip, fading down the plume after its widest
+    let cell = (d - JET_DIAMOND_START) / JET_DIAMOND_GAP;
+    let o = (fract(cell + 0.5) - 0.5) * JET_DIAMOND_GAP;
+    let w = JET_DIAMOND_WIDTH * clamp((o + JET_DIAMOND_TIP) / JET_DIAMOND_TIP, 0.0, 1.0);
+    let rhomb = (1.0 - smoothstep(0.5, 1.0, abs(a) / max(w, 1e-3))) * select(1.0, exp(-o / JET_DIAMOND_TAIL), o > 0.0) * step(-JET_DIAMOND_TIP, o);
+    let diamonds = select(0.0, rhomb, cell > -0.5) * exp(-max(d - JET_DIAMOND_START, 0.0) / JET_DIAMOND_DECAY) * smoothstep(JET_DIAMOND_FROM, 1.0, thrust) * (0.85 + 0.15 * sin(ph * 1.3));
+    let along = smoothstep(0.0, 0.03, uv.x) * (1.0 - smoothstep(1.0 - JET_FADE, 1.0, uv.x));
+    var c = mix(JET_CORE, JET_MID, smoothstep(0.0, 0.5, uv.x));
+    c = mix(c, JET_TAIL, smoothstep(0.45, 1.0, uv.x));
+    let k = body * along * JET_BRIGHT * (0.5 + 0.5 * thrust) * (0.92 + 0.08 * sin(ph * 2.1));
+    let dk = diamonds * JET_DIAMOND * along;
+    let total = k + dk;
+    return vec4<f32>(mix(c, JET_DIAMOND_RGB, dk / max(total, 1e-4)), total);
+}
+
 @fragment
 fn fs_spark(i: VsOut) -> @location(0) vec4<f32> {
+    if (i.wnormal.x > 0.5) {
+        let j = jet_shape(i.uv, i.wnormal);
+        return vec4<f32>(out_rgb(j.rgb) * j.a * i.color.a * select(1.0, SPARK_HDR_GAIN, linear()), 1.0);
+    }
     let across = i.uv.y * 2.0 - 1.0;
     let shape = exp(-across * across * 6.0) * pow(i.uv.x, 1.5) * smoothstep(1.0, 0.9, i.uv.x);
     return vec4<f32>(out_rgb(i.color.rgb) * shape * i.color.a * select(1.0, SPARK_HDR_GAIN, linear()), 1.0);
@@ -2282,8 +4876,8 @@ const SMOKE_SUN: f32 = 0.6;
 const SMOKE_FLOOR: f32 = 0.05;
 const SMOKE_BLUR: f32 = 0.012;
 
-@fragment
-fn fs_smoke(i: VsOut) -> @location(0) vec4<f32> {
+// the puff's opacity before its contact fade
+fn smoke_density(i: VsOut) -> f32 {
     // the frames are small and were resampled nearest to 256^2: a 5-tap blur and a round
     // window hide the texel blocks and the square edge
     let layer = max(i32(i.layer + 0.5), 0);
@@ -2294,11 +4888,44 @@ fn fs_smoke(i: VsOut) -> @location(0) vec4<f32> {
         dens += max(t.r, max(t.g, t.b)) * t.a * 0.2;
     }
     let q = i.uv * 2.0 - 1.0;
-    dens = clamp(dens * SMOKE_DENSITY, 0.0, 1.0) * (1.0 - smoothstep(0.6, 1.0, length(q)));
+    return clamp(dens * SMOKE_DENSITY, 0.0, 1.0) * (1.0 - smoothstep(0.6, 1.0, length(q)));
+}
+
+// the light on the puff: the ambient and part of the sun (under the clouds' shadow)
+fn smoke_light(i: VsOut) -> vec3<f32> {
+    if (probe_on()) {
+        // REMASTER shelter (#641): lit as where it is, a tunnel's puff takes no sun and little sky
+        let sh = particle_shelter(i.wpos);
+        var sun = sh.x;
+        if (cloud_on()) {
+            sun = sun * cloud_lit(i.wpos);
+        }
+        return min(g.ambient.rgb * sh.y + g.sun.rgb * (SMOKE_SUN * sun), vec3<f32>(1.2)) + vec3<f32>(SMOKE_FLOOR);
+    }
+    var light = min(g.ambient.rgb + g.sun.rgb * SMOKE_SUN, vec3<f32>(1.2)) + vec3<f32>(SMOKE_FLOOR);
+    if (cloud_on()) {
+        light = min(g.ambient.rgb + g.sun.rgb * (SMOKE_SUN * cloud_lit(i.wpos)), vec3<f32>(1.2)) + vec3<f32>(SMOKE_FLOOR);
+    }
+    return light;
+}
+
+// REMASTER shelter (#641): the light share of a particle at `p` (smoke, spray): x of the sun, y of the sky ambient
+// (towards up, so the open road stays as it was).
+fn particle_shelter(p: vec3<f32>) -> vec2<f32> {
+    return vec2<f32>(local_sun_raw(p), local_sky(p, vec3<f32>(0.0, 1.0, 0.0)));
+}
+
+// the lit puff in the fog: drawn after the volume pass, so it keeps the Remaster fog of its own
+fn smoke_colour(i: VsOut, light: vec3<f32>) -> vec3<f32> {
+    return select(mix(i.color.rgb * light, g.fog.rgb, fog_at(i.wpos)), fog_remaster(i.color.rgb * light, i.wpos), flag(1024u));
+}
+
+// (the mirror, the viewports and a frame without a depth to read; soft.wgsl `fs_smoke_soft` in the main view)
+@fragment
+fn fs_smoke(i: VsOut) -> @location(0) vec4<f32> {
+    let dens = smoke_density(i);
     let ground = smoothstep(0.0, SMOKE_SOFT, i.wpos.y - i.wnormal.x);
-    let light = min(g.ambient.rgb + g.sun.rgb * SMOKE_SUN, vec3<f32>(1.2)) + vec3<f32>(SMOKE_FLOOR);
-    // drawn after the volume pass, so it keeps the Remaster fog of its own
-    let c = select(mix(i.color.rgb * light, g.fog.rgb, fog_at(i.wpos)), fog_remaster(i.color.rgb * light, i.wpos), flag(1024u));
+    let c = smoke_colour(i, smoke_light(i));
     return vec4<f32>(out_rgb(c), dens * ground * i.color.a);
 }
 
@@ -2347,7 +4974,21 @@ fn dome_radiance(d: vec3<f32>, lod: f32) -> vec3<f32> {
     let u = (atan2(d.x, -d.z) - g.fog3.y) / 6.2831853 + 0.5;
     let half = 0.5 / f32(textureDimensions(sky_hdri).y);
     let v = clamp(acos(clamp(d.y, -1.0, 1.0)) / 3.1415927, half, 1.0 - half);
-    return min(textureSampleLevel(sky_hdri, samp, vec2<f32>(u, v), lod).rgb * g.fog3.z, vec3<f32>(DOME_MAX));
+    let c = min(textureSampleLevel(sky_hdri, samp, vec2<f32>(u, v), lod).rgb * g.fog3.z * (1.0 + STORM_DOME * g.gain.w), vec3<f32>(DOME_MAX));
+    if (g.night_sky.w > 0.0) {
+        return c + night_floor(d);
+    }
+    return c;
+}
+
+// REMASTER night sky (#444 phase 5 stage B, render.rs `night_sky`) [design choice]: the floor a night version adds to the
+// Dynamic sky (the atmosphere with the sun under the horizon is black): navy at the zenith, `g.night_sky.w` times brighter at
+// the horizon (cubic in the angle's cosine), the horizon's below it. Through the dome it reaches the drawn sky, its
+// reflections and the probes; under the clouds it is NIGHT_SKY_CLOUD of it where they are thick (`fs_sky_dynamic`).
+const NIGHT_SKY_CLOUD: f32 = 0.6;
+fn night_floor(d: vec3<f32>) -> vec3<f32> {
+    let h = 1.0 - clamp(d.y, 0.0, 1.0);
+    return g.night_sky.rgb * (1.0 + (g.night_sky.w - 1.0) * h * h * h);
 }
 
 // CHEAT tribute to tron, REMASTER Neon grid (#320, design choice): the dome (Goldbridge's, scene.rs `TRON_SKY_TRACK`)
@@ -2369,7 +5010,12 @@ fn dome_gamma(c: vec3<f32>) -> vec3<f32> {
 // REMASTER fog on the dome (17-fog-rework.md): in linear light the radiance is mixed as it is
 // (`lod` blurs it for reflections), in gamma space it goes through the soft shoulder first.
 fn dome_out(d: vec3<f32>, lod: f32) -> vec4<f32> {
-    let c = dome_radiance(d, lod);
+    return dome_finish(dome_radiance(d, lod), d);
+}
+
+// The dome's radiance `c` towards `d` as drawn: the Neon grid's grade, the fog, the gamma-space shoulder (`dome_out`,
+// `fs_sky_dynamic`).
+fn dome_finish(c: vec3<f32>, d: vec3<f32>) -> vec4<f32> {
     if (flag(TRON_FLAG)) {
         return tron_dome(c);
     }
@@ -2385,6 +5031,350 @@ fn dome_out(d: vec3<f32>, lod: f32) -> vec4<f32> {
 @fragment
 fn fs_sky_dome(i: SkyOut) -> @location(0) vec4<f32> {
     return dome_out(sky_dir(i.screen), 0.0);
+}
+
+// REMASTER Dynamic sky (#439) [design choice]: the atmosphere's capture (bound where the HDRI is, no turn) and the sun
+// disc, which the capture leaves out: the track's sun direction, limb-darkened (1 - SUN_LIMB (1 - mu)), a soft edge of
+// SUN_EDGE of the radius, its radiance scaled down to DOME_MAX with its hue kept. Reflections take the capture alone.
+const SUN_LIMB: f32 = 0.6;
+const SUN_EDGE: f32 = 0.08;
+
+fn sun_disc(d: vec3<f32>) -> vec3<f32> {
+    if (g.sky_sun.w <= 0.0 || g.sky_sun.w >= 1.0) {
+        return vec3<f32>(0.0);
+    }
+    let radius = acos(g.sky_sun.w);
+    let r = acos(clamp(dot(d, normalize(g.sun_dir.xyz)), -1.0, 1.0)) / radius;
+    if (r >= 1.0) {
+        return vec3<f32>(0.0);
+    }
+    let mu = sqrt(max(1.0 - r * r, 0.0));
+    let peak = max(g.sky_sun.r, max(g.sky_sun.g, g.sky_sun.b));
+    let c = g.sky_sun.rgb * min(1.0, DOME_MAX / max(peak, 1e-6));
+    return c * (1.0 - SUN_LIMB * (1.0 - mu)) * smoothstep(1.0, 1.0 - SUN_EDGE, r);
+}
+
+// REMASTER Dynamic sky moon (#630) [design choice]: the near side's albedo (assets/sky/moon, NASA LRO) as an orthographic
+// disc, lit as a sphere. The view direction is projected on the moon's tangent plane and divided by its angular radius, so
+// the disc is round at any field of view. Lommel-Seeliger (mu0 / (mu0 + mu), the law of a dusty regolith: a flat full moon
+// and a crisp terminator), doubled so the middle of a full moon is its albedo; a trace of earthshine on the dark part; a
+// faint blue-white halo for the bloom. The result is kept under DOME_MAX with its hue, like the sun disc. Group 3 binding 10
+// of the Dynamic sky's pipeline; the capture has no moon, so reflections do not either.
+const MOON_EARTHSHINE: f32 = 0.012;
+const MOON_HALO: f32 = 0.025;
+const MOON_HALO_WIDTH: f32 = 0.7;
+const MOON_HALO_TINT: vec3<f32> = vec3<f32>(0.75, 0.85, 1.0);
+const MOON_HALO_REACH: f32 = 6.0;
+@group(3) @binding(10) var moon_tex: texture_2d<f32>;
+// REMASTER moon relief (#630 phase 2) [design choice]: `moon_relief.png` (re-notes/tools/moon_disc.py --relief, NASA LOLA heights)
+// holds the tangent-space normal (east, north, up) with the slopes times MOON_RELIEF_BAKE (8-bit precision only) and the height
+// in A as (km + MOON_H_OFFSET) / MOON_H_SPAN. The recipe's MoonRelief scales the heights (1 = the real moon). Shading uses the
+// normal; near the terminator (the sun's elevation on the smooth sphere within MOON_SHADOW_BAND, as a sine) a march of
+// MOON_SHADOW_STEPS towards the sun over MOON_SHADOW_REACH radii (quadratic steps: fine near the point) casts the shadows:
+// the ray rises with the sun's elevation and the sphere falls away under it (s^2 / 2), so peaks just past the terminator are
+// lit and the smooth sphere shades itself. MOON_SHADOW_SOFT (km) softens the shadow's edge. The shadows fade out as the phase
+// angle closes (its sine under MOON_SHADOW_PHASE): towards a full moon the sun is behind the viewer, so a shadow hides behind
+// the hill that casts it.
+const MOON_RELIEF_BAKE: f32 = 4.0;
+const MOON_RADIUS_KM: f32 = 1737.4;
+const MOON_H_OFFSET: f32 = 10.0;
+const MOON_H_SPAN: f32 = 21.0;
+const MOON_SHADOW_BAND: vec2<f32> = vec2<f32>(-0.15, 0.35);
+const MOON_SHADOW_STEPS: i32 = 16;
+const MOON_SHADOW_REACH: f32 = 0.25;
+const MOON_SHADOW_SOFT: f32 = 0.6;
+const MOON_SHADOW_PHASE: f32 = 0.3;
+@group(3) @binding(11) var moon_relief: texture_2d<f32>;
+
+// the relief's height (km, scaled by the recipe) at a disc point (x right, y up, in radii)
+fn moon_height(q: vec2<f32>, lod: f32, relief: f32) -> f32 {
+    return (textureSampleLevel(moon_relief, cu_samp, vec2<f32>(q.x, -q.y) * 0.5 + 0.5, lod).a * MOON_H_SPAN - MOON_H_OFFSET) * relief;
+}
+
+// the relief's normal at the sphere point `ns` (disc frame) and how much of the sun reaches it (0 in a shadow)
+fn moon_surface(ns: vec3<f32>, light: vec3<f32>, lod: f32, relief: f32) -> vec4<f32> {
+    let rh = textureSampleLevel(moon_relief, cu_samp, vec2<f32>(ns.x, -ns.y) * 0.5 + 0.5, lod);
+    let t = rh.xy * 2.0 - 1.0;
+    let slope = -t / sqrt(max(1.0 - dot(t, t), 1e-4)) / MOON_RELIEF_BAKE * relief;
+    // the tangent frame: east along the longitude (z, 0, -x), north = cross(up, east)
+    let el = length(ns.xz);
+    let east = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(ns.z, 0.0, -ns.x) / el, el > 1e-4);
+    let north = cross(ns, east);
+    let n = normalize(ns - slope.x * east - slope.y * north);
+    let sin_e = dot(ns, light);
+    var sunlit = select(0.0, 1.0, sin_e > MOON_SHADOW_BAND.x);
+    let along = light - ns * sin_e;
+    let cos_e = length(along);
+    if (sin_e > MOON_SHADOW_BAND.x && sin_e < MOON_SHADOW_BAND.y && cos_e > 1e-3) {
+        let tl = along / cos_e;
+        let tan_e = sin_e / cos_e;
+        let h0 = (rh.a * MOON_H_SPAN - MOON_H_OFFSET) * relief;
+        var margin = 1e9;
+        for (var k = 1; k <= MOON_SHADOW_STEPS; k++) {
+            let f = f32(k) / f32(MOON_SHADOW_STEPS);
+            let s = MOON_SHADOW_REACH * f * f;
+            let q = normalize(ns + tl * s);
+            if (q.z <= 0.0) {
+                break;
+            }
+            let ray = h0 + MOON_RADIUS_KM * s * (tan_e + 0.5 * s);
+            margin = min(margin, ray - moon_height(q.xy, lod, relief));
+        }
+        let seen = smoothstep(0.0, MOON_SHADOW_PHASE, length(light.xy));
+        sunlit = mix(1.0, smoothstep(-MOON_SHADOW_SOFT, MOON_SHADOW_SOFT, margin), seen * (1.0 - smoothstep(MOON_SHADOW_BAND.y - 0.1, MOON_SHADOW_BAND.y, sin_e)));
+    }
+    return vec4<f32>(n, sunlit);
+}
+
+fn moon_disc(d: vec3<f32>) -> vec3<f32> {
+    let m = g.sky_moon[0].xyz;
+    let sin_r = g.sky_moon[0].w;
+    let toward = dot(d, m);
+    if (sin_r <= 0.0 || toward <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    // the disc's axes: up on the tangent plane, right = cross(forward, up) (the renderer's frame is right-handed)
+    let e2 = g.sky_moon[1].xyz;
+    let e1 = cross(m, e2);
+    let p = vec2<f32>(dot(d, e1), dot(d, e2)) / sin_r;
+    let r = length(p);
+    let gain = g.sky_moon[2].w;
+    let light = g.sky_moon[2].xyz;
+    let lit = 0.5 * (1.0 + light.z);
+    // a pixel in units of the radius
+    let pix = 2.0 / max(g.sky_moon[1].w, 1.0);
+    var c = vec3<f32>(0.0);
+    if (r < 1.0 + pix) {
+        let lod = max(log2(1024.0 / max(g.sky_moon[1].w, 1.0)), 0.0);
+        let albedo = pow(textureSampleLevel(moon_tex, cu_samp, vec2<f32>(p.x, -p.y) * 0.5 + 0.5, lod).rgb, vec3<f32>(GAMMA));
+        let n = vec3<f32>(p, sqrt(max(1.0 - r * r, 0.0)));
+        let relief = g.sky_moon[3].x;
+        var shade: f32;
+        if (relief > 0.0) {
+            // phase 2: the relief's normal and shadows
+            let surf = moon_surface(n, light, lod, relief);
+            let mu0 = max(dot(surf.xyz, light), 0.0);
+            let mu = max(surf.z, 0.05);
+            shade = 2.0 * mu0 / (mu0 + mu) * surf.w + MOON_EARTHSHINE;
+        } else {
+            let mu0 = max(dot(n, light), 0.0);
+            let mu = max(n.z, 0.05);
+            shade = 2.0 * mu0 / (mu0 + mu) + MOON_EARTHSHINE;
+        }
+        c = albedo * shade * gain * smoothstep(1.0 + pix, 1.0 - pix, r);
+    }
+    if (r > 1.0 - pix && r < MOON_HALO_REACH) {
+        let halo = MOON_HALO * lit * exp(-max(r - 1.0, 0.0) / MOON_HALO_WIDTH) * smoothstep(MOON_HALO_REACH, 0.5 * MOON_HALO_REACH, r);
+        c += MOON_HALO_TINT * gain * halo * smoothstep(1.0 - pix, 1.0 + pix, r);
+    }
+    let peak = max(c.r, max(c.g, c.b));
+    return c * min(1.0, DOME_MAX / max(peak, 1e-6));
+}
+
+// REMASTER Dynamic sky stars (#630 phase 3) [design choice]: the Yale Bright Star Catalogue as sharp points
+// (stars.rs: a cube grid in the equatorial frame, each cell holding the brightest stars within the margin of it, so a pixel
+// reads its own cell only). Every star is a Gaussian of STAR_PSF pixels (wider by STAR_PSF_BRIGHT per magnitude above
+// magnitude 2), its colour from B-V (desaturated by STAR_SATURATION: the eye sees little colour in starlight), its peak a
+// magnitude 0 star's (the recipe's StarGain) x 10^(-0.4 m). A star loses magnitudes to: the air (STAR_EXTINCTION per airmass
+// above 1, Kasten-Young airmass), the moon's glare (StarMoonDim x its lit part x exp(-angle / StarMoonReach)) and the sky's
+// own brightness (STAR_SKY_FADE per doubling of the sky behind it over STAR_DARK_SKY, so a day sky hides them all); it fades
+// out over STAR_FADE magnitudes at the recipe's StarLimit. Twinkle: two octaves of value noise in time per star (its
+// catalogue index the seed), the recipe's StarTwinkle x (airmass, at most STAR_AIRMASS_MAX)^0.75 normalised, so stars low in
+// the haze twinkle more; near the horizon the channels drift apart (STAR_CHROMA). The moon's disc hides the stars behind it.
+// Group 3 binding 12 of the Dynamic sky; like the moon, the capture (and so every reflection) has no stars.
+const STAR_PSF: f32 = 0.8;
+const STAR_PSF_BRIGHT: f32 = 0.2;
+const STAR_EXTINCTION: f32 = 0.3;
+const STAR_DARK_SKY: f32 = 0.02;
+const STAR_SKY_FADE: f32 = 1.5;
+const STAR_FADE: f32 = 0.4;
+const STAR_AIRMASS_MAX: f32 = 8.0;
+const STAR_CHROMA: f32 = 0.35;
+const STAR_SATURATION: f32 = 0.6;
+const STAR_GRID: i32 = 128;
+@group(3) @binding(12) var star_grid: texture_2d_array<u32>;
+
+fn star_hash(x: u32) -> f32 {
+    var h = x * 747796405u + 2891336453u;
+    h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
+    return f32((h >> 22u) ^ h) / 4294967295.0;
+}
+
+// smooth value noise in time, -1 .. 1, a new value every unit of `t`
+fn star_noise(t: f32, seed: u32) -> f32 {
+    let i = floor(t);
+    let f = t - i;
+    let k = seed * 0x9E3779B9u + u32(i32(i));
+    return mix(star_hash(k), star_hash(k + 1u), f * f * (3.0 - 2.0 * f)) * 2.0 - 1.0;
+}
+
+fn star_twinkle(t: f32, seed: u32) -> f32 {
+    return 0.65 * star_noise(t, seed) + 0.35 * star_noise(t * 2.7 + 17.0, seed ^ 0x5bd1e995u);
+}
+
+// B-V to a colour of luminance 1: blue-white (-0.3) .. white .. orange-red (2.0)
+fn star_colour(bv: f32) -> vec3<f32> {
+    var c = mix(vec3<f32>(0.63, 0.73, 1.0), vec3<f32>(0.8, 0.86, 1.0), smoothstep(-0.3, 0.0, bv));
+    c = mix(c, vec3<f32>(1.0, 0.95, 0.88), smoothstep(0.0, 0.6, bv));
+    c = mix(c, vec3<f32>(1.0, 0.82, 0.62), smoothstep(0.6, 1.2, bv));
+    c = mix(c, vec3<f32>(1.0, 0.66, 0.42), smoothstep(1.2, 2.0, bv));
+    let y = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+    return mix(vec3<f32>(1.0), c / y, STAR_SATURATION);
+}
+
+// the direction of face coordinates `q` (-1..1) on the face with major `axis` and sign `s` (stars.rs `face_of`)
+fn star_face_dir(axis: i32, s: f32, q: vec2<f32>) -> vec3<f32> {
+    if (axis == 0) {
+        return vec3<f32>(s, q.x, q.y);
+    }
+    if (axis == 1) {
+        return vec3<f32>(q.y, s, q.x);
+    }
+    return vec3<f32>(q.x, q.y, s);
+}
+
+// The stars towards the world direction `d` in front of the sky `behind` (exposed linear radiance).
+fn star_field(d: vec3<f32>, behind: vec3<f32>) -> vec3<f32> {
+    let gain = g.sky_star[0].w;
+    if (gain <= 0.0 || d.y <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    // the magnitudes every star here loses: the air, the sky's brightness, the moon's glare
+    let h = asin(clamp(d.y, 0.0, 1.0));
+    let airmass = 1.0 / (d.y + 0.50572 * pow(degrees(h) + 6.07995, -1.6364));
+    var dm = STAR_EXTINCTION * (airmass - 1.0);
+    let sky = max(dot(behind, vec3<f32>(0.2126, 0.7152, 0.0722)), 1e-6);
+    dm += STAR_SKY_FADE * log2(max(sky / STAR_DARK_SKY, 1.0));
+    var hidden = 1.0;
+    let sin_r = g.sky_moon[0].w;
+    if (sin_r > 0.0) {
+        let toward = dot(d, g.sky_moon[0].xyz);
+        let lit = 0.5 * (1.0 + g.sky_moon[2].z);
+        dm += g.sky_star[3].z * lit * exp(-acos(clamp(toward, -1.0, 1.0)) / g.sky_star[3].w);
+        if (toward > 0.0) {
+            hidden = smoothstep(0.98, 1.02, sqrt(max(1.0 - toward * toward, 0.0)) / sin_r);
+        }
+    }
+    let limit = g.sky_star[1].w;
+    if (limit - dm < -2.0 - STAR_FADE || hidden <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    // the cell under the pixel
+    let e = normalize(vec3<f32>(dot(g.sky_star[0].xyz, d), dot(g.sky_star[1].xyz, d), dot(g.sky_star[2].xyz, d)));
+    let a = abs(e);
+    var axis = 2;
+    if (a.x >= a.y && a.x >= a.z) {
+        axis = 0;
+    } else if (a.y >= a.z) {
+        axis = 1;
+    }
+    let major = e[axis];
+    let s = select(1.0, -1.0, major < 0.0);
+    let q = vec2<f32>(e[(axis + 1) % 3], e[(axis + 2) % 3]) / abs(major);
+    let face = axis * 2 + select(0, 1, major < 0.0);
+    let n = f32(STAR_GRID);
+    let cell = min(vec2<i32>((q + 1.0) * 0.5 * n), vec2<i32>(STAR_GRID - 1));
+    // the pixel on the screen: a star's point is measured there, so it stays round towards the frame's edges
+    let pc = g.view_proj * vec4<f32>(g.cam_pos.xyz + d, 1.0);
+    let half = g.sky_star[4].zw;
+    let margin = g.sky_star[4].y;
+    let t = g.sky_star[4].x * g.sky_star[3].y;
+    let amp = g.sky_star[3].x * pow(min(airmass, STAR_AIRMASS_MAX), 0.75) / pow(STAR_AIRMASS_MAX, 0.75);
+    let chroma = STAR_CHROMA * smoothstep(2.0, STAR_AIRMASS_MAX, airmass);
+    var c = vec3<f32>(0.0);
+    for (var layer = 0; layer < 2; layer++) {
+        let w = textureLoad(star_grid, cell, face * 2 + layer, 0);
+        for (var k = 0; k < 2; k++) {
+            let w0 = select(w.x, w.z, k == 1);
+            let w1 = select(w.y, w.w, k == 1);
+            if ((w1 >> 31u) == 0u) {
+                continue;
+            }
+            let o = vec2<f32>(f32(w0 & 0xfffu), f32((w0 >> 12u) & 0xfffu)) / 4095.0 * 3.0 - 1.0;
+            let es = normalize(star_face_dir(axis, s, (vec2<f32>(cell) + o) / n * 2.0 - 1.0));
+            let ang = length(e - es);
+            if (ang >= margin) {
+                continue;
+            }
+            let m = f32(w1 & 0x3ffu) / 80.0 - 2.0 + dm;
+            let vis = smoothstep(limit + STAR_FADE, limit - STAR_FADE, m);
+            if (vis <= 0.0) {
+                continue;
+            }
+            let sigma = STAR_PSF * (1.0 + STAR_PSF_BRIGHT * max(2.0 - m, 0.0));
+            let sw = g.sky_star[0].xyz * es.x + g.sky_star[1].xyz * es.y + g.sky_star[2].xyz * es.z;
+            let sc = g.view_proj * vec4<f32>(g.cam_pos.xyz + sw, 1.0);
+            if (sc.w <= 0.0) {
+                continue;
+            }
+            let rp = length((sc.xy / sc.w - pc.xy / pc.w) * half) / sigma;
+            let psf = exp(-0.5 * rp * rp) * smoothstep(margin, 0.8 * margin, ang);
+            let id = (w1 >> 10u) & 0x3fffu;
+            let base = star_twinkle(t, id);
+            let shift = vec3<f32>(star_twinkle(t, id + 16384u), star_twinkle(t, id + 32768u), star_twinkle(t, id + 49152u));
+            let tw = max(vec3<f32>(1.0) + amp * mix(vec3<f32>(base), shift, chroma), vec3<f32>(0.0));
+            let bv = f32(w0 >> 24u) / 255.0 * 3.0 - 0.5;
+            c += star_colour(bv) * tw * (pow(10.0, -0.4 * m) * psf * vis);
+        }
+    }
+    c *= gain * hidden;
+    let peak = max(c.r, max(c.g, c.b));
+    return c * min(1.0, DOME_MAX / max(peak, 1e-6));
+}
+
+// REMASTER Dynamic sky clouds (#439 phase 2, cumulus.rs / cumulus.wgsl) [design choice]: the cloud map by direction,
+// stereographic (zenith in the middle), three layers; a texel is the finished sky towards it (clear sky x
+// transmittance + cloud light, before the exposure) with the clouds' transmittance in alpha. Group 3 of the Dynamic
+// sky's pipeline alone (bindings 8 and 9: the grass and the water have 0..5 of their own group 3).
+@group(3) @binding(8) var cu_maps: texture_2d_array<f32>;
+@group(3) @binding(9) var cu_samp: sampler;
+// the planet's radius (m, cumulus.wgsl PLANET) and the farthest the reference height is looked for
+const CU_PLANET: f32 = 6360000.0;
+const CU_FAR: f32 = 150000.0;
+// the map hands over to the capture below the horizon between these heights of the direction (cumulus.wgsl LOW)
+const CU_LOW: vec2<f32> = vec2<f32>(-0.04, -0.02);
+
+// One layer of the map towards `d`: the layer was marched for another camera position and an earlier cloud time, so
+// the direction is the one its camera saw the same point of the reference height in (`tau` m along `d`).
+fn cu_layer(d: vec3<f32>, tau: f32, offset: vec3<f32>, layer: f32) -> vec4<f32> {
+    let q = normalize(d * tau + offset);
+    let p = q.xz / max(1.0 + q.y, 1e-3);
+    return textureSampleLevel(cu_maps, cu_samp, p * g.sky_cu[2].z + 0.5, i32(layer + 0.5), 0.0);
+}
+
+// The sky with its clouds towards `d` (rgb, before the exposure; a: what the clouds let through of what is behind
+// them): the two finished layers, the newer one fading in while the next is marched.
+fn cumulus_sky(d: vec3<f32>) -> vec4<f32> {
+    let h = g.sky_cu[1].w;
+    // the distance to the reference height on the flat world with the planet's fall (cumulus.wgsl `reach`)
+    let tau = min(2.0 * h / (d.y + sqrt(max(d.y * d.y + 2.0 * (1.0 - d.y * d.y) * h / CU_PLANET, 1e-12))), CU_FAR);
+    let a = cu_layer(d, tau, g.sky_cu[0].xyz, g.sky_cu[2].x);
+    let b = cu_layer(d, tau, g.sky_cu[1].xyz, g.sky_cu[2].y);
+    return mix(a, b, g.sky_cu[0].w);
+}
+
+@fragment
+fn fs_sky_dynamic(i: SkyOut) -> @location(0) vec4<f32> {
+    let d = sky_dir(i.screen);
+    let dome = dome_radiance(d, 0.0);
+    var c = dome + sun_disc(d) + moon_disc(d);
+    if (g.sky_cu[2].w > 0.5 && d.y > CU_LOW.x) {
+        // the clouds hide the discs and the stars (#630 phase 3); under the horizon the capture (which has the clouds too,
+        // coarser) takes over
+        let m = cumulus_sky(d);
+        // REMASTER rain lightning (#201 phase 7): the flash lights the cloud bases from below (the cloud map is marched over
+        // several frames, a flash must not lag: it is added here, where the sky is drawn)
+        let lit = m.rgb * g.fog3.z * (1.0 + STORM_DOME * g.gain.w) + STORM_TINT * (STORM_CLOUD * g.gain.w * (1.0 - m.a)) * g.fog3.z;
+        var behind = min(lit, vec3<f32>(DOME_MAX));
+        if (g.night_sky.w > 0.0) {
+            behind += night_floor(d) * mix(NIGHT_SKY_CLOUD, 1.0, m.a);
+        }
+        let sky = behind + (sun_disc(d) + moon_disc(d) + star_field(d, behind)) * m.a;
+        c = mix(c, sky, smoothstep(CU_LOW.x, CU_LOW.y, d.y));
+    } else {
+        c += star_field(d, dome);
+    }
+    return dome_finish(c, d);
 }
 
 // The dome in an env-probe face (Enhanced paint reflections): linear HDR like the rest of the
@@ -2410,6 +5400,8 @@ fn fs_sky(i: SkyOut) -> @location(0) vec4<f32> {
     } else if (v > 1.0) {
         c = g.sky_bottom.rgb;
     }
+    // REMASTER rain lightning (#201 phase 7): the flash brightens the band
+    c = c * (1.0 + STORM_BAND * g.gain.w);
     // REMASTER: fogged by direction like the dome (the Classic band keeps its colours)
     return vec4<f32>(out_rgb(fog_sky(c, sky_dir(i.screen))), 1.0);
 }

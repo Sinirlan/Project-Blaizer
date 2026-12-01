@@ -3,7 +3,7 @@
 
 use motor_data::cfg::Config;
 use motor_sim::ai::Temper;
-use motor_sim::Driver;
+use motor_sim::{AiStyle, Driver};
 use std::path::{Path, PathBuf};
 
 /// Points per finishing position (0x4b1a48).
@@ -30,6 +30,8 @@ pub struct Profile {
     /// CarHorn, as written (kept for the file)
     pub horn: String,
     pub temper: Temper,
+    /// RIVALS (#577): the aggression under either spelling of the key (`motor_sim::session::aggression_either_spelling`)
+    pub aggression_raw: Option<f32>,
 }
 
 impl Default for Profile {
@@ -44,6 +46,7 @@ impl Default for Profile {
             cars: Default::default(),
             horn: String::new(),
             temper: Temper::default(),
+            aggression_raw: None,
         }
     }
 }
@@ -66,6 +69,11 @@ fn clip(s: &str, n: usize) -> String {
 }
 
 impl Profile {
+    /// The nick an AI driver of this profile shows in `style` (#577 phase 4; `Place::shown_nick` for a league place).
+    pub fn shown_nick(&self, style: AiStyle) -> &str {
+        motor_sim::racecraft::shown_nick(&self.nick, style)
+    }
+
     fn parse(c: &Config, car_names: &[String]) -> Profile {
         let mut p = Profile::default();
         if let Some(v) = joined(c, "PlayerName") {
@@ -92,11 +100,12 @@ impl Profile {
         // "Aggressivness", so it stays 0.5
         let level = |k: &str| c.get(k).and_then(|e| e.f32(0)).map(|v| (v * 0.01).clamp(0.0, 1.0));
         p.temper = Temper { aggression: level("Aggressiveness").unwrap_or(0.5), eagerness: level("Eagerness").unwrap_or(0.5) };
+        p.aggression_raw = motor_sim::session::aggression_either_spelling(c);
         p
     }
 
     pub fn driver(&self) -> Driver {
-        Driver { name: self.name.clone(), nick: self.nick.clone(), picture: self.picture.clone(), colour: self.colour, car_colours: Some(self.car_colours), temper: self.temper, ninja_marker: false }
+        Driver { name: self.name.clone(), nick: self.nick.clone(), picture: self.picture.clone(), colour: self.colour, car_colours: Some(self.car_colours), temper: self.temper, aggression_raw: self.aggression_raw, ninja_marker: false }
     }
 }
 
@@ -126,6 +135,27 @@ pub struct Place {
     pub wins: u32,
     pub seconds: u32,
     pub thirds: u32,
+}
+
+impl Place {
+    /// The nick the screens show (#577 phase 4): an AI place goes by its Rivals first name under `AiStyle::Rivals`
+    /// (`racecraft::shown_nick`); the player's place, and every place under Classic, by its nick. The league file keeps
+    /// the nick.
+    pub fn shown_nick(&self, style: AiStyle) -> &str {
+        if self.human {
+            &self.p.nick
+        } else {
+            self.p.shown_nick(style)
+        }
+    }
+
+    /// The full name the screens show: the Rivals first name alone where the nick gives way to one, else PlayerName.
+    pub fn shown_name(&self, style: AiStyle) -> &str {
+        match self.shown_nick(style) {
+            n if n != self.p.nick => n,
+            _ => &self.p.name,
+        }
+    }
 }
 
 /// What the race (or the season) meant for the human (0x453940's return code).
@@ -679,7 +709,7 @@ pub fn save_last(persist: bool, file: &str) {
     let Some(p) = last_path(persist) else { return };
     let r = p.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::write(&p, format!("LastLeague {file}\n")));
     if let Err(e) = r {
-        eprintln!("{}: {e}", p.display());
+        log::warn!(target: "data", "{}: {e}", p.display());
     }
 }
 

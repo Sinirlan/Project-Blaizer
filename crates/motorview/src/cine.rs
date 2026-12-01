@@ -303,7 +303,26 @@ pub struct RaceDef {
     /// track, cars, laps and drivers replace the ones above when it is loaded (`from_header`); the path as written
     /// (`recording_path` resolves it)
     pub recording: Option<String>,
+    /// `Stop car N At x y z [Decel A]` lines (#609): cars braked to a halt at a point
+    pub stops: Vec<StopDef>,
+    /// the all-AI race's weather: not a file line, set by `motorview --weather` (#201); a `Recording` brings its own
+    pub weather: motor_sim::Weather,
 }
+
+/// `Stop car N At x y z [Decel A]` (#609, 20-cine "Stop"): the car in grid slot `car` is braked to a halt at the point of the
+/// lap nearest `at` (game space), steering as the AI does (`motor_sim::session::Stop`). The braking curve's deceleration
+/// is `decel` m/s^2.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StopDef {
+    pub car: usize,
+    pub at: Vec3,
+    pub decel: f32,
+}
+
+/// `StopDef::decel` without a `Decel`, m/s^2 (about 0.7 g: a hard but ordinary stop that Titan's brakes hold).
+pub const STOP_DECEL: f32 = 7.0;
+/// `Decel` limits, m/s^2.
+pub const STOP_DECEL_RANGE: (f32, f32) = (1.0, 30.0);
 
 impl RaceDef {
     /// The track, cars and laps of a recording's header (#423), so the scene and the editor show the recorded race.
@@ -328,16 +347,18 @@ pub fn recording_path(p: &str) -> std::path::PathBuf {
     crate::ghost::replay_dir().map(|d| d.join(p)).filter(|f| f.exists()).unwrap_or(given)
 }
 
-/// `Audio on|off Doppler on|off` (#153, 20-cine "Audio"): the render's sound, heard by the camera on air.
+/// `Audio on|off Doppler on|off [Ambience on|off]` (#153, 20-cine "Audio"): the render's sound, heard by the camera on air.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AudioDef {
     pub on: bool,
     pub doppler: bool,
+    /// the track's ambience (`EnvSound` / `ObjectEnvSound` voices); off leaves only the cars (#455)
+    pub ambience: bool,
 }
 
 impl Default for AudioDef {
     fn default() -> Self {
-        AudioDef { on: true, doppler: true }
+        AudioDef { on: true, doppler: true, ambience: true }
     }
 }
 
@@ -356,7 +377,7 @@ pub struct Sequence {
 
 impl Default for RaceDef {
     fn default() -> Self {
-        RaceDef { track: 1, cars: (1..=8).collect(), difficulty: Difficulty::Medium, laps: None, catchup: true, start_go: false, recording: None }
+        RaceDef { track: 1, cars: (1..=8).collect(), difficulty: Difficulty::Medium, laps: None, catchup: true, start_go: false, recording: None, stops: Vec::new(), weather: motor_sim::Weather::Dry }
     }
 }
 
@@ -512,18 +533,39 @@ fn parse_race(w: &[&str], r: &mut RaceDef) -> Result<(), String> {
     Ok(())
 }
 
-/// `Audio on|off Doppler on|off`: the first word switches the sound, `Doppler` the pitch shift.
+/// `Stop car N At x y z [Decel A]` (#609).
+fn parse_stop(w: &[&str]) -> Result<StopDef, String> {
+    const USE: &str = "Stop car N At x y z [Decel A]";
+    let ["car", n, rest @ ..] = w else { return Err(USE.into()) };
+    let car = n.parse().map_err(|_| format!("Stop car N: bad slot `{n}`"))?;
+    let f = fields(rest, &["at", "decel"])?;
+    let at = vec3(f.get("at").ok_or(USE)?, "At")?;
+    let decel = match f.get("decel") {
+        Some(v) => nums(v, 1, "Decel")?[0],
+        None => STOP_DECEL,
+    };
+    if !(STOP_DECEL_RANGE.0..=STOP_DECEL_RANGE.1).contains(&decel) {
+        return Err(format!("Decel is {}..{} m/s^2", STOP_DECEL_RANGE.0, STOP_DECEL_RANGE.1));
+    }
+    Ok(StopDef { car, at, decel })
+}
+
+/// `Audio on|off Doppler on|off Ambience on|off`: the first word switches the sound, `Doppler` the pitch shift,
+/// `Ambience` the track's ambient sounds.
 fn parse_audio(w: &[&str], a: &mut AudioDef) -> Result<(), String> {
     let (on, rest) = match w.split_first() {
-        Some((&x, rest)) if !x.eq_ignore_ascii_case("doppler") => (Some(flag(&[x], "Audio")?), rest),
+        Some((&x, rest)) if !x.eq_ignore_ascii_case("doppler") && !x.eq_ignore_ascii_case("ambience") => (Some(flag(&[x], "Audio")?), rest),
         _ => (None, w),
     };
-    let f = fields(rest, &["doppler"])?;
+    let f = fields(rest, &["doppler", "ambience"])?;
     if let Some(on) = on {
         a.on = on;
     }
     if let Some(v) = f.get("doppler") {
         a.doppler = flag(v, "Doppler")?;
+    }
+    if let Some(v) = f.get("ambience") {
+        a.ambience = flag(v, "Ambience")?;
     }
     Ok(())
 }
@@ -803,6 +845,11 @@ pub fn parse(text: &str) -> Result<(Sequence, Vec<String>), String> {
                 Ok(())
             }),
             "audio" => parse_audio(rest, &mut seq.audio),
+            "stop" => parse_stop(rest).map(|st| {
+                // a second line for a car replaces the first
+                seq.race.stops.retain(|o| o.car != st.car);
+                seq.race.stops.push(st);
+            }),
             "end" => nums(rest, 1, "End").and_then(|n| {
                 if n[0] <= 0.0 {
                     return Err("End must be > 0".into());
@@ -981,13 +1028,21 @@ pub fn to_text(s: &Sequence) -> String {
     if let Some(p) = &r.recording {
         o += &format!("Recording {p}\n");
     }
+    for st in &r.stops {
+        o += &format!("Stop car {} At {} Decel {}\n", st.car, v3(st.at), st.decel);
+    }
     o += &format!("Output Size {} {} Fps {}", s.size.0, s.size.1, s.fps);
     if let Some(a) = s.letterbox {
         o += &format!(" Letterbox {a}");
     }
     o += "\n";
     let onoff = |b: bool| if b { "on" } else { "off" };
-    o += &format!("Audio {} Doppler {}\n", onoff(s.audio.on), onoff(s.audio.doppler));
+    o += &format!("Audio {} Doppler {}", onoff(s.audio.on), onoff(s.audio.doppler));
+    // written only when off, so files without it save as before
+    if !s.audio.ambience {
+        o += " Ambience off";
+    }
+    o += "\n";
     if let Some(e) = s.end {
         o += &format!("End {e}\n");
     }
@@ -1391,6 +1446,14 @@ pub fn path_points(c: &CineCam, n: usize) -> Vec<Vec3> {
         return vec![eval3(&m, a)];
     }
     (0..n).map(|i| eval3(&m, a + (b - a) * i as f32 / (n - 1) as f32)).collect()
+}
+
+/// The lap arc of car `slot` where it is drawn (`view_pose`, the point `Progress::update` projects), for a `Drive car`
+/// path and its keys. design choice (#603): not `Progress::s`, a staircase (half a segment ahead past each segment's
+/// middle, then still) of the latest tick, which made the eye stutter against the drawn car. The car's progress sample
+/// is the search hint, so a crossing road does not catch it.
+pub fn car_arc(race: &Race, slot: usize) -> f32 {
+    race.line.arc_smooth(race.view_pose(slot).pos, race.racers[slot].progress.sample())
 }
 
 /// The key parameter of a car-paced path: the car's lap arc `s`, moved by a lap (`len`) when that brings it nearer
@@ -2000,7 +2063,7 @@ impl Director {
                     Drive::Time => (since, 0.02, 0),
                     Drive::Car(t) => {
                         let slot = resolve_in(race, *t, None, Some(follow));
-                        (lap_param(race.racers[slot].progress.s, race.line.length, cv.span.0, cv.span.1), 0.5, slot)
+                        (lap_param(car_arc(race, slot), race.line.length, cv.span.0, cv.span.1), 0.5, slot)
                     }
                 };
                 let eye = eval3(path, u);
@@ -2066,10 +2129,23 @@ mod tests {
         let (s, w) = parse(SAMPLE).unwrap();
         assert!(w.is_empty(), "{w:?}");
         assert_eq!(s.shots.iter().map(|x| x.t).collect::<Vec<_>>(), [0.0, 4.0, 8.0, 10.0]);
-        assert_eq!(s.audio, AudioDef { on: true, doppler: false });
+        assert_eq!(s.audio, AudioDef { on: true, doppler: false, ambience: true });
         let (s2, w2) = parse(&to_text(&s)).unwrap();
         assert!(w2.is_empty(), "{w2:?}");
         assert_eq!(s, s2);
+    }
+
+    /// #455: `Ambience off` is read, written back, and absent from a file that leaves it on.
+    #[test]
+    fn ambience_round_trips() {
+        assert!(!to_text(&parse(SAMPLE).unwrap().0).contains("Ambience"));
+        let (s, w) = parse(&format!("{SAMPLE}Audio on Doppler on Ambience off\n")).unwrap();
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(s.audio, AudioDef { on: true, doppler: true, ambience: false });
+        assert!(to_text(&s).contains("Audio on Doppler on Ambience off\n"));
+        assert_eq!(parse(&to_text(&s)).unwrap().0, s);
+        let (s, _) = parse(&format!("{SAMPLE}Audio Ambience off\n")).unwrap();
+        assert!(s.audio.on && !s.audio.ambience);
     }
 
     /// #423: `Recording` keeps the rest of its line (spaces included, a comment cut off) and round-trips.
@@ -2154,6 +2230,19 @@ mod tests {
         Shake gantry proximity 2\n\
         Shake fly handheld 0.5 Radius 3\n\
         Shot 0 fly FadeIn 0.5\nShot 4 dolly Speed 0.5 FadeOut 1\nShot 9 gantry\nShot 9.5 keyed\n";
+
+    /// #609: `Stop car N At x y z [Decel A]` parses with its default, round-trips, a second line for a car replaces the first
+    /// and a bad one is skipped with a warning.
+    #[test]
+    fn stop_lines_parse_and_round_trip() {
+        let text = "Race Track 6 Cars 10 4\nStop car 0 At -558 -31 -1095\nStop car 1 At 1 2 3 Decel 5.5\nStop car 1 At 4 5 6 Decel 9\nStop car 0 At 1 2\nStop car 0 At 1 2 3 Decel 99\nStop leader At 1 2 3\nShot 0 x\nCamera x static Eye 0 0 0 At 1 0 0\n";
+        let (s, w) = parse(text).unwrap();
+        assert_eq!(w.len(), 3, "{w:?}");
+        assert_eq!(s.race.stops, [StopDef { car: 0, at: Vec3::new(-558.0, -31.0, -1095.0), decel: STOP_DECEL }, StopDef { car: 1, at: Vec3::new(4.0, 5.0, 6.0), decel: 9.0 }]);
+        let (s2, w2) = parse(&to_text(&s)).unwrap();
+        assert!(w2.is_empty(), "{w2:?}");
+        assert_eq!(s2.race.stops, s.race.stops);
+    }
 
     #[test]
     fn paths_round_trip() {

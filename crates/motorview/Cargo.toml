@@ -15,7 +15,12 @@ glam = { version = "0.34.1", features = ["bytemuck"] }
 bytemuck = { version = "1.25.2", features = ["derive"] }
 pollster = "1.0.1"
 motor-sim = { path = "../motor-sim" }
+# multiplayer (#7 phase 3): the client side of the game and of motornetbot
+motor-net = { path = "../motor-net" }
 motor-audio = { path = "../motor-audio" }
+# the debug log motorhead.log (#637); `log` is the facade wgpu and winit already log through
+motor-log = { path = "../motor-log" }
+log = "0.4.34"
 gilrs = "0.11.2"
 arboard = { version = "3.7.0", default-features = false, features = ["wayland-data-control"] }
 font8x8 = { version = "0.3.1", default-features = false }
@@ -31,6 +36,13 @@ miniz_oxide = "0.8.9"
 # Lap Analysis (#429 phase 4): the system file dialog (same version and features as motorinstall)
 rfd = "0.15"
 gltf = { version = "1.4.1", default-features = false, features = ["import", "utils", "names"] }
+
+# push to talk (#569): a virtual keyboard through uinput on Linux, SendInput on Windows
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_UI_Input_KeyboardAndMouse"] }
 
 [build-dependencies]
 winresource = "0.1.34"

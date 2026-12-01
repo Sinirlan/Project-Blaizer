@@ -13,25 +13,26 @@
 //! Up/W throttle, Down/S brake/reverse, Left/A Right/D steer, R respawn, Backspace restart race.
 //! Free camera (Tab toggles): WASD move, Q/E down/up, Shift fast, Shift+wheel speed, arrows or right-drag look.
 //! Free camera grabs the mouse (mouse look); Esc releases it, left click grabs it again.
-//! The race is paused in free camera; P runs it.
+//! The race is paused in free camera; Space runs it.
 //! Both: 1-8 track, C next car, L racing line, V camera, B look back, F fog, H shadows, M car shading, G halos, [ ] brightness,
 //! F9 Classic/Remaster graphics, K Enhanced car paint, J dynamic lights, Ctrl+F flashlight (a torch cone at the camera, Classic and Remaster),
 //! U MSAA and O colour grade (Remaster),
 //! F3 debug overlay (FPS, camera, crosshair target), F4 wire style (lines, solid, check; Shift+F4 back), Esc exit (asks first).
-//! Menu bar along the top (\ hides it): every option by topic, with its key. Space: command search (#436, `command.rs`).
+//! Menu bar along the top (\ hides it): every option by topic, with its key. F1: command search (#436, `command.rs`).
 //! The F3 card has a copy button: its values as Markdown to the clipboard.
-//! Debug (see `BINDS`): P pause, . single step, - / = time scale, N focus car, I inspect target,
-//! F6 sim panel, F7 car gizmos, F8 track gizmos, F2 collision faces, F12 screenshot.
-//! Render debug: F10 shading view (normals, UV checker, texture, lighting, depth), F1 pass
+//! Debug (see `BINDS`): Space pause, . single step, - / = time scale, N focus car, I inspect target,
+//! F6 sim panel, F7 car gizmos, F8 track gizmos, F2 collision faces, F12 screenshot
+//! (`screenshots/motorview-NNNN.png` under the working directory).
+//! Render debug: F10 shading view (normals, UV checker, texture, lighting, depth), Shift+F1 pass
 //! panel (then 1-9 hide passes, 0 unlimited view distance; off when the game's settings.cfg is read, see below), Z bounding
 //! volumes, X light ranges. Data: T browser (textures, scene objects, cars; PgUp/PgDn,
 //! Home/End, Enter jumps to the next object), I pins the target's full data (texture preview).
 //! ` (or F11) tuning window (egui): car parameters, camera offsets, render options, debug layers.
-//! Ctrl+E world-fill editor (re-notes/12-world-fill.md 12.5): Ctrl / Ctrl+Shift keys, Space (or Help > Shortcuts) finds them.
+//! Ctrl+E world-fill editor (re-notes/12-world-fill.md 12.5): Ctrl / Ctrl+Shift keys, F1 (or Help > Shortcuts) finds them.
 
 use glam::Vec3;
 use motor_sim::replay::{Header, Recording};
-use motor_sim::{AiRow, Difficulty, Input, Pedals, Rules, SteerKeys};
+use motor_sim::{AiRow, AiStyle, Difficulty, Input, Pedals, Rules, SteerKeys};
 use motorview::debug::{self, ColCache, Gizmos, Layers, TrackCache};
 use motorview::drive::{self, CamMode, FrameParts, PoseCam, Session};
 use motorview::ghost::{self, Follow, Sync as GhostSync, ViewerGhost};
@@ -70,15 +71,24 @@ mod ribbon;
 mod status;
 mod transport;
 
-const USAGE: &str = "usage: motorview [installed_game] [--track N] [--car NN] [--free [--drive-free]] [--difficulty easy|medium|hard|beginner] \
-                     [--shot out.png [--view chase|side|near|hood|quarter|top] [--cam chase|far|incar|bumper] [--sim-seconds S [--seek S]] [--sim-toast running|paused] [--replay FILE.mhr] [--size WxH] [--eye X,Y,Z --at X,Y,Z] [--cam-pose X,Y,Z,M0..M8[,ZOOM]] [--lineup N,N,..] [--car-states FILE] [--overlay] [--wireframe [lines|solid|check]] [--backdrop R,G,B] [--sky-lines N] [--sky-stretch] [--confirm-exit [unsaved|changes|both]] [--confirm-switch track|car] [--confirm-cine close|new|open|exit] [--confirm-world] [--solid-ui] [--debug car,all,track,col,bounds,lights,probes] [--debug-view normals|uv|texture|lighting|depth|lampshadow] [--hide world,sky,props,bodies,wheels,sprites,skids,shadows,blades,shafts,halos] [--racing-line] [--limited-distance|--unlimited-distance|--view-distance PERCENT] [--flashlight] [--car-sheet sheet.png] [--ortho-views DIR [--ortho-scale PX_PER_M] [--ortho-frame M] [--ortho-sides front,rear,..]] [--env-cube cube.png] [--paint R,G,B/R,G,B/R,G,B [--car-finish gloss|metallic|pearl[,F,F]]] [--swap-mesh] [--no-settings] [--cars-dir DIR] [--classic] [--inspect] [--ghost FILE.ghl|.mhr [--ghost-sync lap|loop] [--ghost-window] [--ghost-follow ghost|SLOT] [--ghost-shot out.png [--ghost-cam chase|far|incar|bumper|tv]]] [--tune [car|camera|fog|sky|lamps|carlights|world|ghost|cine|sim]] [--menu [view|sim|render|remaster|debug|world|ghost|cine|help] [--ribbon-flyout GROUP] [--ribbon-pick car|track|NAME]] [--tune-search TEXT] [--command [TEXT]] [--tune-set KEY=VALUE,... (mass, acc-force, gear-2-top, centre-of-mass-y, chase-eye-y, max-lag, gravity)] [--changes] [--wgsl NAME=VALUE]... [--browse textures|props|cars[:N]] [--panel] [--focus N] [--dump] [--car-shading flat|gouraud|reflection] [--car-detail low|medium|high] [--remaster [--no-enhanced-paint] [--no-dynamic-lights] [--no-msaa] [--no-hdr] [--grass off|short|full|ultra] [--grass-range P] [--car-lod-distance P] [--fog-strength P] [--fog-tune key=value,...] [--shadows classic|real] [--skids off|on|detailed] [--water on|off] [--trees on|off] [--water-reflect sky|scene] [--local-light on|off [--local-tune OCCLUSION,BOUNCE]] [--texture-pack on|off] [--colour-grade] [--brake-preview 0..1]]] \
+const USAGE: &str = "usage: motorview [installed_game] [--track N] [--car NN] [--free [--drive-free]] [--difficulty easy|medium|hard|beginner] [--ai-style classic|rivals] [--weather dry|light|rain [--lightning T]] [--hover] \
+                     [--shot out.png [--view chase|side|near|hood|quarter|top] [--cam chase|far|incar|bumper] [--sim-seconds S [--seek S]] [--emblem P[@S]] [--car-grime WET,DIRT] [--cam-wet P] [--sim-toast running|paused] [--replay FILE.mhr] [--size WxH] [--eye X,Y,Z --at X,Y,Z] [--cam-pose X,Y,Z,M0..M8[,ZOOM]] [--lineup N,N,..] [--car-states FILE] [--world-colours FILE.wcol] [--overlay] [--wireframe [lines|solid|check]] [--backdrop R,G,B] [--sky-lines N] [--sky-stretch] [--sky classic|hdri|dynamic] [--sky-time S] [--sun AZ,EL] [--night DEG] [--time H[:MM]|own|dawn|noon|dusk|night [--day-minutes M]] [--cloud-quality low|medium|high] [--confirm-exit [unsaved|changes|both]] [--confirm-switch track|car] [--confirm-cine close|new|open|exit] [--confirm-world] [--solid-ui] [--debug car,all,track,col,bounds,lights,probes,ai] [--ai-debug] [--debug-view normals|uv|texture|lighting|depth|lampshadow|shares|sunshare|lampshare|smooth|tint|pools|night|cascades|gate|lift|unshaded|rt-match|rt-dist|rt-inst] [--no-rt] [--hide world,sky,props,bodies,wheels,sprites,skids,shadows,blades,shafts,halos,wet,rain,spray] [--net-scene] [--racing-line] [--limited-distance|--unlimited-distance|--view-distance PERCENT] [--flashlight] [--car-sheet sheet.png] [--ortho-views DIR [--ortho-scale PX_PER_M] [--ortho-frame M] [--ortho-sides front,rear,..]] [--env-cube cube.png] [--paint R,G,B/R,G,B/R,G,B [--car-finish gloss|metallic|pearl[,F,F]]] [--swap-mesh] [--no-settings] [--cars-dir DIR] [--classic] [--inspect] [--ghost FILE.ghl|.mhr [--ghost-sync lap|loop] [--ghost-window] [--ghost-follow ghost|SLOT] [--ghost-shot out.png [--ghost-cam chase|far|incar|bumper|tv]]] [--tune [car|camera|fog|sky|lamps|carlights|world|ghost|cine|sim]] [--menu [view|sim|render|remaster|debug|world|ghost|cine|help] [--ribbon-flyout GROUP] [--ribbon-pick car|track|NAME]] [--tune-search TEXT] [--command [TEXT]] [--tune-set KEY=VALUE,... (mass, acc-force, gear-2-top, centre-of-mass-y, chase-eye-y, max-lag, gravity)] [--changes] [--wgsl NAME=VALUE] [--const NAME=VALUE]... [--browse textures|props|cars[:N]] [--panel] [--focus N] [--dump] [--car-shading flat|gouraud|reflection|glenz] [--car-detail low|medium|high] [--remaster [--no-enhanced-paint] [--no-dynamic-lights] [--no-msaa] [--no-hdr] [--grass off|short|full|ultra] [--grass-range P] [--car-lod-distance P] [--fog-strength P] [--fog-tune key=value,...] [--shadows classic|real] [--skids off|on|detailed] [--water on|off] [--trees on|off] [--water-reflect sky|scene] [--glass off|reflective|ssr] [--rt-reflections on|off] [--rt-shadows on|off] [--rt-sun-shadows on|off] [--rt-lamp-shadows on|off] [--rt-fog-beams on|off] [--rt-ao on|off] [--rt-softness PCT] [--rt-refl-distance M] [--rt-ao-reach M] [--local-light on|off [--local-tune OCCLUSION,BOUNCE]] [--texture-pack on|off] [--colour-grade] [--brake-preview 0..1]]] \
                      [--cine FILE.cine [--export-tv | --render out.mp4 [--from S] [--to S] [--fps N] [--codec h264|hevc|nvenc|png] [--no-audio] | --shot out.png --at-time S | --cine-edit [--shot out.png [--at-time S] [--cine-preview air|selected] [--cine-sel N] [--cine-gizmo move|rotate]]] [--size WxH] [--classic|--remaster ...]] \
-                     [--fill-auto [--seed S] [--force]] [--probes-stats [--track N|all]] [--export-body N OUT.obj [--cars-dir DIR]] [--export-blueprint N OUT.glb [--cars-dir DIR]] [--check-model N [--cars-dir DIR]] [--car-source imported|generated|original] [--world-edit [--world-gizmo move|rotate[:N]] [--world-holes off|on] [--world-select N|none] [--paused] [--world-tool KIND] [--world-stamp N] [--world-water N] [--world-grass N] [--world-capture X Z]]";
+                     [--fill-auto [--seed S] [--force]] [--probes-stats [--track N|all]] [--bake-shelter [--track N|all]] [--export-body N OUT.obj [--cars-dir DIR]] [--export-blueprint N OUT.glb [--cars-dir DIR]] [--check-model N [--cars-dir DIR]] [--car-source imported|generated|original] [--world-edit [--world-gizmo move|rotate[:N]] [--world-holes off|on] [--world-select N|none] [--paused] [--world-tool KIND] [--world-stamp N] [--world-water N] [--world-grass N] [--world-glass N] [--world-capture X Z] [--world-hide X Z] [--world-cover X Z auto|covered|open auto|on|off]]";
 
 struct Args {
     root: PathBuf,
     /// `--fog-tune key=value,...` over the track's own fog (applied once the track is known)
     fog_tune: Option<String>,
+    /// REMASTER `--sun AZ,EL` (#635): the Dynamic sky's sun placed by hand, over the track's recipe
+    sun: Option<[f32; 2]>,
+    /// REMASTER `--night DEG` (#444 phase 5): the Dynamic sky's sun placed DEG degrees under the horizon (the track's night)
+    night: Option<f32>,
+    /// REMASTER `--time H[:MM]|own|dawn|noon|dusk|night` (#444 phases 7, 8): the Dynamic sky's time of day (the sun on the track's day arc)
+    time: Option<motorview::render::TimeOfDay>,
+    /// --day-minutes M (#444 phase 7 stage B): a whole day takes M real minutes of the race's clock (with --time, else from
+    /// the track's own hour)
+    day_minutes: Option<f32>,
     track: u32,
     car: u32,
     free: bool,
@@ -109,6 +119,14 @@ struct Args {
     cars_dir: Option<PathBuf>,
     cam: CamMode,
     sim_seconds: f32,
+    /// DEBUG (#719): `--emblem P[@S]`, the podium emblem of place P (1..3) shown S seconds after a pretend finish
+    emblem: Option<(usize, f32)>,
+    /// REMASTER rain (#201 phase 5): `--car-grime WET,DIRT`, every car's wet paint and mud forced
+    car_grime: Option<[f32; 2]>,
+    /// REMASTER rain (#201 phase 6): `--cam-wet P`, the camera lens's wetness forced (0..1)
+    cam_wet: Option<f32>,
+    /// #201 phase 7 `--lightning T`: one extra lightning strike at race time T, straight ahead (a wet race)
+    lightning: Option<f32>,
     /// shot: draw the sim-state toast at age 0 (`--sim-toast running|paused`)
     sim_toast: Option<bool>,
     /// `--seek S`: after `--sim-seconds`, jump back to timeline second S (#60)
@@ -117,6 +135,12 @@ struct Args {
     replay: Option<PathBuf>,
     size: (u32, u32),
     difficulty: Difficulty,
+    /// #577: how the AI cars drive (`--ai-style`)
+    ai_style: AiStyle,
+    /// #201: the race's weather (`--weather`): wet grip and the Remaster rain look
+    weather: motor_sim::Weather,
+    /// #712: the game's greatscott cheat (`--hover`): every car hovers, wheels folded
+    hover: bool,
     /// shot camera eye and target, game coordinates
     eye: Option<Vec3>,
     at: Option<Vec3>,
@@ -127,6 +151,9 @@ struct Args {
     lineup: Option<Vec<u32>>,
     /// `--car-states FILE`: per slot the original's pose, set after the shot's sim seconds (#275)
     car_states: Option<PathBuf>,
+    /// DEBUG `--world-colours FILE`: the world drawn with the corner colours of a set from
+    /// `examples/lightsplit.rs` (#444 phase 1; `lightsplit::apply`)
+    world_colours: Option<PathBuf>,
     /// shot: debug overlay and crosshair, wireframe, exit requester
     overlay: bool,
     wireframe: WireStyle,
@@ -157,6 +184,8 @@ struct Args {
     panel: bool,
     focus: Option<usize>,
     dump: bool,
+    /// REMASTER ray tracing (#625): may the device be asked for it (settings.cfg `RayTracing`; `--no-rt` clears it)
+    rt: bool,
     car_shading: CarShading,
     car_detail: CarDetail,
     mode: RenderMode,
@@ -166,6 +195,8 @@ struct Args {
     /// shot: render debug view, hidden passes, the track's own far plane, pinned target, browser
     shade: DebugShade,
     hide: Passes,
+    /// `--net-scene` (#706): the scene objects a network race leaves out are dropped too (`Props::drop_for_net`)
+    net_scene: bool,
     /// `--racing-line`: the red AI racing line on the road in a shot (off like the window's L key; #194)
     racing_line: bool,
     limited: bool,
@@ -193,21 +224,31 @@ struct Args {
     fill_gizmo: Option<(fill_gizmo::Mode, usize)>,
     /// `--world-tool KIND`: a place tool armed in the shot (`ground`, `block`, `plant` ...)
     world_tool: Option<Kind>,
+    /// `--world-tool lamp-row`: the lamp tool armed in Row mode (#673 phase 2)
+    world_lamp_row: bool,
+    /// `--world-tool lamp-light` (#687): the lamp tool with its LIGHT popup held open
+    world_lamp_light: bool,
     /// `--world-capture X Z`: "New stamp" clicked on the topmost world triangle over game point (X, Z), fitted round its
     /// building (#475)
     world_capture: Option<(f32, f32)>,
+    /// `--world-hide X Z` (#687 phase 2): the Hide tool clicked on the topmost world triangle over game point (X, Z)
+    world_hide: Option<(f32, f32)>,
+    /// `--world-cover X Z RAIN SHADE` (#649): a cover box on the topmost world triangle over game point (X, Z)
+    world_cover: Option<(f32, f32, motorview::procgen::fill::CoverRain, motorview::procgen::fill::CoverShade)>,
     /// `--world-stamp N`: stamp N of the fill selected in the shot (its box, gizmo and cut triangles, #466)
     world_stamp: Option<usize>,
     /// `--world-water N` / `--world-grass N` (#476): water body N / grass body N of the fill selected in the shot (their rows)
     world_water: Option<usize>,
     world_grass: Option<usize>,
+    /// `--world-glass N` (#626 phase 2): glass style N of the fill selected in the shot (the Glass card, its outline)
+    world_glass: Option<usize>,
     /// `--world-holes off|on` (#474): the hole finder in the shot (default on; the interactive editor opens with it off)
     world_holes: bool,
     /// `--world-select N|none` (#474): the selected piece in the shot (absent: piece 0, or the `--world-gizmo` piece)
     world_select: Option<Option<usize>>,
     /// `--paused` (#474): the sim paused in the shot (status bar PAUSED, as the editor opens)
     paused: bool,
-    /// `--track all` (every track: `--fill-auto`, `--probes-stats`)
+    /// `--track all` (every track: `--fill-auto`, `--probes-stats`, `--bake-shelter`)
     all_tracks: bool,
     /// REMASTER: generate `remaster/fill/trackNN.fill` (12-world-fill 12.4) and exit
     fill_auto: bool,
@@ -216,6 +257,8 @@ struct Args {
     force: bool,
     /// REMASTER: bake the irradiance probes (probes.rs), print counts and times, exit
     probes_stats: bool,
+    /// Rain (#736): bake the sim's shelter map (shelter_bake.rs) into assets/weather/shelter/ (run from the repo), exit
+    bake_shelter: bool,
     /// REMASTER (#292): `--export-body N OUT`: car N's generated body as OBJ (procgen/bodyobj.rs), exit
     export_body: Option<(u32, PathBuf)>,
     /// REMASTER (#478): `--export-blueprint N OUT.glb`: car N as a model-file blueprint (procgen/blueprint.rs), exit
@@ -267,6 +310,27 @@ impl Args {
     }
 }
 
+/// #760: `--rt-* on` names an effect: the master turns on, and with it off in the settings the other effects go off, so
+/// exactly the named ones trace.
+fn rt_named(r: &mut RemasterView) {
+    if !r.rt {
+        (r.rt_reflections, r.rt_sun_shadows, r.rt_lamp_shadows, r.rt_fog_beams, r.rt_ao) = (false, false, false, false, false);
+    }
+    r.rt = true;
+}
+
+/// #760: the `on|off` value of a `--rt-*` switch (`on` names the effect, `rt_named`)
+fn rt_switch(r: &mut RemasterView, flag: &str, v: &str) -> Result<bool, String> {
+    match v.to_ascii_lowercase().as_str() {
+        "on" => {
+            rt_named(r);
+            Ok(true)
+        }
+        "off" => Ok(false),
+        _ => Err(format!("bad {flag} (on|off)")),
+    }
+}
+
 fn parse_args() -> Result<Args, String> {
     let mut it = std::env::args().skip(1).peekable();
     // the game's graphics options (settings.cfg, everything but the window) are the baseline, so what is
@@ -276,13 +340,18 @@ fn parse_args() -> Result<Args, String> {
     if let Some(l) = &loaded {
         println!("settings: {}", l.path.display());
     }
-    // #398: the Constants page's live values; headless shots keep the source's values (golden, byte identity)
-    if !std::env::args().any(|x| x == "--no-settings" || x == "--shot") {
+    // #398: the Constants page's live values; headless shots keep the source's values (golden, byte identity), and so
+    // does the shipped shelter map (#736)
+    if !std::env::args().any(|x| x == "--no-settings" || x == "--shot" || x == "--bake-shelter") {
         motorview::consts::load_overrides();
     }
     let mut a = Args {
         root: PathBuf::new(),
         fog_tune: None,
+        sun: None,
+        night: None,
+        time: None,
+        day_minutes: None,
         track: 2,
         car: 1,
         free: false,
@@ -302,16 +371,24 @@ fn parse_args() -> Result<Args, String> {
         cars_dir: None,
         cam: CamMode::Chase,
         sim_seconds: 0.0,
+        emblem: None,
+        car_grime: None,
+        cam_wet: None,
+        lightning: None,
         sim_toast: None,
         seek: None,
         replay: None,
         size: (1280, 720),
         difficulty: Difficulty::Medium,
+        ai_style: AiStyle::Classic,
+        weather: motor_sim::Weather::Dry,
+        hover: false,
         eye: None,
         at: None,
         cam_pose: None,
         lineup: None,
         car_states: None,
+        world_colours: None,
         overlay: false,
         wireframe: WireStyle::Off,
         backdrop: None,
@@ -335,15 +412,18 @@ fn parse_args() -> Result<Args, String> {
         panel: false,
         focus: None,
         dump: false,
+        rt: loaded.as_ref().is_none_or(|l| l.ray_tracing),
         all_tracks: false,
         fill_auto: false,
         fill_seed: 1,
         force: false,
         probes_stats: false,
+        bake_shelter: false,
         export_body: None,
         export_blueprint: None,
         check_model: None,
         shade: DebugShade::Off,
+        net_scene: false,
         hide: Passes { skids: loaded.as_ref().is_none_or(|l| l.skid_marks), ..Passes::default() },
         racing_line: false,
         // the game clips at its view distance (the fog's clip guard sits there); without settings the viewer is unlimited
@@ -384,12 +464,17 @@ fn parse_args() -> Result<Args, String> {
         fill_gizmo: None,
         world_stamp: None,
         world_water: None,
+        world_glass: None,
         world_grass: None,
         world_holes: true,
         world_select: None,
         paused: false,
         world_capture: None,
+        world_hide: None,
+        world_cover: None,
         world_tool: None,
+        world_lamp_row: false,
+        world_lamp_light: false,
     };
     let mut root = None;
     while let Some(x) = it.next() {
@@ -401,6 +486,7 @@ fn parse_args() -> Result<Args, String> {
             },
             "--fill-auto" => a.fill_auto = true,
             "--probes-stats" => a.probes_stats = true,
+            "--bake-shelter" => a.bake_shelter = true,
             "--export-body" => {
                 let car = val("--export-body")?.parse().map_err(|_| "--export-body N OUT.obj: bad car number")?;
                 a.export_body = Some((car, val("--export-body")?.into()));
@@ -431,6 +517,27 @@ fn parse_args() -> Result<Args, String> {
                 a.sky_lines = v.parse().ok().filter(|n: &f32| *n > 0.0).ok_or(format!("bad --sky-lines {v} (a line count above 0)"))?;
             }
             "--sky-stretch" => a.sky_stretch = true,
+            // REMASTER sky source (09-remaster 9.32, #439) and the Dynamic sky's cloud clock held at S seconds (DEBUG)
+            "--sky" => a.remaster.sky = motorview::render::SkySource::parse(&val("--sky")?).ok_or("bad --sky (classic|hdri|dynamic)")?,
+            "--sky-time" => a.remaster.sky_time = Some(val("--sky-time")?.parse().map_err(|_| "bad --sky-time")?),
+            "--sun" => {
+                let v = val("--sun")?;
+                let p: Vec<f32> = v.split(',').map(|x| x.trim().parse()).collect::<Result<_, _>>().map_err(|_| format!("bad --sun {v} (AZIMUTH,ELEVATION in degrees)"))?;
+                a.sun = Some(<[f32; 2]>::try_from(p).map_err(|_| format!("bad --sun {v} (AZIMUTH,ELEVATION in degrees)"))?);
+            }
+            "--time" => {
+                let v = val("--time")?;
+                a.time = Some(motorview::render::TimeOfDay::parse(&v).ok_or(format!("bad --time {v} (H, H:MM in 0..24, own, dawn, noon, dusk or night)"))?);
+            }
+            "--day-minutes" => {
+                let v = val("--day-minutes")?;
+                a.day_minutes = Some(v.parse().ok().filter(|m: &f32| *m >= 0.0 && m.is_finite()).ok_or(format!("bad --day-minutes {v} (real minutes a whole day takes, 0 = still)"))?);
+            }
+            "--night" => {
+                let v = val("--night")?;
+                a.night = Some(v.parse().ok().filter(|d: &f32| (0.0..=90.0).contains(d)).ok_or(format!("bad --night {v} (degrees under the horizon, 0..90)"))?);
+            }
+            "--cloud-quality" => a.remaster.cloud_quality = motorview::render::CloudQuality::parse(&val("--cloud-quality")?).ok_or("bad --cloud-quality (low|medium|high)")?,
             "--backdrop" => {
                 let v = val("--backdrop")?;
                 let c: Vec<u8> = v.split(',').map(|x| x.trim().parse()).collect::<Result<_, _>>().map_err(|_| format!("bad --backdrop {v} (R,G,B 0..255)"))?;
@@ -469,12 +576,19 @@ fn parse_args() -> Result<Args, String> {
             }
             "--confirm-world" => a.confirm_world = true,
             "--solid-ui" => a.solid_ui = true,
-            "--debug" => a.layers = Layers::parse(&val("--debug")?)?,
+            "--debug" => {
+                let ai = a.layers.ai;
+                a.layers = Layers::parse(&val("--debug")?)?;
+                a.layers.ai |= ai;
+            }
+            // #577: each AI car's mode and the lane it steers to (the layer `ai` of --debug)
+            "--ai-debug" => a.layers.ai = true,
             "--panel" => a.panel = true,
             "--debug-view" => {
                 let v = val("--debug-view")?;
                 a.shade = DebugShade::parse(&v).ok_or(format!("unknown debug view {v}"))?;
             }
+            "--net-scene" => a.net_scene = true,
             "--hide" => a.hide = Passes::hide(&val("--hide")?)?,
             "--racing-line" => a.racing_line = true,
             "--flashlight" => a.flashlight = true,
@@ -507,6 +621,18 @@ fn parse_args() -> Result<Args, String> {
                 }
             }
             "--changes" => a.changes = true,
+            // a `tunable!` set for this run (its name, or its full key where two share one): the Rust side's `--wgsl`
+            "--const" => {
+                let v = val("--const")?;
+                let (n, x) = v.split_once('=').map(|(n, x)| (n.trim(), x.trim())).ok_or("bad --const (NAME=VALUE)")?;
+                let x: f64 = x.parse().map_err(|_| format!("bad --const value {x}"))?;
+                let hits: Vec<_> = motor_tune::TUNABLES.iter().filter(|t| t.meta().key() == n || t.meta().name == n).collect();
+                match hits.as_slice() {
+                    [t] => t.set_value(x),
+                    [] => return Err(format!("--const: no tunable {n}")),
+                    _ => return Err(format!("--const: {n} names {} tunables, give the full key", hits.len())),
+                }
+            }
             "--wgsl" => {
                 let v = val("--wgsl")?;
                 let (n, x) = v.split_once('=').ok_or("bad --wgsl (NAME=VALUE)")?;
@@ -535,7 +661,10 @@ fn parse_args() -> Result<Args, String> {
             }
             "--world-tool" => {
                 let v = val("--world-tool")?;
-                a.world_tool = Some(Kind::ALL.into_iter().find(|k| k.name() == v).ok_or("--world-tool ground|block|wall|hill|patch|skirt|water|plant|cloud|object")?);
+                a.world_lamp_row = v == "lamp-row";
+                a.world_lamp_light = v == "lamp-light";
+                let v = if a.world_lamp_row || a.world_lamp_light { "lamp" } else { v.as_str() };
+                a.world_tool = Some(Kind::ALL.into_iter().find(|k| k.name() == v).ok_or("--world-tool ground|block|wall|hill|patch|skirt|water|plant|cloud|object|lamp|glass|hide|cover|cliff|lamp-row|lamp-light")?);
                 a.world_edit = true;
             }
             "--world-stamp" => {
@@ -544,6 +673,10 @@ fn parse_args() -> Result<Args, String> {
             }
             "--world-water" => {
                 a.world_water = Some(val("--world-water")?.parse().map_err(|_| "--world-water N")?);
+                a.world_edit = true;
+            }
+            "--world-glass" => {
+                a.world_glass = Some(val("--world-glass")?.parse().map_err(|_| "--world-glass N")?);
                 a.world_edit = true;
             }
             "--world-grass" => {
@@ -569,6 +702,20 @@ fn parse_args() -> Result<Args, String> {
                 a.world_capture = Some((n(val("--world-capture")?)?, n(val("--world-capture")?)?));
                 a.world_edit = true;
             }
+            "--world-hide" => {
+                let n = |v: String| v.parse::<f32>().map_err(|_| "--world-hide X Z");
+                a.world_hide = Some((n(val("--world-hide")?)?, n(val("--world-hide")?)?));
+                a.world_edit = true;
+            }
+            "--world-cover" => {
+                let n = |v: String| v.parse::<f32>().map_err(|_| "--world-cover X Z RAIN SHADE");
+                let (x, z) = (n(val("--world-cover")?)?, n(val("--world-cover")?)?);
+                let (rw, sw) = (val("--world-cover")?, val("--world-cover")?);
+                let rain = motorview::procgen::fill::CoverRain::ALL.into_iter().find(|r| r.word() == rw).ok_or("--world-cover RAIN: auto, covered or open")?;
+                let shade = motorview::procgen::fill::CoverShade::ALL.into_iter().find(|r| r.word() == sw).ok_or("--world-cover SHADE: auto, on or off")?;
+                a.world_cover = Some((x, z, rain, shade));
+                a.world_edit = true;
+            }
             "--world-gizmo" | "--fill-gizmo" => {
                 let v = val("--world-gizmo")?;
                 let (k, n) = v.split_once(':').unwrap_or((&v, "0"));
@@ -587,6 +734,7 @@ fn parse_args() -> Result<Args, String> {
                 a.browse = Some((Tab::parse(t).ok_or("--browse textures|props|cars[:N]")?, n.parse().map_err(|_| "bad --browse index")?));
             }
             "--dump" => a.dump = true,
+            "--no-rt" => a.rt = false,
             "--focus" => a.focus = Some(val("--focus")?.parse().map_err(|_| "bad --focus")?),
             "--remaster" => a.mode = RenderMode::Remaster,
             "--classic" => a.mode = RenderMode::Classic,
@@ -651,6 +799,35 @@ fn parse_args() -> Result<Args, String> {
                 "scene" => true,
                 _ => return Err("bad --water-reflect (sky|scene)".into()),
             },
+            "--glass" => a.remaster.glass = motorview::render::GlassLevel::parse(&val("--glass")?).ok_or("bad --glass (off|reflective|ssr)")?,
+            // REMASTER ray tracing (#625 phase 2): the paint mirrors the traced scene (no effect without RT)
+            "--rt-reflections" => a.remaster.rt_reflections = rt_switch(&mut a.remaster, "--rt-reflections", &val("--rt-reflections")?)?,
+            // REMASTER ray tracing (#625 phases 4-5, #743): the sun's, lamps' and fog beams' shadows traced (with Shadows Real /
+            // Light shadows / volumetric fog; no effect without RT); #760 phase 2: one switch each, this flag sets all three
+            "--rt-shadows" => {
+                let on = rt_switch(&mut a.remaster, "--rt-shadows", &val("--rt-shadows")?)?;
+                (a.remaster.rt_sun_shadows, a.remaster.rt_lamp_shadows, a.remaster.rt_fog_beams) = (on, on, on);
+            }
+            "--rt-sun-shadows" => a.remaster.rt_sun_shadows = rt_switch(&mut a.remaster, "--rt-sun-shadows", &val("--rt-sun-shadows")?)?,
+            "--rt-lamp-shadows" => a.remaster.rt_lamp_shadows = rt_switch(&mut a.remaster, "--rt-lamp-shadows", &val("--rt-lamp-shadows")?)?,
+            "--rt-fog-beams" => a.remaster.rt_fog_beams = rt_switch(&mut a.remaster, "--rt-fog-beams", &val("--rt-fog-beams")?)?,
+            // REMASTER ray tracing (#742): the ambient occlusion traced (with --ssao above 0; no effect without RT)
+            "--rt-ao" => a.remaster.rt_ao = rt_switch(&mut a.remaster, "--rt-ao", &val("--rt-ao")?)?,
+            // REMASTER ray tracing (#760 phase 2): the traced shadows' softness (%), the reflection distance (m), the traced
+            // occlusion's reach (m)
+            "--rt-softness" => {
+                let (lo, hi) = RemasterView::RT_SOFTNESS;
+                a.remaster.rt_softness = val("--rt-softness")?.parse::<u32>().map_err(|_| "bad --rt-softness")?.clamp(lo, hi);
+            }
+            "--rt-refl-distance" => {
+                let (lo, hi) = RemasterView::RT_REFL_DISTANCE;
+                a.remaster.rt_refl_distance = val("--rt-refl-distance")?.parse::<u32>().map_err(|_| "bad --rt-refl-distance")?.clamp(lo, hi);
+            }
+            "--rt-ao-reach" => {
+                let (lo, hi) = RemasterView::RT_AO_REACH;
+                let m = val("--rt-ao-reach")?.parse::<f32>().map_err(|_| "bad --rt-ao-reach")?;
+                a.remaster.rt_ao_reach = ((m * 100.0).round().max(0.0) as u32).clamp(lo, hi);
+            }
             "--ssao" => a.remaster.ssao = val("--ssao")?.parse().map_err(|_| "bad --ssao")?,
             "--brake-preview" => a.remaster.car_lights.brake_preview = val("--brake-preview")?.parse().map_err(|_| "bad --brake-preview")?,
             "--lamp-gain" => a.remaster.lamp_lights.gain = val("--lamp-gain")?.parse().map_err(|_| "bad --lamp-gain")?,
@@ -663,6 +840,9 @@ fn parse_args() -> Result<Args, String> {
                     _ => Difficulty::Medium,
                 }
             }
+            "--ai-style" => a.ai_style = AiStyle::parse(&val("--ai-style")?).ok_or("--ai-style classic|rivals")?,
+            "--weather" => a.weather = motor_sim::Weather::parse(&val("--weather")?).ok_or("--weather dry|light|rain")?,
+            "--hover" => a.hover = true,
             "--shot" => a.shot = Some(val("--shot")?.into()),
             "--car-sheet" => a.car_sheet = Some(val("--car-sheet")?.into()),
             "--ortho-views" => a.ortho_views = Some(val("--ortho-views")?.into()),
@@ -727,11 +907,26 @@ fn parse_args() -> Result<Args, String> {
                 a.lineup = Some(v);
             }
             "--car-states" => a.car_states = Some(val(&x)?.into()),
+            "--world-colours" => a.world_colours = Some(val(&x)?.into()),
             "--sim-toast" => a.sim_toast = Some(match val("--sim-toast")?.as_str() { "paused" => true, "running" => false, _ => return Err("--sim-toast: paused or running".into()) }),
+            "--emblem" => {
+                let v = val("--emblem")?;
+                let (p, t) = v.split_once('@').unwrap_or((&v, "4"));
+                let p: usize = p.parse().ok().filter(|p| (1..=3).contains(p)).ok_or("--emblem: place 1, 2 or 3 [@seconds]")?;
+                a.emblem = Some((p - 1, t.parse().map_err(|_| "--emblem: bad seconds")?));
+            }
             "--sim-seconds" => {
                 a.sim_seconds = val("--sim-seconds")?.parse().map_err(|_| "bad --sim-seconds")?;
                 a.sim_set = true;
             }
+            "--car-grime" => {
+                let v = val("--car-grime")?;
+                let (w, d) = v.split_once(',').ok_or("--car-grime WET,DIRT")?;
+                let num = |x: &str| x.trim().parse::<f32>().map(|x| x.clamp(0.0, 1.0)).map_err(|_| "bad --car-grime");
+                a.car_grime = Some([num(w)?, num(d)?]);
+            }
+            "--lightning" => a.lightning = Some(val("--lightning")?.parse::<f32>().map_err(|_| "bad --lightning")?.max(0.0)),
+            "--cam-wet" => a.cam_wet = Some(val("--cam-wet")?.parse::<f32>().map_err(|_| "bad --cam-wet")?.clamp(0.0, 1.0)),
             "--replay" => a.replay = Some(val("--replay")?.into()),
             "--seek" => a.seek = Some(val("--seek")?.parse().map_err(|_| "bad --seek")?),
             "--size" => {
@@ -770,6 +965,19 @@ fn parse_args() -> Result<Args, String> {
         warnings.iter().for_each(|w| eprintln!("--fog-tune: {w}"));
         a.remaster.fog_tune = Some(f);
     }
+    if let Some(p) = a.sun {
+        a.remaster.sky_recipe = Some(motorview::sky_dyn::Recipe { sun_place: Some(p), ..motorview::sky_dyn::load(&a.root, a.track) });
+    }
+    // #444 phase 5: the night is the Dynamic sky's (`--sun` wins)
+    if let (Some(d), None, None, None) = (a.night, a.sun, a.time, a.day_minutes) {
+        a.remaster.sky = motorview::render::SkySource::Dynamic;
+        a.remaster.sky_recipe = Some(motorview::sky_dyn::night_recipe(motorview::sky_dyn::load(&a.root, a.track), d));
+    }
+    // #444 phase 7: a time of day puts the sun on the track's day arc, through `--sun`'s place if given (`--night` is ignored)
+    if let Some(h) = a.time.or(a.day_minutes.map(|_| motorview::render::TimeOfDay::at(f32::NAN))) {
+        a.remaster.sky = motorview::render::SkySource::Dynamic;
+        a.remaster.time_of_day = Some(motorview::render::TimeOfDay { day_minutes: a.day_minutes.unwrap_or(0.0), ..h });
+    }
     // the ortho views show the car settled on its wheels (frame 0 has them hanging)
     if a.ortho_views.is_some() && !a.sim_set {
         a.sim_seconds = ORTHO_SETTLE;
@@ -782,19 +990,33 @@ fn parse_args() -> Result<Args, String> {
 }
 
 /// Load the render scene and the race session; `player` = drive the last slot yourself, `paint`
-/// = CustomCarColours per car slot.
-fn load(root: &Path, track: u32, cars: &[u32], player: bool, difficulty: Difficulty, paint: &[(usize, scene::CarPaint)]) -> Option<(scene::Scene, Option<Session>)> {
-    let s = match scene::load(root, track, cars, paint) {
+/// = CustomCarColours per car slot; `solids` = the fill's lamp posts are solid (#674: the view draws the World fill, as
+/// the game decides at a race start; the file as saved, so the World Editor's new posts count from the next load).
+#[allow(clippy::too_many_arguments)]
+fn load(root: &Path, track: u32, cars: &[u32], player: bool, difficulty: Difficulty, ai_style: AiStyle, weather: motor_sim::Weather, solids: bool, paint: &[(usize, scene::CarPaint)], world_colours: Option<&Path>) -> Option<(scene::Scene, Option<Session>)> {
+    let mut s = match scene::load(root, track, cars, paint) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("track {track}: {e}");
             return None;
         }
     };
+    // DEBUG (#444 phase 1): before the wet road and the upload copy the world's colours
+    if let Some(Err(e)) = world_colours.map(|p| motorview::lightsplit::apply(&mut s, p)) {
+        eprintln!("--world-colours {e}");
+    }
     println!("{}", s.stats);
-    let sess = match Session::new(root, track, cars, player.then_some(cars.len() - 1), difficulty) {
+    let mut sess = match Session::new(root, track, cars, player.then_some(cars.len() - 1), difficulty) {
         Ok(mut x) => {
             x.set_wheels(&s);
+            // first, as the game and a replay do (`Race::set_weather`)
+            x.race.set_weather(weather);
+            // REMASTER (#674): before the AI style plans round them
+            if solids {
+                let list = motorview::procgen::fill::race_solids(root, track, &x.race.props.meshes);
+                x.race.set_solids(list);
+            }
+            x.race.set_ai_style(ai_style);
             // the viewer keeps its own cameras: no start fly-by
             x.fly_by = false;
             // design choice (#374): the game's fixed physics tick (a paused single step, `STEP_DT`, is one tick at 60 Hz)
@@ -807,6 +1029,12 @@ fn load(root: &Path, track: u32, cars: &[u32], player: bool, difficulty: Difficu
             None
         }
     };
+    // #201: the race's weather (the scene's look and wet road, the sim's grip above)
+    s.set_weather(root, track, weather, sess.as_ref().map(|x| &x.race.world), sess.as_ref().map(|x| &x.race.line));
+    // (`set_wheels` above ran before the weather: the puddles the front wheels' spray finds, #656)
+    if let Some(x) = sess.as_mut() {
+        x.fx.puddles = s.puddles();
+    }
     Some((s, sess))
 }
 
@@ -822,6 +1050,9 @@ fn run_setup(root: &Path, track: u32, cars: &[u32], sess: &Session, difficulty: 
         rules: Rules::Normal,
         manual: me.is_some_and(|r| r.car.manual),
         row: AiRow::Difficulty(difficulty),
+        ai_style: sess.race.ai_style(),
+        weather: sess.race.weather(),
+        shelter: sess.race.world.shelter_grip,
         player,
         cars: cars.to_vec(),
         track_name: motorview::ghost::track_name(root, track).unwrap_or_default(),
@@ -842,8 +1073,10 @@ fn load_run(root: &Path, rec: &Recording) -> Result<(scene::Scene, Session, Vec<
     let mut sess = Session::for_recording(root, rec)?;
     let paint = sess.driver_paints();
     let gloss: Vec<_> = paint.iter().map(|&(i, c)| (i, scene::CarPaint::gloss(c))).collect();
-    let s = scene::load(root, h.track, &h.cars, &gloss).map_err(|e| format!("track {}: {e}", h.track))?;
+    let mut s = scene::load(root, h.track, &h.cars, &gloss).map_err(|e| format!("track {}: {e}", h.track))?;
     println!("{}", s.stats);
+    // #201: the recording's weather (`for_recording` wet the race)
+    s.set_weather(root, h.track, h.weather, Some(&sess.race.world), Some(&sess.race.line));
     sess.set_wheels(&s);
     sess.fly_by = false;
     sess.setup = Some(h.clone());
@@ -904,7 +1137,7 @@ struct DebugState {
     /// I: inspected target, frozen (overlay lines), and its texture layer
     pinned: Option<Vec<String>>,
     pinned_layer: Option<usize>,
-    /// F1 render panel open (digits toggle passes)
+    /// Shift+F1 render panel open (digits toggle passes)
     render_panel: bool,
     passes: Passes,
     /// T data browser and its per-track lists
@@ -952,14 +1185,14 @@ impl DebugState {
         (!self.paused).then(|| dt * self.time_scale())
     }
 
-    /// F1 render panel lines.
+    /// Shift+F1 render panel lines.
     fn render_lines(&self, view: &View) -> Vec<String> {
         if !self.render_panel {
             return Vec::new();
         }
         let on = |b: bool| if b { "[x]" } else { "[ ]" };
         let mut p = self.passes;
-        let mut out = vec!["render (F1 close)".to_string(), format!("F10 shading: {}", view.debug.shade.name())];
+        let mut out = vec!["render (Shift+F1 close)".to_string(), format!("F10 shading: {}", view.debug.shade.name())];
         for (i, help) in Passes::HELP.iter().enumerate() {
             out.push(format!("{}  {} {help}", i + 1, on(*p.get(i).unwrap())));
         }
@@ -1000,6 +1233,10 @@ impl DebugState {
             }
         } else if l.car {
             debug::car(&mut g, sess, sess.focus, false);
+        }
+        if l.ai {
+            let cache = self.track.get_or_insert_with(|| TrackCache::new(&sess.race));
+            debug::ai(&mut g, sess, cache);
         }
         if l.track {
             let cache = self.track.get_or_insert_with(|| TrackCache::new(&sess.race));
@@ -1221,7 +1458,7 @@ enum Act {
     /// Ctrl+Z / Ctrl+Y: the dock's edits, or the Cine sequence's (`App::act`)
     Undo,
     Redo,
-    /// Space: the command search (#436, `command.rs`)
+    /// F1: the command search (#436, `command.rs`)
     Command,
 }
 
@@ -1340,6 +1577,7 @@ impl Bind {
                 Cmd::Gizmo(fill_gizmo::Mode::Rotate) => "world: rotate gizmo",
                 Cmd::Gizmo(fill_gizmo::Mode::Scale) => "world: scale gizmo",
                 Cmd::Level => "world: level selected piece",
+                Cmd::MatchTint(_) => "world: match cliff tint to a track texture",
             },
         }
     }
@@ -1374,7 +1612,7 @@ const BINDS: &[Bind] = &[
     bind(&[K::KeyR], "R", Ctx::Free, Act::ResetCamera),
     bind(&[K::KeyB], "B", Ctx::Free, Act::DriveFree),
     bind(&[K::Tab], "Tab", Ctx::Any, Act::FreeCam),
-    bind(&[K::KeyP], "P", Ctx::Any, Act::Pause),
+    bind(&[K::Space], "Space", Ctx::Any, Act::Pause),
     bind(&[K::Period], ".", Ctx::Any, Act::Step),
     bind(&[K::Minus], "-", Ctx::Any, Act::Slower),
     bind(&[K::Equal], "=", Ctx::Any, Act::Faster),
@@ -1387,7 +1625,7 @@ const BINDS: &[Bind] = &[
     bind(&[K::KeyZ], "Z", Ctx::Any, Act::BoundGizmos),
     bind(&[K::KeyX], "X", Ctx::Any, Act::LightGizmos),
     bind(&[K::F10], "F10", Ctx::Any, Act::Shade),
-    bind(&[K::F1], "F1", Ctx::Any, Act::RenderPanel),
+    bind_mod(SHIFT, &[K::F1], "Shift+F1", Ctx::Any, Act::RenderPanel),
     bind(&[K::KeyT], "T", Ctx::Any, Act::Browse),
     bind(&[K::PageUp], "PgUp", Ctx::Any, Act::BrowseUp),
     bind(&[K::PageDown], "PgDn", Ctx::Any, Act::BrowseDown),
@@ -1420,7 +1658,7 @@ const BINDS: &[Bind] = &[
     bind(&[K::KeyY], "Y", Ctx::Any, Act::GhostWindow),
     bind_mod(SHIFT, &[K::KeyY], "Shift+Y", Ctx::Any, Act::GhostCam),
     bind(&[K::Escape], "Esc", Ctx::Any, Act::Escape),
-    bind(&[K::Space], "Space", Ctx::Any, Act::Command),
+    bind(&[K::F1], "F1", Ctx::Any, Act::Command),
     // fill editor (12-world-fill 12.5): Ctrl / Ctrl+Shift keep the single keys free
     bind_mod(CTRL, &[K::KeyE], "Ctrl+E", Ctx::Any, Act::WorldToggle),
     bind_mod(CTRL | SHIFT, &[K::KeyR], "Ctrl+Shift+R", Ctx::Any, Act::ReloadCars),
@@ -1582,7 +1820,7 @@ fn shot(a: &Args, path: Option<&Path>) -> Result<(), String> {
     // --paint: the followed car's slot (the last without --focus, `Session::with_field`)
     let lineup = a.lineup.clone().unwrap_or_else(|| drive::lineup(car));
     let paint = a.paint.map(|c| (a.focus.unwrap_or(lineup.len() - 1), scene::CarPaint { colours: c, finish: a.car_finish }));
-    let (s, mut sess) = match (&run, &cine_file) {
+    let (mut s, mut sess) = match (&run, &cine_file) {
         (_, Some(_)) => {
             let (s, ss) = cine_race.take().ok_or("no cine race")?;
             (s, Some(ss))
@@ -1591,8 +1829,18 @@ fn shot(a: &Args, path: Option<&Path>) -> Result<(), String> {
             let (s, ss, _) = load_run(&a.root, r)?;
             (s, Some(ss))
         }
-        (None, None) => load(&a.root, track, &lineup, false, a.difficulty, paint.as_slice()).ok_or("could not load track")?,
+        (None, None) => load(&a.root, track, &lineup, false, a.difficulty, a.ai_style, a.weather, a.view().world_fill(), paint.as_slice(), a.world_colours.as_deref()).ok_or("could not load track")?,
     };
+    // #706: the world of a network race
+    if let (true, Some(ss)) = (a.net_scene, sess.as_mut()) {
+        ss.race.props.drop_for_net(track);
+    }
+    // #712: the greatscott cheat's hovering cars
+    if let Some(ss) = sess.as_mut() {
+        ss.race.set_hover(a.hover);
+        // #719: the podium emblem without a finish
+        ss.force_emblem = a.emblem;
+    }
     // a recorded run shows `--seek S` (else `--sim-seconds`); a fresh race is stepped that long
     let at = if run.is_some() { a.seek.unwrap_or(a.sim_seconds) } else { a.sim_seconds };
     // the editor: its race second at the clock (the water and wind clock)
@@ -1617,6 +1865,13 @@ fn shot(a: &Args, path: Option<&Path>) -> Result<(), String> {
             ss.focus = f;
         }
         ss.fx.remaster = a.view().mode == motorview::render::RenderMode::Remaster;
+        ss.grime.force = a.car_grime;
+        ss.lens.force = a.cam_wet;
+        ss.lightning_force = a.lightning;
+        // REMASTER rain (#641 phase 2): the lens's shelter is cast while the race is stepped, so the source is there first
+        if ss.race.world.wet {
+            ss.share_shelter(&s);
+        }
         let dt = 1.0 / 60.0;
         if let Some(ed) = cine.as_mut() {
             // frame by frame from 0, as the render: the director's cameras have the same history (a recording brings
@@ -1641,8 +1896,25 @@ fn shot(a: &Args, path: Option<&Path>) -> Result<(), String> {
             if a.seek.is_some() {
                 ss.record_timeline();
             }
-            for _ in 0..(a.sim_seconds / dt) as usize {
+            // #577: with the `ai` layer a headless run writes each Rivals car's change of mode with the sim time, to find
+            // the moment of an attack or a side-by-side pair for a shot
+            let mut said: Vec<String> = Vec::new();
+            // REMASTER #703: the lens's drops reach the side edges of a shot wider than 21:9
+            ss.lens.aspect = a.size.0 as f32 / a.size.1.max(1) as f32;
+            for k in 0..(a.sim_seconds / dt) as usize {
                 ss.step(dt, Input::default());
+                if a.layers.ai && ss.race.ai_style() == AiStyle::Rivals {
+                    said.resize(ss.race.racers.len(), String::new());
+                    for (slot, r) in ss.race.racers.iter().enumerate().filter(|(_, r)| !r.human && r.net.is_none()) {
+                        let how = debug::ai_label(&ss.race, r.ai.racecraft());
+                        // the label without its metres: one line per change of mode, side or target
+                        let key = how.rsplit_once(' ').filter(|(_, m)| *m == "m").map_or(how.as_str(), |(head, _)| head.rsplit_once(' ').map_or(head, |(h, _)| h)).to_string();
+                        if said[slot] != key {
+                            eprintln!("ai {:7.2} s  slot {slot} {}: {how}", (k + 1) as f32 * dt, r.driver.nick);
+                            said[slot] = key;
+                        }
+                    }
+                }
             }
             if let Some(to) = a.seek {
                 ss.seek(to as f64);
@@ -1669,18 +1941,38 @@ fn shot(a: &Args, path: Option<&Path>) -> Result<(), String> {
             let marks = ss.skid_marks(true);
             let spots: Vec<String> = marks.chunks(6).step_by((marks.len() / 6 / 8).max(1)).map(|q| format!("kind {} ({:.0}, {:.1}, {:.0})", q[0].env, q[0].pos[0], q[0].pos[1], -q[0].pos[2])).collect();
             println!("skid marks: {} segments, e.g. {}", marks.len() / 6, spots.join(" "));
+            // REMASTER (#757 phase 3): the VTOLs (aim --eye/--at here)
+            for line in ss.rig_states() {
+                println!("rig {line}");
+            }
+            // REMASTER rain (#201 phase 4): the tyre tracks in the water film, and the grass trail's footprints
+            let (film, trail) = ss.film_stamps();
+            println!("film stamps: {film}, trail stamps: {trail}, spray spawned: {}, spray drops: {}", ss.fx.spawned[3], ss.fx.spawned[4]);
+            // REMASTER rain (#201 phases 5, 5b): every car's wet paint and mud, and how far (cells) and fast (m/s) its beads run
+            println!("car grime (wet/dirt, bead travel/run): {}", ss.grime.values().iter().enumerate().map(|(i, g)| format!("{i} {:.2}/{:.3}, {:.1}/{:.2}", g[0], g[1], g[2], g[3])).collect::<Vec<_>>().join("  "));
+            // REMASTER rain (#201 phase 6): the camera's lens, and how much of another car's spray it sits in
+            println!("camera lens wet: {:.2}, in spray: {:.2}, under cover: {:.2}, drops: {}", ss.lens_wet(), ss.camera_spray(), 1.0 - ss.shelter_open, ss.lens_drops().len());
+            // REMASTER rain (#201 phase 7): the storm's strikes in the next 90 s (race clock with the countdown, as `--lightning`)
+            if let Some(c) = ss.storm_clock() {
+                let rate = motorview::weather::look(&a.root, ss.race.track, ss.race.weather()).map_or(0.0, |w| w.lightning);
+                let strikes: Vec<String> = c.storm(rate).strikes_in(c.t, c.t + 90.0).iter().map(|k| format!("{:.1} s ({:.1} km, bearing {:.0} deg, thunder {:.1} s{})", k.t, k.km, k.az.to_degrees(), k.thunder_t(), if k.forced { ", forced" } else { "" })).collect();
+                println!("lightning (rate {rate:.1}, clock {:.1} s): {}", c.t, if strikes.is_empty() { "none".into() } else { strikes.join("; ") });
+            }
         }
     }
     let inst = instance();
     let adapter = pollster::block_on(inst.request_adapter(&Default::default())).map_err(|e| format!("no GPU adapter: {e}"))?;
-    let (dev, queue) = pollster::block_on(device(&adapter));
+    let (dev, queue) = pollster::block_on(device(&adapter, a.rt))?;
     let mut gpu = Gpu::new(&adapter, dev, queue, wgpu::TextureFormat::Rgba8Unorm);
+    if a.shade.is_rt() && !gpu.rt_available() {
+        eprintln!("ray tracing: {} (the rt-* debug views show the flat stub colour)", motorview::rt::state(&adapter, a.rt, false));
+    }
     // the water and wind at the sim time, not the wall clock: the shot repeats byte for byte
     gpu.pin_clock(Some(at));
     // REMASTER local light: the whole probe bake in the shot (#83)
     gpu.wait_local_light(true);
     gpu.load(&s);
-    gpu.set_local_source(sess.as_ref().map(|ss| motorview::probes::BakeSource::new(&s, &ss.race.world)));
+    gpu.set_local_source(sess.as_mut().map(|ss| ss.shelter.clone().unwrap_or_else(|| ss.share_shelter(&s))));
     if a.wireframe.on() {
         gpu.load_wireframe(&s);
     }
@@ -1753,9 +2045,20 @@ fn shot(a: &Args, path: Option<&Path>) -> Result<(), String> {
             world.capture_top(&s, x, z);
             world.refresh_capture(&s);
         }
+        if let Some((x, z)) = a.world_hide {
+            world.hide_top(&s, x, z);
+            world.refresh_capture(&s);
+        }
+        if let Some((x, z, rain, shade)) = a.world_cover {
+            world.cover_top(&s, x, z, rain, shade);
+        }
         if let Some(n) = a.world_stamp {
             world.select_stamp(Some(n));
             world.refresh_capture(&s);
+        }
+        if let Some(n) = a.world_glass {
+            world.select_glass(Some(n));
+            world.refresh_glass(&s);
         }
         if let Some(n) = a.world_water {
             world.select_water(Some(n));
@@ -1771,7 +2074,27 @@ fn shot(a: &Args, path: Option<&Path>) -> Result<(), String> {
             world.run(Cmd::Holes, &s, &centre);
         }
         if let Some(k) = a.world_tool {
+            world.lamp.row = a.world_lamp_row;
+            world.lamp.light_open = a.world_lamp_light;
             world.run(Cmd::Start(k), &s, &centre);
+        }
+        // REMASTER hide boxes (#687 phase 2): the shot shows what the editor's shown boxes hide (`--world-hide`; the
+        // viewer's `hide_sync`), the scene went to the GPU before the editor opened
+        let boxes = motorview::procgen::fill::hides_where(&world.file, &|i| !world.piece_hidden(i));
+        if boxes != s.hide_boxes {
+            s.set_hide(boxes);
+            gpu.set_fill_hide(&s);
+            // (#699: the scene's grass is what the GPU has here, the editor rebuilds none before the shot)
+            gpu.set_grass_cut(s.grass_cut.as_ref());
+        }
+        // REMASTER cover boxes (#649): the editor's shown boxes (`--world-cover`; the viewer's `fill_remesh`)
+        let covers = motorview::procgen::fill::covers_where(&world.file, &|i| !world.piece_hidden(i));
+        if covers != s.covers {
+            gpu.set_covers(&covers);
+            if let Some(ss) = sess.as_mut() {
+                ss.covers = covers.clone();
+            }
+            s.covers = covers;
         }
     }
     let mut base = a.view();
@@ -1785,8 +2108,13 @@ fn shot(a: &Args, path: Option<&Path>) -> Result<(), String> {
     if a.world_edit {
         (base.mode, base.distance) = (RenderMode::Remaster, View::MAX_DISTANCE);
     }
+    // REMASTER time of day (#444 phase 7 stage B): a running day stands where the session's clock is (--sim-seconds)
+    if let (Some(t), Some(ss)) = (base.remaster.time_of_day.as_mut(), sess.as_ref()) {
+        t.clock = ss.sim_secs;
+    }
     let view = dbg.passes.view(&View { show_line: a.racing_line && preview.is_none(), ..base });
     gpu.update_local_light(&view);
+    gpu.update_sky(&view);
     let local_status = gpu.local_status();
     // #438: a dissolve on air: the outgoing camera's scene too, laid out with the session following its car (as the render)
     let dis = cine.as_ref().and_then(CineEdit::preview_dissolve).and_then(|d| {
@@ -1801,6 +2129,14 @@ fn shot(a: &Args, path: Option<&Path>) -> Result<(), String> {
     let mut parts = dbg.passes.parts(sess.as_ref(), &cam, &view);
     if let (Some(g), Some(ss)) = (&ghost, &sess) {
         parts.ghost = g.models(ss);
+    }
+    // REMASTER rain (#201 phase 4b): the views built on the followed car ride with it (the rain and spray streaks are drawn
+    // relative to the camera); --eye / --at, --cam-pose and the cine preview stand still
+    let standing = a.cam_pose.is_some() || (a.eye.is_some() && a.at.is_some()) || preview.is_some();
+    parts.cam_vel = sess.as_ref().filter(|_| !standing).and_then(|ss| ss.race.racers.get(ss.focus)).map(|r| r.car.world_vel() * Vec3::new(1.0, 1.0, -1.0));
+    // REMASTER rain (#201 phase 6): the chase view is the followed car's lens (and `--cam-wet` forces the drops on any view)
+    if let Some(ss) = sess.as_ref().filter(|_| a.cam_wet.is_some() || (!standing && a.view == "chase")) {
+        parts.lens = ss.lens_drops();
     }
     let picker = Picker::new(&s);
     let hit = picker.cast(cam.pos, cam.forward(), PICK_RANGE, &parts.cars, &parts.props);
@@ -1874,7 +2210,7 @@ fn shot(a: &Args, path: Option<&Path>) -> Result<(), String> {
                         eprintln!("--ribbon-flyout: no group {name} on the {} tab", tab.name());
                     }
                 }
-                let mut m = Ribbon { st: &mut st, tune: &mut tune, shown: tview.mode, view: &mut tview, dbg: &mut dbg, sess: sess.as_mut(), free: false, drive_free: a.drive_free, overlay: a.overlay, cross: true, solid_ui: a.solid_ui, wireframe: &mut shot_wire, mirror: false, track, car, mesh_swap: a.swap_mesh, sound: false, music: false, no_sound_device: false, engine: a.sound_prefs.engine_sound, world: a.world_edit.then_some(&mut world), ghost: ghost.as_mut(), ghost_win: a.ghost_shot.as_ref().map(|_| a.ghost_cam), ghost_cam: a.ghost_cam, ghost_follow: a.ghost_follow, scrub: &mut 0, seek: &mut None, cine: cine.as_mut(), acts: Vec::new() };
+                let mut m = Ribbon { st: &mut st, tune: &mut tune, shown: tview.mode, view: &mut tview, dbg: &mut dbg, sess: sess.as_mut(), free: false, drive_free: a.drive_free, overlay: a.overlay, cross: true, solid_ui: a.solid_ui, wireframe: &mut shot_wire, mirror: false, track, car, mesh_swap: a.swap_mesh, rt: gpu.rt_available(), sound: false, music: false, no_sound_device: false, engine: a.sound_prefs.engine_sound, world: a.world_edit.then_some(&mut world), ghost: ghost.as_mut(), ghost_win: a.ghost_shot.as_ref().map(|_| a.ghost_cam), ghost_cam: a.ghost_cam, ghost_follow: a.ghost_follow, scrub: &mut 0, seek: &mut None, cine: cine.as_mut(), acts: Vec::new() };
                 bar_h = m.bar(ui) * ui.ctx().pixels_per_point();
                 if shot_cmd.as_ref().is_some_and(command::CommandBox::wants_harvest) {
                     shot_bar_rows = m.harvest(ui);
@@ -1921,9 +2257,10 @@ fn shot(a: &Args, path: Option<&Path>) -> Result<(), String> {
                 }
                 _ => {}
             };
+            let wthr = sess.as_ref().map_or(motor_sim::Weather::Dry, |ss| ss.race.weather());
             let focus = sess.as_ref().map(|ss| ss.focus);
             let paint = focus.and_then(|f| s.car_colours.get(f)).map(|&own| (paint.filter(|p| Some(p.0) == focus).map_or(own, |p| p.1.colours), own));
-            let w = tune.pane(ui, sess.as_mut(), Targets { shown: tview.mode, mode_key: key_name(Act::Mode), view: &mut tview, track_fog: Some((track, s.look.fog)), track_sky: s.hdri.as_ref().map(|h| (track, h.dome())), paint, model: focus.and_then(|f| s.car_models.get(f)).and_then(Option::as_ref), local_status, probe_gizmos: None, world_sub, time_scale: &mut dbg.scale }, &mut page);
+            let w = tune.pane(ui, sess.as_mut(), Targets { shown: tview.mode, mode_key: key_name(Act::Mode), view: &mut tview, track_fog: Some((track, s.look.fog)), track_sky: s.hdri.as_ref().map(|h| (track, h.dome())), track_atmos: Some((track, s.look.sky)), track_sun: Some(s.look.sun_dir), track_darkness: Some(s.look.darkness), track_weather: Some((track, wthr, s.look.weather)), paint, model: focus.and_then(|f| s.car_models.get(f)).and_then(Option::as_ref), local_status, probe_gizmos: None, world_sub, time_scale: &mut dbg.scale }, &mut page);
             if let (Some(c), Some(dock)) = (shot_cmd.as_mut(), tune.take_harvest()) {
                 c.harvest(&shot_bar_rows, &dock);
             }
@@ -1995,6 +2332,8 @@ fn shot(a: &Args, path: Option<&Path>) -> Result<(), String> {
             motor_tune::wgsl::set(e.file, e.name, Some(v));
         }
         gpu.rebuild_shaders()?;
+        // (the rebuild dropped the Dynamic sky's capture and bound the HDRI back)
+        gpu.update_sky(&view);
     }
     let px = if painted.is_some() || layer.is_some() {
         let mut assets = Assets::font_only(&a.root);
@@ -2137,7 +2476,7 @@ fn ortho_camera(body: glam::Mat4, from: Vec3, up: Vec3, half: f32) -> Camera {
 fn ortho_views(a: &Args, gpu: &Gpu, ss: &Session, base: &View, hide: Passes, dir: &Path) -> Result<(), String> {
     let car_id = ss.race.racers.get(ss.focus).map_or(a.car, |r| r.car_id);
     // the car only: the user's --hide still picks bodies / wheels
-    let passes = Passes { world: false, sky: false, props: false, sprites: false, skids: false, shadows: false, blades: false, shafts: false, halos: false, ..hide };
+    let passes = Passes { world: false, sky: false, props: false, sprites: false, skids: false, shadows: false, blades: false, shafts: false, halos: false, wet: false, rain: false, ..hide };
     let mut view = passes.view(base).for_ortho();
     view.debug.backdrop = Some(a.backdrop.unwrap_or(ORTHO_BACKDROP));
     let body = ss.models_hiding(None).into_iter().find(|&(m, _)| m == ss.focus * scene::CAR_MESHES).map(|(_, m)| m).ok_or("--ortho-views: the focus car is not drawn")?;
@@ -2150,7 +2489,7 @@ fn ortho_views(a: &Args, gpu: &Gpu, ss: &Session, base: &View, hide: Passes, dir
         let cam = ortho_camera(body, from, up, a.ortho_frame * 0.5);
         let mut parts = passes.parts(Some(ss), &cam, &view);
         parts.cars.retain(|&(m, _)| m / scene::CAR_MESHES == ss.focus);
-        (parts.hidden, parts.ghost, parts.trail, parts.light_walls) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        (parts.hidden, parts.ghost, parts.trail, parts.film, parts.light_walls) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut f = parts.frame();
         (f.studio, f.wire) = (true, a.wireframe);
         // each view its own view state (fresh TAA history), as --car-sheet
@@ -2209,6 +2548,8 @@ struct App {
     surface: Option<wgpu::Surface<'static>>,
     config: Option<wgpu::SurfaceConfiguration>,
     gpu: Option<Gpu>,
+    /// #201: the scene's weather changed (F11 > Weather > Rain): `frame` hands its look and wet road to the GPU
+    weather_to_gpu: bool,
     depth: Option<wgpu::TextureView>,
     sess: Option<Session>,
     free: bool,
@@ -2278,7 +2619,7 @@ struct App {
     /// the status bar's tuning Changes card is open (#434)
     changes_open: bool,
     ribbon: RibbonState,
-    /// Space: the command search (#436)
+    /// F1: the command search (#436)
     command: command::CommandBox,
     inst: Option<wgpu::Instance>,
     adapter: Option<wgpu::Adapter>,
@@ -2326,8 +2667,10 @@ struct App {
     /// GPU shows a drag's surface-only preview since (`set_water_surface`)
     last_water: Option<Vec<motorview::procgen::water::Body>>,
     water_preview: bool,
+    /// REMASTER glass (#626 phase 2): the styles as last applied (`glass_sync`; None: unknown, after a scene load)
+    last_glass: Option<Vec<motorview::procgen::glass::Style>>,
     /// what the grass was last built from (`grass::input_key`; None: unknown, after a scene load)
-    last_grass: Option<(Vec<motorview::procgen::grass::Body>, Vec<u8>)>,
+    last_grass: Option<(Vec<motorview::procgen::grass::Body>, Vec<u8>, Vec<motorview::procgen::fill::HideBox>)>,
     /// the World Editor re-meshed light during a drag (no grass, water surface only): the full re-mesh is still due
     remesh_full: bool,
     /// CustomCarColours per car slot (Properties > Car > Paint), until the line-up changes
@@ -2393,7 +2736,7 @@ impl App {
             self.paints.clear();
         }
         let paint: Vec<_> = self.paints.iter().map(|(&k, &c)| (k, scene::CarPaint { colours: c, finish: self.args.car_finish })).collect();
-        let Some((s, sess)) = load(&self.args.root, track, &drive::lineup(car), true, self.args.difficulty, &paint) else { return };
+        let Some((s, sess)) = load(&self.args.root, track, &drive::lineup(car), true, self.args.difficulty, self.args.ai_style, self.args.weather, self.view.world_fill(), &paint, self.args.world_colours.as_deref()) else { return };
         self.install(track, car, drive::lineup(car), s, sess);
     }
 
@@ -2402,6 +2745,9 @@ impl App {
         (self.track, self.car, self.cars) = (track, car, cars);
         self.start = (s.start_pos, s.start_dir);
         self.sess = sess;
+        if let Some(ss) = self.sess.as_mut() {
+            ss.race.set_hover(self.args.hover); // #712
+        }
         if let Some(ss) = self.sess.as_mut().filter(|ss| ss.timeline.is_none()) {
             ss.record_timeline();
         }
@@ -2410,7 +2756,7 @@ impl App {
         self.picker = Some(Picker::new(&s));
         if let Some(g) = &mut self.gpu {
             g.load(&s);
-            g.set_local_source(self.sess.as_ref().map(|ss| motorview::probes::BakeSource::new(&s, &ss.race.world)));
+            g.set_local_source(self.sess.as_mut().map(|ss| ss.share_shelter(&s)));
             g.load_wireframe(&s);
         }
         self.dbg.catalog = Some(Catalog::new(&s, self.sess.as_ref()));
@@ -2430,7 +2776,7 @@ impl App {
             })
             .collect();
         // the GPU holds the scene's own water and grass now
-        (self.last_water, self.last_grass) = (None, None);
+        (self.last_water, self.last_grass, self.last_glass) = (None, None, None);
         if self.world.open {
             self.world.begin(&self.args.root, track);
             self.world.scene_changed();
@@ -2511,7 +2857,7 @@ impl App {
                     load = true;
                 }
                 Req::ApplyRace => load = true,
-                Req::Render => self.cine.render(&self.args.root, self.view, self.dbg.passes),
+                Req::Render => self.cine.render(&self.args.root, self.view, self.dbg.passes, self.args.rt),
                 r => self.cine.edit(r, &self.cam, self.sess.as_ref()),
             }
         }
@@ -2603,6 +2949,9 @@ impl App {
         let remaster = self.view.mode == motorview::render::RenderMode::Remaster;
         let Some(sess) = self.sess.as_mut() else { return true };
         sess.fx.remaster = remaster;
+        sess.grime.force = self.args.car_grime;
+        sess.lens.force = self.args.cam_wet;
+        sess.lightning_force = self.args.lightning;
         self.cine.frame(sess, play);
         self.cine.listen(&self.args.root, self.args.sound_device.as_deref(), sess, play);
         match self.cine.preview_cam() {
@@ -2767,12 +3116,15 @@ impl App {
     /// dome so the picture does not change.
     fn sky_update(&mut self) {
         let Some((n, yaw, exposure, sun)) = self.tune.sky_saved.take() else { return };
-        match motorview::sky::save(&self.args.root, n, yaw, exposure, sun) {
+        // #639: a wet race saves its `TrackNNRain` line, without light rain's lift (the shown exposure has it)
+        let rain = self.scene.as_ref().is_some_and(|s| s.look.weather.is_some());
+        let lift = self.scene.as_ref().and_then(|s| s.hdri.as_ref()).map_or(0.0, |h| h.lift);
+        match motorview::sky::save(&self.args.root, n, rain, yaw, exposure - lift, sun) {
             Ok(p) => {
                 eprintln!("sky saved: {}", p.display());
                 self.view.remaster.sky_tune = Default::default();
                 if let Some(h) = self.scene.as_mut().and_then(|s| s.hdri.as_mut()) {
-                    (h.yaw, h.exposure, h.follow_sun) = (yaw, exposure, sun);
+                    (h.yaw, h.exposure, h.follow_sun) = (yaw, exposure - lift, sun);
                 }
                 if let Some(g) = self.gpu.as_mut() {
                     g.set_dome_cfg(yaw, exposure, sun);
@@ -2825,12 +3177,12 @@ impl App {
         self.picker = Some(Picker::new(&s));
         if let Some(g) = &mut self.gpu {
             g.load(&s);
-            g.set_local_source(self.sess.as_ref().map(|ss| motorview::probes::BakeSource::new(&s, &ss.race.world)));
+            g.set_local_source(self.sess.as_mut().map(|ss| ss.share_shelter(&s)));
             g.load_wireframe(&s);
         }
         self.dbg.catalog = Some(Catalog::new(&s, self.sess.as_ref()));
         (self.scene, self.preview) = (Some(s), None);
-        (self.last_water, self.last_grass) = (None, None);
+        (self.last_water, self.last_grass, self.last_glass) = (None, None, None);
         if self.world.open {
             self.world.scene_changed();
             if let Some(s) = &self.scene {
@@ -2886,8 +3238,9 @@ impl App {
             for c in cmds {
                 self.world.run(c, s, &centre);
             }
-            // the selected stamp's cut triangles (re-cut only when its box changed)
+            // the selected stamp's cut triangles (re-cut only when its box changed), the selected glass style's faces
             self.world.refresh_capture(s);
+            self.world.refresh_glass(s);
         }
         // meshing walks every world vertex: while dragging, at most ~7 times a second
         let ready = !self.world.dragging() || self.last_mesh.elapsed().as_millis() > 150;
@@ -2902,6 +3255,8 @@ impl App {
     /// (~0.5 s on a whole track, more under a big grass plane) and the full water follow on release, each only when what it is
     /// built from changed.
     fn fill_remesh(&mut self) {
+        self.hide_sync();
+        self.glass_sync();
         let (Some(g), Some(s)) = (self.gpu.as_mut(), &self.scene) else { return };
         let light = self.world.dragging();
         let t0 = Instant::now(); // TIMING temporary
@@ -2909,9 +3264,17 @@ impl App {
         // pieces hidden by an eye or a layer are not drawn, picked or grown over with grass (#477); the skirt centre and
         // the hill crests stay from the whole file: the gizmos of the pieces that show need them
         let w = &self.world;
-        let (verts, pieces) = motorview::procgen::fill::without_hidden(&fill, &|i| w.piece_hidden(i));
-        g.set_fill(&verts);
+        let (verts, shares, pieces) = motorview::procgen::fill::without_hidden(&fill, &|i| w.piece_hidden(i));
+        g.set_fill(&verts, &shares);
         g.set_clouds(&motorview::procgen::fill::clouds_where(&w.file, &|i| !w.piece_hidden(i)));
+        // REMASTER cover boxes (#649): the shaders' list and the session's (lens drops, rain sound)
+        let covers = motorview::procgen::fill::covers_where(&w.file, &|i| !w.piece_hidden(i));
+        g.set_covers(&covers);
+        if let Some(ss) = self.sess.as_mut() {
+            ss.covers = covers;
+        }
+        // REMASTER planted lamp posts (#673): their lights and head halos
+        g.set_fill_lamps(&s.fill_lamps(&motorview::procgen::fill::lamps_where(&w.file, &|i| !w.piece_hidden(i))));
         // the viewport click picks the fill's pieces; the skirt gizmo needs the skirt's centre
         if let Some(p) = &mut self.picker {
             p.set_fill(&verts, &pieces);
@@ -2937,7 +3300,9 @@ impl App {
             let bodies = motorview::procgen::grass::track_bodies(&self.world.file, &s.world_textures);
             let key = motorview::procgen::grass::input_key(&bodies, s, &verts);
             if self.last_grass.as_ref() != Some(&key) {
-                g.set_grass(&motorview::procgen::grass::build(&bodies, s, &verts));
+                // (#699: and its cut, without what the hide boxes hide)
+                let m = motorview::procgen::grass::build(&bodies, s, &verts, &shares);
+                g.set_grass(&m, m.cut(s).as_ref());
                 (self.last_grass, grass) = (Some(key), true);
             }
         }
@@ -2946,6 +3311,47 @@ impl App {
         self.remesh_full = light;
         self.world.dirty_mesh = false;
         self.last_mesh = Instant::now();
+    }
+
+    /// REMASTER hide boxes (#687 phase 2): the shown hide boxes onto the world; the GPU's cut worlds and light masks are
+    /// rebuilt only when the boxes changed.
+    fn hide_sync(&mut self) {
+        use motorview::procgen::fill;
+        let (Some(g), Some(s)) = (self.gpu.as_mut(), self.scene.as_mut()) else { return };
+        let w = &self.world;
+        let boxes = fill::hides_where(&w.file, &|i| !w.piece_hidden(i));
+        if boxes == s.hide_boxes {
+            return;
+        }
+        s.set_hide(boxes);
+        g.set_fill_hide(s);
+    }
+
+    /// REMASTER glass (#626 phase 2): the editor's `Glass` styles onto the world. A changed scope (a style added, removed,
+    /// reordered or re-scoped) re-tags the world and uploads it again, before the pieces are meshed (a stamp copies the
+    /// tags) and with the water's world variant rebuilt; a changed look only replaces the styles' rows.
+    fn glass_sync(&mut self) {
+        use motorview::procgen::glass;
+        let (Some(g), Some(s)) = (self.gpu.as_mut(), self.scene.as_mut()) else { return };
+        let styles = &self.world.file.glass;
+        if self.last_glass.as_ref() == Some(styles) {
+            return;
+        }
+        let scope = |v: &[glass::Style]| v.iter().map(|st| (st.name.clone(), st.piece, st.max)).collect::<Vec<_>>();
+        // (#694 the motortex frameless styles follow the editor's, which keep their indices)
+        let all = glass::with_pack(styles, &s.pack_glass);
+        let params = if self.last_glass.as_deref().is_none_or(|l| scope(l) != scope(styles)) {
+            let (params, _) = glass::retag(&all, s);
+            g.set_world_env(s, &params);
+            // the world without the water is cut from `Scene::tris` too
+            self.last_water = None;
+            params
+        } else {
+            all.iter().take(glass::MAX_STYLES).map(glass::Style::packed).collect()
+        };
+        g.set_glass(&params);
+        s.glass_params = params;
+        self.last_glass = Some(styles.clone());
     }
 
     /// The point under the mouse in game space: the world surface (Shift: its nearest triangle
@@ -2974,8 +3380,30 @@ impl App {
         (dir.y.abs() > 1e-4 && (0.0..3000.0).contains(&t)).then(|| (self.cam.pos + dir * t) * world_edit::FLIP)
     }
 
+    /// REMASTER glass (#626 phase 2): the world triangle under the mouse (the original world only, not the fill's pieces)
+    fn world_tri_under(&self) -> Option<usize> {
+        let c = self.config.as_ref()?;
+        let dir = debug::cursor_ray(&self.shown_cam(), (c.width, c.height), self.view.fov_x, self.cursor);
+        self.picker.as_ref()?.cast(self.cam.pos, dir, 3000.0, &[], &[]).filter(|h| matches!(h.target, Target::World { .. })).map(|h| h.tri)
+    }
+
     /// LMB in the editor: add a point while drawing, else grab a handle of the selected piece.
     fn fill_press(&mut self) {
+        // REMASTER hide boxes (#687 phase 2): the object under the mouse (the ray's own triangle)
+        if self.world.armed() == Some(Kind::Hide) {
+            let tri = self.world_tri_under();
+            if let (Some(at), Some(s)) = (self.fill_cast(), &self.scene) {
+                self.world.hide_click(s, tri, at);
+            }
+            return;
+        }
+        if self.world.armed() == Some(Kind::Glass) {
+            let (tri, shift) = (self.world_tri_under(), self.mods & SHIFT != 0);
+            if let Some(s) = &self.scene {
+                self.world.glass_click(s, tri, shift);
+            }
+            return;
+        }
         if self.world.drawing() {
             if let (Some(p), Some(s), Some(pk)) = (self.fill_cast(), &self.scene, &self.picker) {
                 if self.world.capture {
@@ -2985,6 +3413,12 @@ impl App {
                         pk.cast(self.cam.pos, dir, 3000.0, &[], &[]).filter(|h| matches!(h.target, Target::World { .. })).map(|h| h.tri)
                     });
                     self.world.set_capture_fit(s, tri);
+                }
+                // the lamp tool (#673) turns each post's arm to the road: the AI nodes, once per track
+                if self.world.armed() == Some(Kind::Lamp) && self.world.road.is_empty() {
+                    if let Some(se) = &self.sess {
+                        self.world.road = TrackCache::new(&se.race).nodes;
+                    }
                 }
                 let skip = self.world.ground_skip(None);
                 self.world.add_point(p, s, &|q| ground_below(pk, q, &skip));
@@ -3345,7 +3779,8 @@ impl App {
     fn sound_tick(&mut self) {
         let Some(sess) = self.sess.as_ref().filter(|_| !self.cine.active()) else { return self.vsound.hush() };
         let in_car = !self.free && sess.cam == CamMode::InCar;
-        let f = motorview::view_sound::Frame { sess, cam: self.cam, in_car, track: self.track, car: self.car, mode: self.view.mode, play: self.snd_play };
+        let enclosed = !self.free && matches!(sess.cam, CamMode::InCar | CamMode::Bumper);
+        let f = motorview::view_sound::Frame { sess, cam: self.cam, in_car, enclosed, track: self.track, car: self.car, mode: self.view.mode, world_fill: self.view.world_fill(), play: self.snd_play };
         self.vsound.update(&f);
     }
 
@@ -3402,6 +3837,12 @@ impl App {
             }
         }
         let view_mode = self.shown_view().mode;
+        // REMASTER #734: the spray's puddle amount is the one drawn (the F11 Weather override over the scene's own look)
+        let puddles = self.scene.as_ref().map_or(0.0, |s| s.puddles_in(&self.shown_view()));
+        // REMASTER #703: the lens's drops reach the side edges of a window wider than 21:9 (`grime::Lens::area_x`)
+        if let (Some(sess), Some(c)) = (self.sess.as_mut(), self.config.as_ref()) {
+            sess.lens.aspect = c.width as f32 / c.height.max(1) as f32;
+        }
         if self.free {
             // #60: with hand driving the arrows steer, accelerate and brake the followed car (the
             // WASD keys keep flying the camera)
@@ -3409,6 +3850,7 @@ impl App {
             let input = if driving { self.key_input(false, sim_dt.unwrap_or(0.0)) } else { Input::default() };
             if let (Some(sess), Some(dt)) = (self.sess.as_mut(), sim_dt) {
                 sess.fx.remaster = view_mode == motorview::render::RenderMode::Remaster;
+                sess.fx.puddles = puddles;
                 let hand = if driving { sess.hand_slot() } else { None };
                 for _ in 0..reps {
                     sess.step_as(dt, input, hand);
@@ -3421,6 +3863,7 @@ impl App {
             let Some(sess) = self.sess.as_mut() else { return };
             sess.look_back = look_back;
             sess.fx.remaster = view_mode == motorview::render::RenderMode::Remaster;
+            sess.fx.puddles = puddles;
             if let Some(dt) = sim_dt {
                 for _ in 0..reps {
                     sess.step(dt, input);
@@ -3476,6 +3919,10 @@ impl App {
         // #438: zoomed out to the video's frame while previewing
         let cam = self.shown_cam();
         let mut parts = self.dbg.passes.parts(sess, &cam, &view);
+        // REMASTER rain (#201 phase 6): the followed car's lens, not through the free camera or a Cine camera
+        if let Some(s) = sess.filter(|_| !self.free && !previewing) {
+            parts.lens = s.lens_drops();
+        }
         if let (Some(g), Some(s)) = (self.ghost.as_ref().filter(|g| g.show_main), sess) {
             parts.ghost = g.models(s);
         }
@@ -3538,6 +3985,8 @@ impl App {
             mf.car_tint = &parts.car_tints;
             mf.prop_tint = &parts.prop_tints;
             mf.car_spin = &parts.spins;
+            mf.car_odo = &parts.odo;
+            mf.car_blur = &parts.blurs;
             mf.light_cars = &mhidden;
             mf.sprites = &parts.sprites;
             mf.mirror = true;
@@ -3603,7 +4052,17 @@ impl App {
     fn frame(&mut self) {
         let (Some(surface), Some(mut gpu), Some(depth), Some(cfg)) = (self.surface.take(), self.gpu.take(), self.depth.take(), self.config.clone()) else { return };
         gpu.set_car_swap(self.sess.as_ref().filter(|_| self.mesh_swap).map(|s| s.focus));
+        if std::mem::take(&mut self.weather_to_gpu) {
+            if let Some(s) = &self.scene {
+                gpu.set_weather(s);
+            }
+        }
+        // REMASTER time of day (#444 phase 7 stage B): a running day goes with the session's clock
+        if let (Some(t), Some(ss)) = (self.view.remaster.time_of_day.as_mut(), &self.sess) {
+            t.clock = ss.sim_secs;
+        }
         gpu.update_local_light(&self.shown_view());
+        gpu.update_sky(&self.shown_view());
         self.local_status = gpu.local_status();
         self.frame_with(&surface, &gpu, &depth, &cfg);
         (self.surface, self.gpu, self.depth) = (Some(surface), Some(gpu), Some(depth));
@@ -3682,11 +4141,12 @@ impl App {
         self.ask.is_some()
     }
 
-    /// Escape / the window's close button: the exit requester, or straight out when nothing would be lost.
-    fn ask_exit(&mut self) {
+    /// Escape / the toolbar's Exit (`always`: an Esc too many must not close the viewer) and the window's close
+    /// button: the exit requester; without `always`, straight out when nothing would be lost.
+    fn ask_exit(&mut self, always: bool) {
         let (_, _, changes) = self.tuning();
         let ask = make_ask(AskKind::Exit, self.unsaved_fill(), self.cine.unsaved_name(), &changes);
-        if ask.has_loss() {
+        if always || ask.has_loss() {
             self.ask = Some(ask);
         } else {
             self.exit_now = true;
@@ -3816,6 +4276,7 @@ impl App {
         let mut bar_rows = Vec::new();
         {
             let shown = self.shown_view().mode;
+            let rt = self.gpu.as_ref().is_some_and(|g| g.rt_available());
             let mut m = Ribbon {
                 st: &mut self.ribbon,
                 tune: &mut self.tune,
@@ -3833,6 +4294,7 @@ impl App {
                 track: self.track,
                 car: self.car,
                 mesh_swap: self.mesh_swap,
+                rt,
                 sound: self.vsound.switches.sound,
                 music: self.vsound.switches.music,
                 no_sound_device: self.vsound.no_device(),
@@ -3884,6 +4346,11 @@ impl App {
         let shown = self.shown_view().mode;
         let track_fog = self.scene.as_ref().map(|s| (self.track, s.look.fog));
         let track_sky = self.scene.as_ref().and_then(|s| s.hdri.as_ref()).map(|h| (self.track, h.dome()));
+        let track_atmos = self.scene.as_ref().map(|s| (self.track, s.look.sky));
+        let track_sun = self.scene.as_ref().map(|s| s.look.sun_dir);
+        let track_darkness = self.scene.as_ref().map(|s| s.look.darkness);
+        let wthr = self.sess.as_ref().map_or(motor_sim::Weather::Dry, |ss| ss.race.weather());
+        let track_weather = self.scene.as_ref().map(|s| (self.track, wthr, s.look.weather));
         if self.tune.page == Some(Page::Ghost) {
             self.ghost_files.get_or_insert_with(ghost::list);
         }
@@ -3905,7 +4372,7 @@ impl App {
         if harvest {
             self.tune.request_harvest();
         }
-        self.pane_w = self.tune.pane(ui, self.sess.as_mut(), Targets { shown, mode_key: key_name(Act::Mode), view: &mut self.view, track_fog, track_sky, paint, model, local_status: self.local_status, probe_gizmos: Some(&mut self.dbg.layers.probes), world_sub, time_scale: &mut self.dbg.scale }, &mut page) * ppp;
+        self.pane_w = self.tune.pane(ui, self.sess.as_mut(), Targets { shown, mode_key: key_name(Act::Mode), view: &mut self.view, track_fog, track_sky, track_atmos, track_sun, track_darkness, track_weather, paint, model, local_status: self.local_status, probe_gizmos: Some(&mut self.dbg.layers.probes), world_sub, time_scale: &mut self.dbg.scale }, &mut page) * ppp;
         if let Some(dock) = self.tune.take_harvest() {
             self.command.harvest(&bar_rows, &dock);
         }
@@ -3965,6 +4432,42 @@ impl App {
                     }
                 }
                 Err(e) => eprintln!("fog not saved: {e}"),
+            }
+        }
+        // #201: the Rain switch of F11 > Weather wets or dries the running race (no restart: the cars keep going on the new grip)
+        if let Some(w) = self.tune.weather_set.take() {
+            if let Some(ss) = self.sess.as_mut() {
+                ss.race.switch_weather(w);
+            }
+            // (the GPU is `frame`'s local while the UI runs: it takes the scene's new look at the next frame's start)
+            if let Some(s) = self.scene.as_mut() {
+                s.set_weather(&self.args.root, self.track, w, self.sess.as_ref().map(|x| &x.race.world), self.sess.as_ref().map(|x| &x.race.line));
+                if let Some(ss) = self.sess.as_mut() {
+                    ss.fx.puddles = s.puddles();
+                }
+                self.weather_to_gpu = true;
+            }
+        }
+        if let Some((n, w)) = self.tune.weather_saved.take() {
+            match motorview::weather::save(&self.args.root, n, &w) {
+                Ok(p) => {
+                    eprintln!("rain saved: {}", p.display());
+                    if let Some(s) = self.scene.as_mut().filter(|s| s.look.weather.is_some()) {
+                        s.look.weather = Some(w);
+                    }
+                }
+                Err(e) => eprintln!("rain not saved: {e}"),
+            }
+        }
+        if let Some((n, r)) = self.tune.atmos_saved.take() {
+            match motorview::sky_dyn::save(&self.args.root, n, &r) {
+                Ok(p) => {
+                    eprintln!("sky recipe saved: {}", p.display());
+                    if let Some(s) = self.scene.as_mut() {
+                        s.look.sky = r;
+                    }
+                }
+                Err(e) => eprintln!("sky recipe not saved: {e}"),
             }
         }
         // last: the command search lies over every panel (#436)
@@ -4045,7 +4548,7 @@ impl App {
         }
     }
 
-    /// F12: `motorview-NNNN.png` (first free number) in the working directory.
+    /// F12: `screenshots/motorview-NNNN.png` (first free number) under the working directory.
     fn save_screenshot(&mut self, format: wgpu::TextureFormat, size: (u32, u32), px: &mut [u8]) {
         match format {
             wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb => px.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p.swap(0, 2)),
@@ -4056,8 +4559,9 @@ impl App {
             }),
             _ => {}
         }
-        let Some(path) = (0..10000).map(|n| PathBuf::from(format!("motorview-{n:04}.png"))).find(|p| !p.exists()) else { return };
-        let msg = match png::write(&path, size.0, size.1, px) {
+        let dir = Path::new("screenshots");
+        let Some(path) = (0..10000).map(|n| dir.join(format!("motorview-{n:04}.png"))).find(|p| !p.exists()) else { return };
+        let msg = match std::fs::create_dir_all(dir).and_then(|_| png::write(&path, size.0, size.1, px)) {
             Ok(()) => format!("screenshot: {}", path.display()),
             Err(e) => format!("screenshot: {}: {e}", path.display()),
         };
@@ -4067,7 +4571,7 @@ impl App {
 
     /// A key press (not a repeat) outside the exit requester.
     fn press(&mut self, code: KeyCode) {
-        // F1 render panel: the digits toggle passes (1-9) and the unlimited distance (0)
+        // Shift+F1 render panel: the digits toggle passes (1-9) and the unlimited distance (0)
         if self.dbg.render_panel && self.mods == 0 {
             let digits = [K::Digit1, K::Digit2, K::Digit3, K::Digit4, K::Digit5, K::Digit6, K::Digit7, K::Digit8, K::Digit9, K::Digit0];
             if let Some(i) = digits.iter().position(|&k| k == code) {
@@ -4094,7 +4598,7 @@ impl App {
             // a flyout of the shelf is up: Esc closes it first
             Act::Escape if self.ribbon.fly.take().is_some() => {}
             Act::Escape if self.world.open && self.world.cancel() => self.note("piece cancelled"),
-            Act::Escape => self.ask_exit(),
+            Act::Escape => self.ask_exit(true),
             Act::FreeCam => {
                 self.free ^= true;
                 // the race pauses in free camera and runs again in the race camera
@@ -4346,7 +4850,7 @@ impl ApplicationHandler for App {
         }))
         .expect("no GPU adapter");
         println!("adapter: {}", adapter.get_info().name);
-        let (dev, queue) = pollster::block_on(device(&adapter));
+        let (dev, queue) = pollster::block_on(device(&adapter, self.args.rt)).unwrap_or_else(|e| motorview::exit_unsupported(&e));
         let size = window.inner_size();
         let mut cfg = surface.get_default_config(&adapter, size.width.max(1), size.height.max(1)).expect("surface config");
         // no vsync: FPS_LIMIT paces the frames
@@ -4357,6 +4861,7 @@ impl ApplicationHandler for App {
         }
         surface.configure(&dev, &cfg);
         let mut gpu = Gpu::new(&adapter, dev, queue, cfg.format);
+        println!("ray tracing: {}", motorview::rt::state(&adapter, self.args.rt, gpu.rt_available()));
         (self.inst, self.adapter) = (Some(inst), Some(adapter));
         let mut assets = Assets::font_only(&self.args.root);
         self.preview_slot = assets.atlas.reserve("preview", TEX, TEX);
@@ -4408,7 +4913,7 @@ impl ApplicationHandler for App {
             }
         }
         match ev {
-            WindowEvent::CloseRequested => self.ask_exit(),
+            WindowEvent::CloseRequested => self.ask_exit(false),
             WindowEvent::Resized(s) => self.resize(s.width, s.height),
             WindowEvent::MouseInput { state, button: MouseButton::Right, .. } => self.look_grab(state == ElementState::Pressed),
             WindowEvent::CursorMoved { position, .. } => {
@@ -4423,8 +4928,12 @@ impl ApplicationHandler for App {
                     self.fill_paint_move();
                 } else if self.world.open {
                     self.fill_gizmo_move();
-                    // the plant brush ring follows the cursor
+                    // the plant brush ring follows the cursor; the glass tool outlines what a click would paint
                     self.world.cursor_ground = if self.world.armed() == Some(Kind::Plant) { self.fill_cast() } else { None };
+                    if let (Some(Kind::Glass), Some(s)) = (self.world.armed(), &self.scene) {
+                        let tri = self.world_tri_under();
+                        self.world.glass_hover(s, tri, self.mods & SHIFT != 0);
+                    }
                 } else if self.cine_mouse() || self.cine.dragging() {
                     self.cine_move();
                 }
@@ -4567,17 +5076,19 @@ fn cine(a: &Args) -> Result<(), String> {
     // a bare name is looked for in the Cine folder of the config, then in the install's old remaster/cine
     let path = cine_edit::resolve(&a.root, arg);
     let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let (seq, warnings) = motorview::cine::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    let (mut seq, warnings) = motorview::cine::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
     for w in &warnings {
         eprintln!("{}: {w}", path.display());
     }
+    // #201: `--weather` wets an all-AI race (a `Recording` brings its own)
+    seq.race.weather = a.weather;
     if a.export_tv {
         println!("{}", motorview::cine::export_tv(&a.root, &seq)?);
         return Ok(());
     }
     // CLASSIC or REMASTER as in `--shot`; the AI racing line is never drawn
     let view = View { show_line: false, ..a.view() };
-    let opts = RenderOpts { view, passes: a.hide, size: if a.size_set { a.size } else { seq.size }, fps: a.fps.unwrap_or(seq.fps), from: a.from.or(a.at_time).unwrap_or(0.0), to: a.to, codec: a.codec, watch: None, audio: !a.no_audio };
+    let opts = RenderOpts { view, passes: a.hide, size: if a.size_set { a.size } else { seq.size }, fps: a.fps.unwrap_or(seq.fps), from: a.from.or(a.at_time).unwrap_or(0.0), to: a.to, codec: a.codec, watch: None, audio: !a.no_audio, rt: a.rt };
     let out = match (&a.render, &a.shot) {
         (Some(p), None) => Out::Video(p),
         (None, Some(p)) => {
@@ -4601,6 +5112,7 @@ fn main() {
         println!("motorview {}", motor_version::DISPLAY);
         return;
     }
+    motorview::log_to_terminal();
     let args = match parse_args() {
         Ok(a) => a,
         Err(e) => {
@@ -4624,9 +5136,10 @@ fn main() {
             }
             let res = scene::load(&args.root, t, &[], &[]).map_err(|e| e.to_string()).and_then(|s| {
                 let mut f = motorview::procgen::fill::auto(&s, args.fill_seed);
-                // the water and grass lines are hand-made: they survive a regenerated fill
+                // the water, grass, stamp and glass lines are hand-made: they survive a regenerated fill (as the editor's
+                // Generate keeps them)
                 let old = motorview::procgen::fill::load(&args.root, t);
-                (f.water, f.grass, f.grass_none) = (old.water, old.grass, old.grass_none);
+                (f.water, f.stamps, f.grass, f.grass_none, f.glass) = (old.water, old.stamps, old.grass, old.grass_none, old.glass);
                 if let Some(d) = path.parent() {
                     std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
                 }
@@ -4684,6 +5197,36 @@ fn main() {
             }
         }
     }
+    if args.bake_shelter {
+        // Rain (#736): the shelter map the sim grips by, from the Remaster shelter test and the fill's cover boxes
+        let dir = std::path::Path::new("assets/weather/shelter");
+        if !dir.is_dir() {
+            eprintln!("--bake-shelter writes {}: run it from the repository's root", dir.display());
+            std::process::exit(2);
+        }
+        let tracks: Vec<u32> = if args.all_tracks { (1..=8).collect() } else { vec![args.track] };
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let mut failed = false;
+        for t in tracks {
+            let res = scene::load(&args.root, t, &[], &[]).map_err(|e| e.to_string()).and_then(|s| {
+                let w = motor_sim::world::World::load(&args.root, t)?;
+                let src = motorview::probes::BakeSource::new(&s, &w);
+                let (map, r) = motorview::shelter_bake::bake(&w, &src, &s.covers, threads);
+                let path = dir.join(format!("track{t:02}.txt"));
+                let note = format!("track {t}, written by `motorview --bake-shelter` (#736, crates/motorview/src/shelter_bake.rs) from the drawn world, its fill and {} cover boxes", s.covers.len());
+                std::fs::write(&path, map.to_text(&note)).map_err(|e| format!("{}: {e}", path.display()))?;
+                Ok(format!("track {t}: {} road columns tested, {} m² under cover, {} m² partly open, {:.0} ms -> {}", r.tested, r.covered, r.partly, r.ms, path.display()))
+            });
+            match res {
+                Ok(m) => println!("{m}"),
+                Err(e) => {
+                    eprintln!("track {t}: {e}");
+                    failed = true;
+                }
+            }
+        }
+        std::process::exit(failed as i32);
+    }
     if args.probes_stats {
         // REMASTER irradiance probes (probes.rs, #83): bake the road's bricks, print what it took
         let tracks: Vec<u32> = if args.all_tracks { (1..=8).collect() } else { vec![args.track] };
@@ -4697,7 +5240,12 @@ fn main() {
                 // the most enclosed probe (least sky overhead), game coordinates: a place to aim a shot at
                 let dark = v.points(|_| true).filter(|(_, p)| p.valid()).min_by(|a, b| a.1.eval(glam::Vec3::Y).0.total_cmp(&b.1.eval(glam::Vec3::Y).0));
                 let dark = dark.map_or(String::new(), |(p, pr)| format!("; least sky {:.2} at {:.1},{:.1},{:.1}", pr.eval(glam::Vec3::Y).0, p.x, p.y, -p.z));
-                Ok(format!("track {t}: {} bricks, sun {:.2},{:.2},{:.2} (MYW {:.2},{:.2},{:.2}), {}{dark}", v.bricks.len(), sun[0], sun[1], sun[2], s.look.sun_dir[0], s.look.sun_dir[1], s.look.sun_dir[2], v.stats))
+                // #641 the most covered spot (least open sky above; of those, the one seeing the most sky round it, so
+                // near a tunnel's mouth or under a bridge rather than deep in a cave): a place to aim a rain shot at
+                let key = |p: &motorview::probes::Probe| (p.open, -p.vis[0]);
+                let cover = v.points(|_| true).filter(|(_, p)| p.valid() && p.open < 0.5).min_by(|a, b| key(&a.1).partial_cmp(&key(&b.1)).unwrap_or(std::cmp::Ordering::Equal));
+                let cover = cover.map_or("; nothing under cover".to_string(), |(p, pr)| format!("; most covered {:.2} at {:.1},{:.1},{:.1}", pr.open, p.x, p.y, -p.z));
+                Ok(format!("track {t}: {} bricks, sun {:.2},{:.2},{:.2} (MYW {:.2},{:.2},{:.2}), {}{dark}{cover}", v.bricks.len(), sun[0], sun[1], sun[2], s.look.sun_dir[0], s.look.sun_dir[1], s.look.sun_dir[2], v.stats))
             });
             match res {
                 Ok(m) => println!("{m}"),
@@ -4726,7 +5274,7 @@ fn main() {
     let view = args.view();
     let el = EventLoop::new().expect("event loop");
     let mut dbg = DebugState::new(args.layers, args.panel);
-    // the race is paused in free camera (P runs it)
+    // the race is paused in free camera (Space runs it)
     dbg.paused = args.free;
     let swap_mesh = args.swap_mesh;
     let paused0 = dbg.paused;
@@ -4743,6 +5291,7 @@ fn main() {
         surface: None,
         config: None,
         gpu: None,
+        weather_to_gpu: false,
         depth: None,
         sess: None,
         cam: Camera::looking(Vec3::ZERO, Vec3::NEG_Z),
@@ -4819,6 +5368,7 @@ fn main() {
         body_checked: Instant::now(),
         last_water: None,
         water_preview: false,
+        last_glass: None,
         last_grass: None,
         remesh_full: false,
         paints: HashMap::new(),

@@ -1,0 +1,53 @@
+# Motorhead cine v1
+# Teaser #455, RuhrStadt: cuts of the build flurry (scripts/teaser.sh segments fl_sface, fl_bump, fl_wheel) and the quick cuts
+# into drive B (quick_kobra, quick_bridge), Classic -> Remaster #3 (compare3) and three cuts of the cockpit flurry (ck_kface,
+# ck_sbump, ck_ktsl), each its own window. Kobra X3 (1) on pole, ASC II (5), Serpent (4), Titan (10).
+Race Track 7 Cars 1 5 4 10 3 2 6 7 Difficulty medium Laps 5 Catchup on Start go
+Output Size 1920 1080 Fps 60 Letterbox 2.39
+Audio on Doppler on
+
+# compare3, race 0.5..7.9333 (Classic -> Remaster #3): twin drones 9 m ahead of Kobra, low (1.3 m), drifting from its
+# front-left quarter across its nose (-8 deg/s), Serpent glued 4 m behind it: the launch under the TSL gantry, the green-lit
+# start straight, the bend with the red chevron wall, into the red girder tunnel (race 6.1..8.3). The dissolve starts at
+# 4.2333 (the music's phrase hit at film 81.52) on the bend, where the Remaster car shines (inside the tunnel its car goes dark,
+# so the dissolve is over before it). Race 0.0 is skipped: the first frame on the grid looks from behind. Twins: c3_r starts at
+# the angle c3_c has reached at the cut (-150 - 8 x 4.2333 = -183.87), so the dissolve changes only the drawing.
+Camera c3_c orbit Target car 0 Radius 9 Height 1.3 Speed -8 Start -150 Lag 0.05 Zoom 1.3 Clear on
+Camera c3_r orbit Target car 0 Radius 9 Height 1.3 Speed -8 Start -183.87 Lag 0.05 Zoom 1.3 Clear on
+
+# fl_sface, race 12.5..14.35 (Remaster): 4.2 m ahead of Serpent looking back at its face, under the green light, past the
+# SPEEDS sign and a chevron board. (Before 12.4 the lens is inside Kobra, which Serpent follows 4 m behind.)
+Camera sface mounted Target car 2 Offset 0 0.7 4.2 Angles 6 180 0 Zoom 1
+# fl_bump, race 18.45..20.30 (Remaster): Serpent's bumper cam on Kobra's glowing tail, a car's length ahead in the dark
+# hall. (From 20.6 Kobra's tail swings across the lens and the camera ends up inside it.)
+Camera sbump bumper Target car 2
+
+# quick_bridge, race 21.6..25.3, one segment of three cuts: a static camera low on the deck of the red girder bridge (AI node
+# 1122, 3.5 m left of the line, 1 m over the road: a car's `pos` y is about road level) looking back up the bridge; Kobra,
+# Serpent and ASC II blow past within a metre or two (22.7 / 23.0 / 23.3); cut at 23.45 (before the next car runs through the
+# lens) to ASC II's face, Classic, then the same framing switched to Remaster at 24.3833. The cuts sit on beats of the music.
+Camera bridge static Eye 465.68 -27.35 352.51 At 498.45 -28.1 299.24 Zoom 1.2
+Shake bridge proximity 2
+Camera a_c mounted Target car 1 Offset 0 0.7 4.2 Angles 6 180 0 Zoom 1
+Camera a_r mounted Target car 1 Offset 0 0.7 4.2 Angles 6 180 0 Zoom 1
+
+# quick_kobra, race 34.85..35.8 (Remaster): Kobra's face, Serpent surging up beside it on its left (the pass at about 36 s).
+Camera kface mounted Target car 0 Offset 0 0.7 4.2 Angles 6 180 0 Zoom 1
+# fl_wheel, race 41.0..41.933 (Remaster): low on Titan's left flank behind the front wheel, chasing Kobra past a wall of
+# yellow chevron lights.
+Camera twheel mounted Target car 3 Offset -1.85 0.25 -0.7 Angles 1 10 0 Zoom 1
+
+# Cockpit flurry (lap 2, Remaster), kface again: ck_kface race 42.0..42.9333, Kobra's face with the yellow chevrons behind it;
+# ck_ktsl race 54.4..54.8667, under the TSL gantry. ck_sbump race 55.0..55.9167: Serpent's bumper cam into the white chevron wall.
+
+Shot 0       c3_c   Mode classic
+Shot 4.23333 c3_r   Mode remaster Dissolve 1.5
+Shot 12      sface  Mode remaster
+Shot 16.5    sbump  Mode remaster
+Shot 21      bridge Mode remaster
+Shot 23.45   a_c    Mode classic
+Shot 24.3833 a_r    Mode remaster
+Shot 30      kface  Mode remaster
+Shot 38      twheel Mode remaster
+Shot 41.95   kface  Mode remaster
+Shot 54.95   sbump  Mode remaster

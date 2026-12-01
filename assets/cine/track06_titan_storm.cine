@@ -1,0 +1,82 @@
+# Motorhead cine v1
+# #611: Stormfront teaser (v1.3). A copy of track06_titan_stop.cine (#609) with a 4 s longer hold on the still camera, so
+# the lightning strikes (added in post) fit before the fade. Render the window `--from 36.15 --to 50.15` (14 s) with the
+# storm sky of the private root (target/storm/root, sky.cfg `Track06 File storm_8k.exr Yaw -22`; re-notes/tools/storm_sky.py).
+# Titan rests from about 43.9 s and stays still for as long as the race runs (20-cine "Stop").
+#
+# #609 (the original): Olympos (track 6), Titan rolls to a smooth stop in front of a crane camera. Render the window `--from 36.15 --to 46.15`
+# (10 s). Titan alone (anything behind it would pile into the stopped car). The AI never stops by itself, so `Stop` takes
+# over its pedals (the AI keeps steering along its racing line): 5.5 m/s^2 down to 10 m/s, then a deceleration that fades
+# to 1 m/s^2, the brake never near the lock (no squeal, smoke or skid marks). The point is where Titan's line crosses the
+# camera's final sight line: it rests at -553.01 -30.26 -1106.04 (model origin) at about 43.9 s, side-on, 3.5 m from the lens.
+# 36.15 s after the green light it passes -564 -1045 at 90 km/h, the crane's first aim point.
+Race Track 6 Cars 10 Difficulty medium Laps 3 Catchup on Start go
+Stop car 0 At -553.56 -30.6 -1105.46 Decel 5.5
+Output Size 1920 1080 Fps 60 Letterbox 2.39
+Audio on Doppler on
+
+# The crane: fixed at x -549.58, z -1105.20 (3.5 m off the centreline), dropping 5 m (-23.49 -> -28.49) on a smoothstep
+# over 7.8 s, while Titan comes in. The aim is keyed (Angles = pitch heading bank, pitch down positive) from Titan's
+# simulated path (its drawn origin + 0.5 m, 0.1 s cameraman lag), and from 4.5 s eases onto the fixed final direction, at
+# -625.73 -32.20 -1124.99 (78.8 m: heading -104.57, pitch 2.70) by 7.8 s, as the car settles. Fov: the car's size at 8 m
+# (zoom auto 8) until it is 8 m away, then 90 degrees. The keys come from a sim trace of this Stop (#609, re-notes 20-cine);
+# change the Stop line or the Race and they must be made again.
+Camera crane path Drive time Aim keys
+Key crane 0    Eye -549.58 -23.49 -1105.20
+Key crane 1.56 Eye -549.58 -24.01 -1105.20
+Key crane 3.9  Eye -549.58 -25.99 -1105.20
+Key crane 6.24 Eye -549.58 -27.97 -1105.20
+Key crane 7.8  Eye -549.58 -28.49 -1105.20
+Key crane 0.00 Angles 5.58 -12.90 0
+Key crane 0.25 Angles 6.13 -13.65 0
+Key crane 0.50 Angles 6.73 -14.46 0
+Key crane 0.75 Angles 7.39 -15.35 0
+Key crane 1.00 Angles 8.11 -16.29 0
+Key crane 1.25 Angles 8.90 -17.31 0
+Key crane 1.50 Angles 9.77 -18.42 0
+Key crane 1.75 Angles 10.74 -19.63 0
+Key crane 2.00 Angles 11.81 -20.96 0
+Key crane 2.25 Angles 12.99 -22.45 0
+Key crane 2.50 Angles 14.30 -24.12 0
+Key crane 2.75 Angles 15.73 -26.00 0
+Key crane 3.00 Angles 17.28 -28.14 0
+Key crane 3.25 Angles 18.92 -30.58 0
+Key crane 3.50 Angles 20.63 -33.40 0
+Key crane 3.75 Angles 22.37 -36.65 0
+Key crane 4.00 Angles 24.09 -40.42 0
+Key crane 4.25 Angles 25.72 -44.73 0
+Key crane 4.50 Angles 27.15 -49.59 0
+Key crane 4.75 Angles 27.86 -55.79 0
+Key crane 5.00 Angles 27.39 -63.51 0
+Key crane 5.25 Angles 25.79 -71.84 0
+Key crane 5.50 Angles 23.27 -79.98 0
+Key crane 5.75 Angles 20.12 -87.27 0
+Key crane 6.00 Angles 16.68 -93.27 0
+Key crane 6.25 Angles 13.29 -97.80 0
+Key crane 6.50 Angles 10.19 -100.91 0
+Key crane 6.75 Angles 7.58 -102.84 0
+Key crane 7.00 Angles 5.53 -103.89 0
+Key crane 7.25 Angles 4.04 -104.36 0
+Key crane 7.50 Angles 3.10 -104.53 0
+Key crane 7.75 Angles 2.71 -104.57 0
+Key crane 7.80 Angles 2.70 -104.57 0
+Key crane 0.00 Fov 14.1
+Key crane 0.50 Fov 17.1
+Key crane 1.00 Fov 21.1
+Key crane 1.50 Fov 26.4
+Key crane 2.00 Fov 33.4
+Key crane 2.50 Fov 42.6
+Key crane 3.00 Fov 54.4
+Key crane 3.50 Fov 68.2
+Key crane 4.00 Fov 83.2
+Key crane 4.50 Fov 90.0
+Key crane 5.00 Fov 90.0
+Key crane 5.50 Fov 90.0
+Key crane 6.00 Fov 90.0
+Key crane 6.50 Fov 90.0
+Key crane 7.00 Fov 90.0
+Key crane 7.50 Fov 90.0
+Key crane 7.80 Fov 90.0
+
+Shot 36.15 crane Mode remaster FadeIn 0.3 FadeOut 0.8
+End 50.15

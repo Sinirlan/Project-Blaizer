@@ -1,0 +1,102 @@
+# Rivals difficulty aims (#619): how far behind a player's laps Hard should lap, per track, in % of the player's lap.
+# A design input read by tools only (`cargo run --release -p motor-sim --example levelpace -- --check`), never by the game.
+# `assets/ai/levels.txt` (what the game reads) is set from these aims by `levelpace --fit`; nobody edits its `share` values
+# by hand.
+#
+#   reference date D car N          the frozen snapshot: when it was taken and the car the player drove.
+#   track N best B mean M           the player's best lap and mean flying lap (every lap but the first) there, s.
+#   level hard mean +X%             Hard's mean flying lap = the reference mean + X % (every track without its own line).
+#   track N hard mean +X%           the same for one track. A bigger % is an easier Hard.
+#   band X%                         how far a measured % may be from its aim and still PASS (twice the standard error
+#                                   over the 13 races, when that is wider).
+#   verdict track N hard +X% WORD DATE BUILD
+#                                   the player's word after playing Hard at that aim: walkover easy right hard unbeatable.
+#                                   The next aim is the midpoint between the nearest "too hard" and "too easy" aims
+#                                   tried (never outside that range); with one side known, a step of 1 % that halves
+#                                   after each reversal; "right" freezes the track. `--check` prints it.
+#
+# The snapshot is frozen: it is re-taken only on the player's word. `levelpace --reference races.log` (the game's race log) prints
+# the rows to paste over the reference lines; races.log also gives each verdict its numbers (the AI's pace against the player's).
+# Measured with Catch-up off; Catch-up (the rubber band) is an assist and is not tuned.
+#
+# PICK (the player decides): two rows come from different sources. The records give Goldbridge best 37.97 and Olympos
+# best 63.65 (used below); the 2026-11 recordings of the same laps against the slow field give 39.07 and 65.11. The mean
+# flying laps below are the ones #617 was set against.
+reference date 2026-11-21 car 10
+track 1 best 61.70 mean 62.30   # RedRock
+track 2 best 61.33 mean 61.64   # NolbyHills
+track 3 best 59.45 mean 59.75   # NeoCity
+track 4 best 43.18 mean 43.95   # Atlantika
+track 5 best 26.40 mean 27.25   # OkkunSpeedway
+track 6 best 63.65 mean 64.40   # Olympos (PICK: recording says 65.11)
+track 7 best 40.88 mean 42.10   # RuhrStadt
+track 8 best 37.97 mean 38.45   # Goldbridge (PICK: recording says 39.07)
+
+band 0.5%
+
+# The aim of #617: Hard's mean flying lap about 1 s behind the player's on a 60 s lap.
+level hard mean +1.6%
+
+# Seeds: what Hard measured at bed8dc5 (field of 8, Titan, 13 races, Catch-up off), so that nothing moves. A track
+# moves only after a player's verdict: below, the aims after the verdicts of 2026-11-21 (tracks 3 and 4 said "right" and
+# stay on their seeds; the others moved by the midpoint rule, 1 % beyond the aim that was played). Round 2 (same day,
+# the fitted build): Goldbridge said "right" at +1.3 % and is frozen there; tracks 1, 2, 5, 6, 7 said hard / unbeatable
+# again and moved another 1 %. Round 3: tracks 2, 5, 6, 7 said easy one step above the last "unbeatable" / "hard", RedRock
+# "borderline easy-right" (recorded easy): the new aims are the midpoints of what was tried.
+track 1 hard mean +2.7%
+track 2 hard mean +1.97%
+track 3 hard mean +3.8%   # NeoCity: the practised speeds are already slower than the player's
+track 4 hard mean +1.3%
+track 5 hard mean +4.6%
+track 6 hard mean +2.42%
+track 7 hard mean +2.97%
+track 8 hard mean +1.3%
+
+# Verdicts (oldest first). Played Hard, Titan, Catch-up off, at the seeds above.
+verdict track 8 hard +2.3% easy 2026-11-21 b805fc8
+verdict track 1 hard +1.2% hard 2026-11-21 b805fc8
+verdict track 3 hard +3.8% right 2026-11-21 b805fc8   # unexplained slowdown of AI cars on the track: recording to check
+verdict track 4 hard +2.3% right 2026-11-21 b805fc8
+verdict track 7 hard +1.9% unbeatable 2026-11-21 b805fc8
+verdict track 6 hard +1.3% unbeatable 2026-11-21 b805fc8
+verdict track 2 hard +0.9% unbeatable 2026-11-21 b805fc8
+verdict track 5 hard +3.1% unbeatable 2026-11-21 b805fc8
+# Round 2: played at the aims after round 1 (fitted shares, build b805fc8 plus the uncommitted fit 1).
+verdict track 8 hard +1.3% right 2026-11-21 b805fc8+fit1
+verdict track 1 hard +2.2% hard 2026-11-21 b805fc8+fit1
+verdict track 3 hard +3.8% right 2026-11-21 b805fc8+fit1   # the unexplained slowdown of AI cars again (#620)
+verdict track 4 hard +2.3% right 2026-11-21 b805fc8+fit1
+verdict track 7 hard +2.9% hard 2026-11-21 b805fc8+fit1
+verdict track 6 hard +2.3% unbeatable 2026-11-21 b805fc8+fit1
+verdict track 2 hard +1.9% unbeatable 2026-11-21 b805fc8+fit1
+verdict track 5 hard +4.1% unbeatable 2026-11-21 b805fc8+fit1
+# Round 4 (2026-11-22): tracks 1, 3, 5, 8 said right and stay frozen; 2, 4, 6, 7 said easy: midpoints (2, 6, 7), a 1 % step (4).
+# Round 3: played at the aims after round 2 (build b805fc8 plus the uncommitted fit 2). Everything that was too hard is now too easy: the answer lies between.
+verdict track 8 hard +1.3% right 2026-11-21 b805fc8+fit2
+verdict track 1 hard +3.2% easy 2026-11-21 b805fc8+fit2   # the player said "borderline easy-right"
+verdict track 3 hard +3.8% right 2026-11-21 b805fc8+fit2
+verdict track 4 hard +2.3% right 2026-11-21 b805fc8+fit2
+verdict track 7 hard +3.9% easy 2026-11-21 b805fc8+fit2
+verdict track 6 hard +3.3% easy 2026-11-21 b805fc8+fit2
+verdict track 2 hard +2.9% easy 2026-11-21 b805fc8+fit2
+verdict track 5 hard +5.1% easy 2026-11-21 b805fc8+fit2
+# Round 4: played at the aims after round 3 (fitted shares, build 76e8495).
+verdict track 8 hard +1.3% right 2026-11-22 76e8495
+verdict track 1 hard +2.7% right 2026-11-22 76e8495
+verdict track 3 hard +3.8% right 2026-11-22 76e8495
+verdict track 4 hard +2.3% easy 2026-11-22 76e8495
+verdict track 7 hard +3.4% easy 2026-11-22 76e8495
+verdict track 6 hard +2.8% easy 2026-11-22 76e8495
+verdict track 2 hard +2.4% easy 2026-11-22 76e8495
+verdict track 5 hard +4.6% right 2026-11-22 76e8495
+# Round 5 (2026-11-22): Atlantika right, frozen at +1.3 %; 2, 6, 7 easy again: midpoints +2.03 / +2.42 / +3.03 %.
+# Round 5: played at the aims after round 4 (fitted shares, build 76e8495 plus the uncommitted fit 4).
+verdict track 4 hard +1.3% right 2026-11-22 76e8495+fit4
+verdict track 7 hard +3.15% easy 2026-11-22 76e8495+fit4
+verdict track 6 hard +2.55% easy 2026-11-22 76e8495+fit4
+verdict track 2 hard +2.15% easy 2026-11-22 76e8495+fit4
+# Round 6 (2026-11-22): Olympos right, frozen at +2.42 %; NolbyHills and RuhrStadt easy again: midpoints +1.97 / +2.97 %.
+# Round 6: played at the aims after round 5 (fitted shares, build 6f00db8 plus the uncommitted fit 5).
+verdict track 7 hard +3.03% easy 2026-11-22 6f00db8+fit5
+verdict track 6 hard +2.42% right 2026-11-22 6f00db8+fit5
+verdict track 2 hard +2.03% easy 2026-11-22 6f00db8+fit5

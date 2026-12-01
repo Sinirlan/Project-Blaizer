@@ -16,6 +16,21 @@ pub enum MapMode {
 
 pub const MAP_MODES: [&str; 2] = ["Circuit", "Close"];
 
+/// How wide the race HUD spreads (#703, design choice): over the whole window, or gathered into the window's centre
+/// 16:9 (on a 21:9 or 32:9 screen the corner pieces stay near the middle). Both HUD styles follow it; the pieces that
+/// follow cars in the world (name plates, proximity arrows) always use the whole picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HudWidth {
+    Full,
+    Box16x9,
+}
+
+/// The settings.cfg `HudWidth` values and the row's choices, in `HudWidth` order.
+pub const HUD_WIDTHS: [&str; 2] = ["Full", "16:9"];
+
+/// The 16:9 box's width on the 480-tall HUD canvas.
+pub const HUD_BOX_W: f32 = 480.0 * 16.0 / 9.0;
+
 /// InfoDetail's fourth value [design choice; the original has None / Selective / All]: show the
 /// HUD Settings toggles as the player set them.
 pub const INFO_CUSTOM: usize = 3;
@@ -23,7 +38,7 @@ pub const INFO_CUSTOM: usize = 3;
 /// A box on the canvas: x, y, width, height (canvas px; the canvas is `canvas_w` x 480).
 pub type Rect = [f32; 4];
 
-/// The pieces of the Race line HUD the player can place (#542). The first eight move, scale and hide; the last two
+/// The pieces of the Race line HUD the player can place (#542). The first nine move, scale and hide; the last two
 /// follow cars in the world, so they only scale and hide.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HudElem {
@@ -42,6 +57,8 @@ pub enum HudElem {
     WrongWay,
     /// the REC / GHOST / DEMO tags (top centre)
     ModeTags,
+    /// the multiplayer chat block (#558; the entry bar shows while typing even when hidden)
+    Chat,
     /// the proximity arrows round your car
     Proximity,
     /// the rivals' name plates
@@ -49,7 +66,10 @@ pub enum HudElem {
 }
 
 impl HudElem {
-    pub const ALL: [HudElem; 10] = [
+    /// How many pieces there are.
+    pub const COUNT: usize = 11;
+
+    pub const ALL: [HudElem; HudElem::COUNT] = [
         HudElem::Cluster,
         HudElem::Stack,
         HudElem::Map,
@@ -58,13 +78,14 @@ impl HudElem {
         HudElem::Messages,
         HudElem::WrongWay,
         HudElem::ModeTags,
+        HudElem::Chat,
         HudElem::Proximity,
         HudElem::Plates,
     ];
 
     /// The name in settings.cfg `HudPlace` lines.
     pub fn key(self) -> &'static str {
-        ["cluster", "stack", "map", "splits", "countdown", "messages", "wrongway", "tags", "proximity", "plates"][self as usize]
+        ["cluster", "stack", "map", "splits", "countdown", "messages", "wrongway", "tags", "chat", "proximity", "plates"][self as usize]
     }
 
     pub fn from_key(s: &str) -> Option<HudElem> {
@@ -73,7 +94,7 @@ impl HudElem {
 
     /// The name the layout editor shows.
     pub fn name(self) -> &'static str {
-        ["SPEEDOMETER", "CLOCKS & PLACE", "MAP", "SPLITS", "COUNTDOWN", "MESSAGES", "WRONG WAY", "MODE TAGS", "PROXIMITY ARROWS", "NAME PLATES"][self as usize]
+        ["SPEEDOMETER", "CLOCKS & PLACE", "MAP", "SPLITS", "COUNTDOWN", "MESSAGES", "WRONG WAY", "MODE TAGS", "CHAT", "PROXIMITY ARROWS", "NAME PLATES"][self as usize]
     }
 
     /// False for the pieces that follow cars in the world: only their scale counts.
@@ -192,7 +213,7 @@ impl ElemLayout {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HudLayout {
     pub custom: bool,
-    pub elems: [ElemLayout; 10],
+    pub elems: [ElemLayout; HudElem::COUNT],
 }
 
 impl Default for HudLayout {
@@ -209,7 +230,7 @@ impl HudLayout {
         use Anchor::*;
         HudLayout {
             custom: false,
-            elems: [e(TopLeft, 12, 8), e(TopRight, -12, 8), e(BottomRight, -10, -10), e(BottomLeft, 12, -10), e(Centre, 0, -91), e(Top, 0, 32), e(Centre, 0, -39), e(Top, 0, 9), e(Centre, 0, 0), e(Centre, 0, 0)],
+            elems: [e(TopLeft, 12, 8), e(TopRight, -12, 8), e(BottomRight, -10, -10), e(BottomLeft, 12, -10), e(Centre, 0, -91), e(Top, 0, 32), e(Centre, 0, -39), e(Top, 0, 9), e(TopLeft, 19, 157), e(Centre, 0, 0), e(Centre, 0, 0)],
         }
     }
 
@@ -248,7 +269,7 @@ impl HudLayout {
 /// hit boxes and outlines. `None` for a piece that drew nothing.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct HudRects {
-    pub rects: [Option<Rect>; 10],
+    pub rects: [Option<Rect>; HudElem::COUNT],
 }
 
 impl HudRects {
@@ -293,17 +314,21 @@ pub struct HudSettings {
     pub messages: bool,
     pub wrong_way: bool,
     pub mode_tags: bool,
+    /// the chat block of a multiplayer race (#558)
+    pub chat: bool,
     pub splits: bool,
     pub plates: bool,
     /// REMASTER (#542 phase 3): the layout editor's mouse drag snaps to the screen edges, the centre lines and a grid
     pub snap: bool,
     /// REMASTER (#542): the player's own placement of the pieces
     pub layout: HudLayout,
+    /// #703: the HUD over the whole window or its centre 16:9
+    pub width: HudWidth,
 }
 
 impl Default for HudSettings {
     fn default() -> Self {
-        HudSettings { cluster: true, clocks: [true; 3], lap: true, pos: true, map: true, proximity: true, scale: 100, margin: 0, map_mode: MapMode::Circuit, map_rotate: false, map_numbers: true, plate_frame: true, lap_delay: LAP_DELAY_DEFAULT, live_gaps: false, sector_delay: LAP_DELAY_DEFAULT, countdown: true, messages: true, wrong_way: true, mode_tags: true, splits: true, plates: true, snap: true, layout: HudLayout::stock() }
+        HudSettings { cluster: true, clocks: [true; 3], lap: true, pos: true, map: true, proximity: true, scale: 100, margin: 0, map_mode: MapMode::Circuit, map_rotate: false, map_numbers: true, plate_frame: true, lap_delay: LAP_DELAY_DEFAULT, live_gaps: false, sector_delay: LAP_DELAY_DEFAULT, countdown: true, messages: true, wrong_way: true, mode_tags: true, chat: true, splits: true, plates: true, snap: true, layout: HudLayout::stock(), width: HudWidth::Full }
     }
 }
 
@@ -366,16 +391,28 @@ impl HudSettings {
     pub fn extra_text(&self) -> String {
         let b = |x: bool| x as u8;
         format!(
-            "HudCountdown {}\nHudMessages {}\nHudWrongWay {}\nHudModeTags {}\nHudSplits {}\nHudPlates {}\nHudSnap {}\n{}",
+            "HudCountdown {}\nHudMessages {}\nHudWrongWay {}\nHudModeTags {}\nHudChat {}\nHudSplits {}\nHudPlates {}\nHudSnap {}\nHudWidth {}\n{}",
             b(self.countdown),
             b(self.messages),
             b(self.wrong_way),
             b(self.mode_tags),
+            b(self.chat),
             b(self.splits),
             b(self.plates),
             b(self.snap),
+            HUD_WIDTHS[self.width as usize],
             self.layout.lines()
         )
+    }
+
+    /// #703: the box the HUD is laid out in on a `full` wide canvas: (its width, its left edge). Full, or a window
+    /// 16:9 or narrower, is the whole canvas, exactly (so those pictures do not change).
+    pub fn hud_box(&self, full: f32) -> (f32, f32) {
+        if self.width == HudWidth::Box16x9 && full > HUD_BOX_W {
+            (HUD_BOX_W, (full - HUD_BOX_W) * 0.5)
+        } else {
+            (full, 0.0)
+        }
     }
 
     /// RoadMap as a preset of the map toggle: None hides it (Selective still filters the
@@ -412,7 +449,7 @@ mod tests {
     /// The Race line cluster (252 x 141 from its anchor), the top-right stack (169 x 169), the map disc (148 x 147)
     /// and the splits at eight rows (179 x 150)
     const E: Extents = Extents { left: (252.0, 141.0), right: (169.0, 169.0), map: (148.0, 147.0), splits: (179.0, 150.0), top: 8.0, bottom: 10.0 };
-    const WIDTHS: [f32; 3] = [640.0, 853.3, 1146.7]; // 4:3, 16:9, 21:9
+    const WIDTHS: [f32; 4] = [640.0, 853.3, 1146.7, 1706.7]; // 4:3, 16:9, 21:9, 32:9
 
     #[test]
     fn default_layout_per_aspect() {
@@ -420,6 +457,7 @@ mod tests {
         // 16:9 and wider keep the design size; 4:3 shrinks the cluster to leave the centre column free
         assert_eq!(d.place(WIDTHS[1], &E), Placement { scale: 1.0, dx: 0.0, dy: 0.0 });
         assert_eq!(d.place(WIDTHS[2], &E), Placement { scale: 1.0, dx: 0.0, dy: 0.0 });
+        assert_eq!(d.place(WIDTHS[3], &E), Placement { scale: 1.0, dx: 0.0, dy: 0.0 });
         let s = d.place(WIDTHS[0], &E).scale;
         assert!((0.5..1.0).contains(&s), "{s}");
     }
@@ -583,5 +621,26 @@ mod tests {
         // ultra-wide gets more side margin than 4:3
         let small = HudSettings { margin: 100, ..Default::default() };
         assert!(small.place(1146.7, &E).dx > small.place(640.0, &E).dx);
+    }
+
+    #[test]
+    fn hud_box_gathers_only_past_16_9() {
+        let mut h = HudSettings::default();
+        // Full: the whole canvas at any width
+        for w in WIDTHS {
+            assert_eq!(h.hud_box(w), (w, 0.0));
+        }
+        h.width = HudWidth::Box16x9;
+        // 16:9 and narrower: the whole canvas, exactly
+        assert_eq!(h.hud_box(640.0), (640.0, 0.0));
+        assert_eq!(h.hud_box(HUD_BOX_W), (HUD_BOX_W, 0.0));
+        // wider: a centred 16:9 box
+        for w in [1146.7, 1706.7] {
+            let (bw, x0) = h.hud_box(w);
+            assert_eq!(bw, HUD_BOX_W);
+            assert!((x0 * 2.0 + bw - w).abs() < 1e-3, "{w}");
+        }
+        assert!(h.extra_text().contains("HudWidth 16:9\n"));
+        assert!(HudSettings::default().extra_text().contains("HudWidth Full\n"));
     }
 }

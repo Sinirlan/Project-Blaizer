@@ -19,11 +19,12 @@ pub fn load(root: &Path, track: u32) -> Option<(u32, u32, Vec<u8>)> {
     let name = format!("{DIR}/track{track:02}.png");
     // Any PNG an image editor saves (compressed, filtered, RGB or RGBA), not only our own screenshot format.
     let Some(map) = decode_png(&fs::read(root, &name).ok()?) else {
-        eprintln!("{name}: not a readable 8/16-bit PNG");
+        log::warn!(target: "render", "{name}: not a readable 8/16-bit PNG");
         return None;
     };
-    let (w, h, rgba) = (map.w, map.h, map.rgba);
-    let (w, h, rgba) = crop(w, h, &rgba);
+    // (the full-size picture goes before the box filter runs: a 2528 x 1408 one is 14 MB)
+    let (w, h, rgba) = crop(map.w, map.h, &map.rgba);
+    drop(map);
     Some(shrink(w, h, rgba))
 }
 

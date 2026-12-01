@@ -12,7 +12,7 @@ use crate::scene::{Scene, Vertex};
 use glam::{Quat, Vec3};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
 /// Probe spacing, metres [APPROX: design choice, 2 m resolves a car's length].
 pub const STEP: f32 = 2.0;
@@ -66,6 +66,29 @@ motor_tune::tunable! {
     /// area: Graphics/Probes
     pub SUN_CONE: f32 = 0.05;
 }
+/// Rays per probe straight up (#641), spread over a cone of `OPEN_CONE` radians round +Y:
+/// `Probe::open` is the share that reach the sky through any face, so a one-sided roof or deck
+/// keeps the rain off and a thin banner reads as partly covered [design choice; the rain's wind
+/// tilt is ignored, APPROX].
+pub const OPEN_RAYS: usize = 16;
+motor_tune::tunable! {
+    /// Radius of the cone of rays a probe sends straight up to tell whether it is under cover (rain, wet road) [design choice].
+    /// range: 0.01..1
+    /// unit: rad
+    /// applies: reload
+    /// area: Graphics/Probes
+    pub OPEN_CONE: f32 = 0.3;
+}
+motor_tune::tunable! {
+    /// Faces that count as a roof for the straight-up rays (#693): those whose normal is at least this upright (|n.y|; 0 =
+    /// every face, 1 = only level ones). A ray of the cone that meets a steeper face (a wall) first takes the answer of the
+    /// ray straight up: beside a wall in the open the cone met the wall and the place read as covered (bright spots inside
+    /// the wall's sun shadow), beside a tunnel wall it stays covered [design choice].
+    /// range: 0..1
+    /// applies: reload
+    /// area: Graphics/Probes
+    pub OPEN_ROOF_NY: f32 = 0.3;
+}
 
 /// One probe: L1 SH with the cosine lobe and the basis constants folded in, so
 /// `c[0] + c[1] y + c[2] z + c[3] x` is the irradiance towards normal (x, y, z), divided by pi
@@ -80,11 +103,14 @@ pub struct Probe {
     pub back: f32,
     /// share of the sun (0..1) the world lets through (#192); 1 in open space
     pub sun: f32,
+    /// share of the sky straight above (0..1) no face covers (#641): 0 in a tunnel or under a
+    /// roof, 1 in the open
+    pub open: f32,
 }
 
 impl Probe {
     /// Open space: all sky, no bounce.
-    pub const OPEN: Probe = Probe { vis: [1.0, 0.0, 0.0, 0.0], bounce: [[0.0; 4]; 3], back: 0.0, sun: 1.0 };
+    pub const OPEN: Probe = Probe { vis: [1.0, 0.0, 0.0, 0.0], bounce: [[0.0; 4]; 3], back: 0.0, sun: 1.0, open: 1.0 };
 
     pub fn valid(&self) -> bool {
         self.back <= INVALID_BACK.get()
@@ -98,7 +124,7 @@ impl Probe {
 
     fn lerp(&self, o: &Probe, t: f32) -> Probe {
         let l4 = |a: &[f32; 4], b: &[f32; 4]| std::array::from_fn(|k| a[k] + (b[k] - a[k]) * t);
-        Probe { vis: l4(&self.vis, &o.vis), bounce: std::array::from_fn(|c| l4(&self.bounce[c], &o.bounce[c])), back: self.back + (o.back - self.back) * t, sun: self.sun + (o.sun - self.sun) * t }
+        Probe { vis: l4(&self.vis, &o.vis), bounce: std::array::from_fn(|c| l4(&self.bounce[c], &o.bounce[c])), back: self.back + (o.back - self.back) * t, sun: self.sun + (o.sun - self.sun) * t, open: self.open + (o.open - self.open) * t }
     }
 }
 
@@ -257,6 +283,9 @@ pub struct BakeWorld {
     bvh: Bvh,
     colour: Vec<[Vec3; 3]>,
     normal: Vec<Vec3>,
+    /// per triangle: a roof for the straight-up rays (`open_by`, `OPEN_ROOF_NY` on its geometric normal, #693); the rest are
+    /// walls
+    roof: Vec<bool>,
 }
 
 impl BakeWorld {
@@ -272,7 +301,10 @@ impl BakeWorld {
             })
             .collect();
         let normal = t.iter().map(|v| Vec3::from(v[0].normal)).collect();
-        BakeWorld { bvh: Bvh::new(t.iter().map(|v| v.map(|v| Vec3::from(v.pos))).collect()), colour, normal }
+        let tris: Vec<[Vec3; 3]> = t.iter().map(|v| v.map(|v| Vec3::from(v.pos))).collect();
+        let ny = OPEN_ROOF_NY.get();
+        let roof = tris.iter().map(|[a, b, c]| (*b - *a).cross(*c - *a).normalize_or_zero().y.abs() >= ny).collect();
+        BakeWorld { bvh: Bvh::new(tris), colour, normal, roof }
     }
 
     pub fn of(s: &Scene) -> BakeWorld {
@@ -281,13 +313,13 @@ impl BakeWorld {
 
     /// The probe at `p`. `dirs` are unit directions spread evenly over the sphere; they are
     /// turned by a rotation hashed from `p`, so neighbouring probes sample differently. `sun`
-    /// are the rays towards the sun (`sun_rays`).
-    pub fn probe(&self, p: Vec3, dirs: &[Vec3], sun: &[Vec3]) -> Probe {
+    /// are the rays towards the sun (`sun_rays`), `open` the rays straight up (`open_rays`).
+    pub fn probe(&self, p: Vec3, dirs: &[Vec3], sun: &[Vec3], open: &[Vec3]) -> Probe {
         let rot = hash_rotation(p);
         let w = 4.0 * std::f32::consts::PI / dirs.len() as f32;
         // (1/pi) of the folded L1 projection: band 0 = Y00² = 1/(4 pi), band 1 = (2/3) Y1² = 1/(2 pi)
         let (k0, k1) = (w / (4.0 * std::f32::consts::PI), w / (2.0 * std::f32::consts::PI));
-        let mut pr = Probe { vis: [0.0; 4], bounce: [[0.0; 4]; 3], back: 0.0, sun: 1.0 };
+        let mut pr = Probe { vis: [0.0; 4], bounce: [[0.0; 4]; 3], back: 0.0, sun: 1.0, open: 1.0 };
         let add = |c: &mut [f32; 4], d: Vec3, f: f32| {
             c[0] += k0 * f;
             c[1] += k1 * f * d.y;
@@ -320,7 +352,41 @@ impl BakeWorld {
             let lit = sun.iter().filter(|&&d| self.bvh.cast_by(p, d, MAX_T.get(), |t| self.normal[t].dot(d) <= 0.0).0.is_none()).count();
             pr.sun = lit as f32 / sun.len() as f32;
         }
+        pr.open = self.open_by(p, open);
         pr
+    }
+
+    /// The share of `rays` from `p` that reach the sky (1 for none). Any face counts, not the culled world: a one-sided deck
+    /// or roof seen from below still keeps the rain off. A ray that meets a wall first (not `roof`, #693) has gone sideways and
+    /// says nothing about the sky above: it takes the answer of the ray straight up, which passes walls (a roof or the sky
+    /// over them), so the cone beside a wall in the open is open and beside a tunnel wall covered.
+    fn open_by(&self, p: Vec3, rays: &[Vec3]) -> f32 {
+        if rays.is_empty() {
+            return 1.0;
+        }
+        let up = std::cell::OnceCell::new();
+        let up_clear = || *up.get_or_init(|| self.bvh.cast_by(p, Vec3::Y, MAX_T.get(), |t| self.roof[t]).0.is_none());
+        let clear = rays
+            .iter()
+            .filter(|&&d| match self.bvh.cast(p, d, MAX_T.get()) {
+                None => true,
+                Some(h) => !self.roof[h.tri] && up_clear(),
+            })
+            .count();
+        clear as f32 / rays.len() as f32
+    }
+
+    /// `Probe::open` at any point `p` (view space), cast afresh: the share of the sky straight above
+    /// that no face covers.
+    pub fn open_at(&self, p: Vec3) -> f32 {
+        self.open_by(p, &open_rays())
+    }
+
+    /// The distance of the nearest face along the unit `d` from `p` (view space), if nearer than `max_t`, against the
+    /// faces drawn towards `p` only: back faces are culled, as the world is drawn, so what the camera sees through the
+    /// ray passes (a trackside camera inside a one-sided object; the sound's acoustic probe and occlusion, #752, #753).
+    pub fn cast_front(&self, p: Vec3, d: Vec3, max_t: f32) -> Option<f32> {
+        self.bvh.cast_by(p, d, max_t, |t| self.normal[t].dot(d) <= 0.0).0.map(|h| h.t)
     }
 }
 
@@ -332,13 +398,23 @@ pub fn sun_rays(sun: Vec3) -> Vec<Vec3> {
     if s.y <= 0.0 {
         return Vec::new();
     }
-    let (a, b) = s.any_orthonormal_pair();
+    cone_rays(s, SUN_RAYS, SUN_CONE.get())
+}
+
+/// `OPEN_RAYS` directions in the cone of `OPEN_CONE` round +Y (a Fibonacci disk), day or night.
+pub fn open_rays() -> Vec<Vec3> {
+    cone_rays(Vec3::Y, OPEN_RAYS, OPEN_CONE.get())
+}
+
+/// `n` directions on a Fibonacci disk of radius `r` round the unit `axis`.
+fn cone_rays(axis: Vec3, n: usize, r: f32) -> Vec<Vec3> {
+    let (a, b) = axis.any_orthonormal_pair();
     let golden = std::f32::consts::PI * (3.0 - 5f32.sqrt());
-    (0..SUN_RAYS)
+    (0..n)
         .map(|i| {
-            let r = SUN_CONE.get() * ((i as f32 + 0.5) / SUN_RAYS as f32).sqrt();
+            let r = r * ((i as f32 + 0.5) / n as f32).sqrt();
             let t = golden * i as f32;
-            (s + (a * t.cos() + b * t.sin()) * r).normalize()
+            (axis + (a * t.cos() + b * t.sin()) * r).normalize()
         })
         .collect()
 }
@@ -432,6 +508,8 @@ pub struct BakeStats {
     pub unfilled: usize,
     /// points that see less than half of the sun
     pub shaded: usize,
+    /// points with less than half of the sky straight above open (#641)
+    pub covered: usize,
     pub bvh_ms: f32,
     pub bake_ms: f32,
 }
@@ -441,7 +519,7 @@ impl std::fmt::Display for BakeStats {
         let pct = |n: usize| 100.0 * n as f32 / self.points.max(1) as f32;
         write!(
             f,
-            "{} tris (BVH {:.0} ms), {} probes, {} invalid ({:.1} %, {} unfilled), {:.1} % in the shade, bake {:.0} ms",
+            "{} tris (BVH {:.0} ms), {} probes, {} invalid ({:.1} %, {} unfilled), {:.1} % in the shade, {:.1} % under cover, bake {:.0} ms",
             self.triangles,
             self.bvh_ms,
             self.points,
@@ -449,6 +527,7 @@ impl std::fmt::Display for BakeStats {
             pct(self.invalid),
             self.unfilled,
             pct(self.shaded),
+            pct(self.covered),
             self.bake_ms
         )
     }
@@ -474,6 +553,7 @@ impl ProbeVolume {
         points.dedup();
         let dirs = sphere_dirs(RAYS);
         let sun = sun_rays(sun);
+        let open = open_rays();
         let next = AtomicUsize::new(0);
         const CHUNK: usize = 256;
         let mut baked: Vec<Probe> = vec![Probe::OPEN; points.len()];
@@ -488,7 +568,7 @@ impl ProbeVolume {
                                 break mine;
                             }
                             let b = (a + CHUNK).min(points.len());
-                            mine.push((a, points[a..b].iter().map(|q| w.probe(Vec3::new(q[0] as f32, q[1] as f32, q[2] as f32) * STEP, &dirs, &sun)).collect()));
+                            mine.push((a, points[a..b].iter().map(|q| w.probe(Vec3::new(q[0] as f32, q[1] as f32, q[2] as f32) * STEP, &dirs, &sun, &open)).collect()));
                         }
                     })
                 })
@@ -504,6 +584,7 @@ impl ProbeVolume {
         let mut stats = BakeStats { points: points.len(), invalid: baked.iter().filter(|p| !p.valid()).count(), ..Default::default() };
         stats.unfilled = fill_invalid(&points, &mut baked);
         stats.shaded = baked.iter().filter(|p| p.sun < 0.5).count();
+        stats.covered = baked.iter().filter(|p| p.open < 0.5).count();
         let at: HashMap<[i32; 3], usize> = points.iter().enumerate().map(|(i, &q)| (q, i)).collect();
         let mut probes = Vec::with_capacity(bricks.len() * SIDE * SIDE * SIDE);
         for b in &bricks {
@@ -594,6 +675,18 @@ impl BakeSource {
         sun_key(self.base, sun)
     }
 
+    /// `BakeWorld::open_at`: the share of the sky straight above `p` (view space) no face covers.
+    pub fn open_at(&self, p: Vec3) -> f32 {
+        self.world.open_at(p)
+    }
+
+    /// How sheltered from the rain `p` (view space) is for the camera's lens (#641 phase 2): `open_at` read as
+    /// `shader.wgsl` `local_shelter` reads the baked one, `open` over `SHELTER_OPEN_FULL` (0.5), clamped. 0 in a tunnel or
+    /// under a roof, 1 in the open or under a high gantry.
+    pub fn shelter_at(&self, p: Vec3) -> f32 {
+        (self.open_at(p) / 0.5).clamp(0.0, 1.0)
+    }
+
     pub fn bake(&self, sun: Vec3) -> ProbeVolume {
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
         self.bake_on(sun, threads, &AtomicBool::new(false)).expect("bake not cancelled")
@@ -611,44 +704,97 @@ impl BakeSource {
         read_cache(&cache_dir()?.join(format!("{key:016x}.probes")), key)
     }
 
-    /// Bakes and packs the volume and writes it to the disk cache (None: cancelled, or no bricks).
-    pub fn bake_packed(&self, sun: Vec3, threads: usize, cancel: &AtomicBool) -> Option<Packed> {
+    /// Bakes and packs the volume and, with `keep`, writes it to the disk cache (None: cancelled, or no bricks).
+    pub fn bake_packed(&self, sun: Vec3, threads: usize, cancel: &AtomicBool, keep: bool) -> Option<Packed> {
         let v = self.bake_on(sun, threads, cancel)?;
-        println!("local light: {} bricks, {}", v.bricks.len(), v.stats);
+        log::debug!(target: "render", "local light: {} bricks, {}", v.bricks.len(), v.stats);
         let p = v.pack()?;
-        if let Some(dir) = cache_dir() {
+        if let Some(dir) = cache_dir().filter(|_| keep) {
             if let Err(e) = write_cache(&dir, self.key(sun), &p) {
-                eprintln!("local light cache {}: {e}", dir.display());
+                log::warn!(target: "render", "local light cache {}: {e}", dir.display());
             }
         }
         Some(p)
     }
 }
 
-/// A probe volume baked on a worker thread (on all cores but one, so the frame keeps its own);
-/// dropping it cancels the bake.
+/// What a `Baking` worker ends with.
+pub struct Baked {
+    /// None: cancelled, or no bricks
+    pub packed: Option<Packed>,
+    /// it came from the disk cache (shown at once), not from a bake (fades in)
+    pub from_cache: bool,
+}
+
+/// `Baking::step`: the worker is reading the disk cache
+const STEP_READING: u8 = 0;
+/// the cache held the volume: the result is sent or about to be (it stays set until the `Baking` is dropped)
+const STEP_HIT: u8 = 1;
+/// the cache did not hold it: the worker bakes
+const STEP_BAKING: u8 = 2;
+
+/// A probe volume taken on a worker thread: first from the disk cache (a read and an inflate, #575: 90 ms for
+/// 30 MB, too long for a frame), else baked on all cores but one so the frame keeps its own; dropping it cancels the bake.
 pub struct Baking {
-    rx: std::sync::mpsc::Receiver<Option<Packed>>,
+    rx: std::sync::mpsc::Receiver<Baked>,
     cancel: std::sync::Arc<AtomicBool>,
+    step: std::sync::Arc<AtomicU8>,
 }
 
 impl Baking {
     pub fn start(src: std::sync::Arc<BakeSource>, sun: Vec3) -> Baking {
         let (tx, rx) = std::sync::mpsc::channel();
         let cancel = std::sync::Arc::new(AtomicBool::new(false));
-        let stop = cancel.clone();
+        let step = std::sync::Arc::new(AtomicU8::new(STEP_READING));
+        let (stop, at) = (cancel.clone(), step.clone());
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(1).max(1);
-        std::thread::spawn(move || tx.send(src.bake_packed(sun, threads, &stop)));
-        Baking { rx, cancel }
+        std::thread::spawn(move || {
+            let t0 = std::time::Instant::now();
+            let baked = match src.cached(sun) {
+                Some(p) => {
+                    at.store(STEP_HIT, Ordering::Release);
+                    log::debug!(target: "render", "local light: from the cache in {:.0} ms (worker)", t0.elapsed().as_secs_f32() * 1000.0);
+                    Baked { packed: Some(p), from_cache: true }
+                }
+                None => {
+                    at.store(STEP_BAKING, Ordering::Release);
+                    Baked { packed: src.bake_packed(sun, threads, &stop, true), from_cache: false }
+                }
+            };
+            let _ = tx.send(baked);
+        });
+        Baking { rx, cancel, step }
     }
 
-    /// The result once the bake is over (inner None: nothing to show), else None.
-    pub fn poll(&self) -> Option<Option<Packed>> {
+    /// REMASTER time of day (#444 phase 7 stage B): a bake for a sun that keeps moving: on `threads` workers (the race keeps
+    /// the rest), never from or to the disk cache (each direction is seen once).
+    pub fn moving(src: std::sync::Arc<BakeSource>, sun: Vec3, threads: usize) -> Baking {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let step = std::sync::Arc::new(AtomicU8::new(STEP_BAKING));
+        let stop = cancel.clone();
+        std::thread::spawn(move || {
+            let t0 = std::time::Instant::now();
+            let packed = src.bake_packed(sun, threads, &stop, false);
+            log::debug!(target: "render", "local light: a running day's rebake in {:.0} ms on {threads} threads", t0.elapsed().as_secs_f32() * 1000.0);
+            let _ = tx.send(Baked { packed, from_cache: false });
+        });
+        Baking { rx, cancel, step }
+    }
+
+    /// The result once the worker is over, else None.
+    pub fn poll(&self) -> Option<Baked> {
         match self.rx.try_recv() {
             Ok(p) => Some(p),
             Err(std::sync::mpsc::TryRecvError::Empty) => None,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(None),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Baked { packed: None, from_cache: false }),
         }
+    }
+
+    /// The volume is on its way from the disk cache (being read, or read and not polled yet), not baking: a loading
+    /// screen holds READY for it so the race starts lit; a real bake never holds it.
+    pub fn from_cache_pending(&self) -> bool {
+        self.step.load(Ordering::Acquire) != STEP_BAKING
     }
 }
 
@@ -672,7 +818,7 @@ pub fn cache_dir() -> Option<PathBuf> {
 }
 
 /// Raise when the bake or the file layout changes in a way the hashed input does not show.
-const CACHE_VERSION: u64 = 2;
+const CACHE_VERSION: u64 = 4;
 const CACHE_MAGIC: &[u8; 8] = b"MHPROBES";
 /// Volumes kept in the cache (the newest; one per track and look, so a few spare) [design choice].
 const CACHE_FILES: usize = 24;
@@ -684,7 +830,7 @@ fn cache_key(w: &BakeWorld, bricks: &[[i32; 3]]) -> u64 {
         h ^= x as u64;
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     };
-    for x in [CACHE_VERSION as u32, STEP.to_bits(), CELLS as u32, RAYS as u32, MAX_T.get().to_bits(), INVALID_BACK.get().to_bits(), UP_CONE.get().to_bits(), GAMMA.to_bits(), SUN_RAYS as u32, SUN_CONE.get().to_bits()] {
+    for x in [CACHE_VERSION as u32, STEP.to_bits(), CELLS as u32, RAYS as u32, MAX_T.get().to_bits(), INVALID_BACK.get().to_bits(), UP_CONE.get().to_bits(), GAMMA.to_bits(), SUN_RAYS as u32, SUN_CONE.get().to_bits(), OPEN_RAYS as u32, OPEN_CONE.get().to_bits(), OPEN_ROOF_NY.get().to_bits()] {
         put(x);
     }
     put(w.colour.len() as u32);
@@ -721,7 +867,8 @@ fn read_cache(path: &std::path::Path, key: u64) -> Option<Packed> {
     let (index_size, origin, atlas_size) = ([u(0), u(1), u(2)], [u(3) as i32, u(4) as i32, u(5) as i32], [u(6), u(7), u(8)]);
     let ni = index_size.iter().product::<u32>() as usize * 4;
     let na = atlas_size.iter().product::<u32>() as usize * 4 * 2;
-    let ns = na / 32;
+    // two bytes (sun, open) per texel of one channel's depth
+    let ns = na / 16;
     if rest.len() != ni + na + ns {
         return None;
     }
@@ -775,8 +922,9 @@ pub struct Packed {
     /// quarter of the depth each
     pub atlas: Vec<u16>,
     pub atlas_size: [u32; 3],
-    /// the sun's share (`Probe::sun`, R8 unorm), laid out like one channel of the atlas: its
-    /// size is `atlas_size` with a quarter of the depth (#192)
+    /// the sun's share and the open sky above (`Probe::sun`, `Probe::open`; RG8 unorm, two bytes
+    /// per texel), laid out like one channel of the atlas: its size is `atlas_size` with a quarter
+    /// of the depth (#192, #641)
     pub sun: Vec<u8>,
 }
 
@@ -800,7 +948,7 @@ impl ProbeVolume {
         let slabs = n.div_ceil(per_slab);
         let (w, h, d) = (ATLAS_SLOTS * SIDE, rows * SIDE, slabs * SIDE);
         let mut atlas = vec![0u16; w * h * d * 4 * 4];
-        let mut sun = vec![255u8; w * h * d];
+        let mut sun = vec![255u8; w * h * d * 2];
         let f = |x: f32| half::f16::from_f32(x).to_bits();
         let cube = SIDE * SIDE * SIDE;
         for slot in 0..n {
@@ -808,7 +956,9 @@ impl ProbeVolume {
             for l in 0..cube {
                 let p = &self.probes[slot * cube + l];
                 let (i, j, k) = (l % SIDE, l / SIDE % SIDE, l / (SIDE * SIDE));
-                sun[(sx + i) + w * ((sy + j) + h * (sz + k))] = (p.sun.clamp(0.0, 1.0) * 255.0).round() as u8;
+                let u8n = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
+                let t = (sx + i) + w * ((sy + j) + h * (sz + k));
+                (sun[t * 2], sun[t * 2 + 1]) = (u8n(p.sun), u8n(p.open));
                 for (c, sh) in [&p.vis, &p.bounce[0], &p.bounce[1], &p.bounce[2]].into_iter().enumerate() {
                     let t = (sx + i) + w * ((sy + j) + h * (c * d + sz + k));
                     for (e, v) in sh.iter().enumerate() {
@@ -836,11 +986,12 @@ fn fill_invalid(points: &[[i32; 3]], probes: &mut [Probe]) -> usize {
             if near.is_empty() {
                 continue;
             }
-            let mut m = Probe { vis: [0.0; 4], bounce: [[0.0; 4]; 3], back: probes[i].back, sun: 0.0 };
+            let mut m = Probe { vis: [0.0; 4], bounce: [[0.0; 4]; 3], back: probes[i].back, sun: 0.0, open: 0.0 };
             let k = 1.0 / near.len() as f32;
             for &n in &near {
                 let p = &probes[n];
                 m.sun += p.sun * k;
+                m.open += p.open * k;
                 for c in 0..4 {
                     m.vis[c] += p.vis[c] * k;
                     for ch in 0..3 {
@@ -895,10 +1046,22 @@ mod tests {
         (a - b).abs() <= tol
     }
 
+    /// #752, #753: the sound's rays pass a face seen from behind
+    #[test]
+    fn cast_front_passes_back_faces() {
+        let w = BakeWorld::new(&cube(3.0), &[]);
+        // from inside, every face is a front face
+        assert!(close(w.cast_front(Vec3::ZERO, Vec3::X, 20.0).unwrap(), 3.0, 1e-4));
+        // from outside the near face is seen from behind: the ray goes on to the far one
+        let out = Vec3::new(-10.0, 0.1, 0.2);
+        assert!(close(w.bvh.cast(out, Vec3::X, 20.0).unwrap().t, 7.0, 1e-4));
+        assert!(close(w.cast_front(out, Vec3::X, 20.0).unwrap(), 13.0, 1e-4));
+    }
+
     #[test]
     fn open_space_sees_all_sky() {
         let w = BakeWorld::new(&[], &[]);
-        let p = w.probe(Vec3::ZERO, &sphere_dirs(256), &[]);
+        let p = w.probe(Vec3::ZERO, &sphere_dirs(256), &[], &[]);
         for n in [Vec3::Y, Vec3::X, Vec3::NEG_Z] {
             let (vis, b) = p.eval(n);
             assert!(close(vis, 1.0, 0.03), "{vis}");
@@ -909,7 +1072,7 @@ mod tests {
     #[test]
     fn closed_white_box_is_all_bounce() {
         let w = BakeWorld::new(&cube(3.0), &[]);
-        let p = w.probe(Vec3::new(0.3, -0.2, 0.1), &sphere_dirs(256), &[]);
+        let p = w.probe(Vec3::new(0.3, -0.2, 0.1), &sphere_dirs(256), &[], &[]);
         assert_eq!(p.back, 0.0);
         for n in [Vec3::Y, Vec3::NEG_Y, Vec3::X, Vec3::Z] {
             let (vis, b) = p.eval(n);
@@ -926,7 +1089,7 @@ mod tests {
         for v in &mut t {
             v.normal = (-Vec3::from(v.normal)).into();
         }
-        let p = BakeWorld::new(&t, &[]).probe(Vec3::ZERO, &sphere_dirs(64), &[]);
+        let p = BakeWorld::new(&t, &[]).probe(Vec3::ZERO, &sphere_dirs(64), &[], &[]);
         assert!(!p.valid() && p.back == 1.0);
         assert!(close(p.eval(Vec3::Y).0, 1.0, 0.05));
     }
@@ -935,7 +1098,7 @@ mod tests {
     fn floor_lights_the_lower_half() {
         let mut t = Vec::new();
         quad(&mut t, Vec3::new(0.0, -1.0, 0.0), Vec3::Z * 1000.0, Vec3::X * 1000.0, 0.5);
-        let p = BakeWorld::new(&t, &[]).probe(Vec3::ZERO, &sphere_dirs(1024), &[]);
+        let p = BakeWorld::new(&t, &[]).probe(Vec3::ZERO, &sphere_dirs(1024), &[], &[]);
         let (up, b_up) = p.eval(Vec3::Y);
         let (down, b_down) = p.eval(Vec3::NEG_Y);
         let (side, _) = p.eval(Vec3::X);
@@ -950,11 +1113,11 @@ mod tests {
         // a probe under the ground sees its back over the whole upper half
         let mut t = Vec::new();
         quad(&mut t, Vec3::new(0.0, 1.0, 0.0), Vec3::Z * 1000.0, Vec3::X * 1000.0, 0.5);
-        assert!(!BakeWorld::new(&t, &[]).probe(Vec3::ZERO, &sphere_dirs(256), &[]).valid());
+        assert!(!BakeWorld::new(&t, &[]).probe(Vec3::ZERO, &sphere_dirs(256), &[], &[]).valid());
         // a one-sided wall 1 m away, facing away from the probe: culled, so it lets the sky through
         let mut t = Vec::new();
         quad(&mut t, Vec3::new(0.0, 0.0, -1.0), Vec3::Y * 50.0, Vec3::X * 50.0, 0.5);
-        let p = BakeWorld::new(&t, &[]).probe(Vec3::ZERO, &sphere_dirs(256), &[]);
+        let p = BakeWorld::new(&t, &[]).probe(Vec3::ZERO, &sphere_dirs(256), &[], &[]);
         assert!(p.valid() && close(p.eval(Vec3::NEG_Z).0, 1.0, 0.05), "{} {}", p.back, p.eval(Vec3::NEG_Z).0);
     }
 
@@ -965,15 +1128,65 @@ mod tests {
         quad(&mut t, Vec3::new(0.0, 3.0, 0.0), Vec3::X * 10.0, Vec3::Z * 1000.0, 0.5);
         let w = BakeWorld::new(&t, &[]);
         let dirs = sphere_dirs(64);
-        assert_eq!(w.probe(Vec3::ZERO, &dirs, &sun_rays(Vec3::Y)).sun, 0.0);
-        assert_eq!(w.probe(Vec3::ZERO, &dirs, &sun_rays(Vec3::new(0.97, 0.2, 0.0).normalize())).sun, 1.0);
+        assert_eq!(w.probe(Vec3::ZERO, &dirs, &sun_rays(Vec3::Y), &[]).sun, 0.0);
+        assert_eq!(w.probe(Vec3::ZERO, &dirs, &sun_rays(Vec3::new(0.97, 0.2, 0.0).normalize()), &[]).sun, 1.0);
         // half under the edge: part of the cone passes
         let edge = Vec3::new(10.0, 0.0, 0.0);
-        let s = w.probe(edge, &dirs, &sun_rays(Vec3::Y)).sun;
+        let s = w.probe(edge, &dirs, &sun_rays(Vec3::Y), &[]).sun;
         assert!(s > 0.2 && s < 0.8, "{s}");
         // open space, and a sun below the horizon
-        assert_eq!(BakeWorld::new(&[], &[]).probe(Vec3::ZERO, &dirs, &sun_rays(Vec3::Y)).sun, 1.0);
+        assert_eq!(BakeWorld::new(&[], &[]).probe(Vec3::ZERO, &dirs, &sun_rays(Vec3::Y), &[]).sun, 1.0);
         assert!(sun_rays(Vec3::new(0.0, -0.1, 1.0)).is_empty());
+    }
+
+    #[test]
+    fn roof_keeps_the_rain_off() {
+        let dirs = sphere_dirs(64);
+        let open = open_rays();
+        // a 20 m wide roof 3 m up, facing down
+        let mut t = Vec::new();
+        quad(&mut t, Vec3::new(0.0, 3.0, 0.0), Vec3::X * 10.0, Vec3::Z * 1000.0, 0.5);
+        let w = BakeWorld::new(&t, &[]);
+        assert_eq!(w.probe(Vec3::ZERO, &dirs, &[], &open).open, 0.0);
+        assert_eq!(w.open_at(Vec3::ZERO), 0.0);
+        // the same as a one-sided deck facing up (culled from below, but it still keeps the rain off)
+        let mut t = Vec::new();
+        quad(&mut t, Vec3::new(0.0, 3.0, 0.0), Vec3::Z * 1000.0, Vec3::X * 10.0, 0.5);
+        assert!(t[0].normal[1] > 0.0);
+        assert_eq!(BakeWorld::new(&t, &[]).probe(Vec3::ZERO, &dirs, &[], &open).open, 0.0);
+        // open ground, and a 5 m wall 3 m to the side
+        let mut t = Vec::new();
+        quad(&mut t, Vec3::new(0.0, -1.0, 0.0), Vec3::Z * 1000.0, Vec3::X * 1000.0, 0.5);
+        quad(&mut t, Vec3::new(3.0, 0.0, 0.0), Vec3::Z * 50.0, Vec3::Y * 5.0, 0.5);
+        let w = BakeWorld::new(&t, &[]);
+        assert_eq!(w.probe(Vec3::ZERO, &dirs, &[], &open).open, 1.0);
+        // #693 right beside a 10 m wall (0.3 m off it): the cone meets the wall, but a wall is no roof
+        let p = Vec3::new(2.7, 0.0, 0.0);
+        assert_eq!(w.probe(p, &dirs, &[], &open).open, 1.0);
+        assert_eq!(w.open_at(p), 1.0);
+        // ... and beside a wall under a ceiling 5 m up (a tunnel) it stays covered
+        quad(&mut t, Vec3::new(0.0, 5.0, 0.0), Vec3::Z * 50.0, Vec3::X * 3.0, 0.5);
+        assert_eq!(BakeWorld::new(&t, &[]).open_at(p), 0.0);
+        // a wall with a level top 2.4 m up (track 4's sea wall): the cone goes into it and meets its top from inside, open
+        let mut t = Vec::new();
+        quad(&mut t, Vec3::new(0.0, -1.0, 0.0), Vec3::Z * 1000.0, Vec3::X * 1000.0, 0.5);
+        quad(&mut t, Vec3::new(3.0, 0.0, 0.0), Vec3::Z * 50.0, Vec3::Y * 2.4, 0.5);
+        quad(&mut t, Vec3::new(3.5, 2.4, 0.0), Vec3::Z * 50.0, Vec3::X * 0.5, 0.5);
+        assert!(t.last().unwrap().normal[1] > 0.99);
+        assert_eq!(BakeWorld::new(&t, &[]).open_at(p), 1.0);
+        // a steep roof (45 degrees) still covers
+        let mut t = Vec::new();
+        quad(&mut t, Vec3::new(0.0, 3.0, 0.0), Vec3::new(10.0, 10.0, 0.0), Vec3::Z * 1000.0, 0.5);
+        assert_eq!(BakeWorld::new(&t, &[]).open_at(Vec3::ZERO), 0.0);
+        // under the roof's edge: part of the cone passes; no rays: open
+        let w = BakeWorld::new(&{
+            let mut t = Vec::new();
+            quad(&mut t, Vec3::new(0.0, 3.0, 0.0), Vec3::X * 10.0, Vec3::Z * 1000.0, 0.5);
+            t
+        }, &[]);
+        let o = w.open_at(Vec3::new(10.0, 0.0, 0.0));
+        assert!(o > 0.2 && o < 0.8, "{o}");
+        assert_eq!(w.probe(Vec3::ZERO, &dirs, &[], &[]).open, 1.0);
     }
 
     #[test]
@@ -1014,14 +1227,14 @@ mod tests {
         // an invalid point is filled from its neighbours
         let points = vec![[0, 0, 0], [1, 0, 0]];
         let mut probes = vec![Probe { back: 1.0, ..Probe::OPEN }, Probe { vis: [0.5, 0.0, 0.0, 0.0], ..Probe::OPEN }];
-        probes[1].sun = 0.25;
+        (probes[1].sun, probes[1].open) = (0.25, 0.5);
         assert_eq!(fill_invalid(&points, &mut probes), 0);
-        assert_eq!((probes[0].vis[0], probes[0].sun), (0.5, 0.25));
+        assert_eq!((probes[0].vis[0], probes[0].sun, probes[0].open), (0.5, 0.25, 0.5));
     }
 
     #[test]
     fn pack_places_bricks() {
-        let probe = |x: f32| Probe { vis: [x, 0.0, 0.0, 0.0], bounce: [[0.0; 4], [x * 2.0, 0.0, 0.0, 0.0], [0.0; 4]], back: 0.0, sun: x };
+        let probe = |x: f32| Probe { vis: [x, 0.0, 0.0, 0.0], bounce: [[0.0; 4], [x * 2.0, 0.0, 0.0, 0.0], [0.0; 4]], back: 0.0, sun: x, open: 1.0 - x };
         let bricks = vec![[-2, 0, 5], [1, 1, 5]];
         let probes = (0..2).flat_map(|b| (0..SIDE * SIDE * SIDE).map(move |l| probe((b * 1000 + l) as f32 / 4096.0))).collect();
         let v = ProbeVolume { index: bricks.iter().enumerate().map(|(i, &b)| (b, i as u32)).collect(), bricks, probes, stats: Default::default() };
@@ -1034,10 +1247,11 @@ mod tests {
         let l = local(1, 2, 3);
         let t = (SIDE + 1) + w * (2 + h * (SIDE + 3));
         assert_eq!(half::f16::from_bits(p.atlas[t * 4]).to_f32(), v.probes[SIDE * SIDE * SIDE + l].bounce[0][0]);
-        // the sun of the same probe, one channel's depth
-        assert_eq!(p.sun.len(), p.atlas.len() / 16);
+        // the sun and the open sky of the same probe, one channel's depth, two bytes a texel
+        assert_eq!(p.sun.len(), p.atlas.len() / 8);
         let t = (SIDE + 1) + w * (2 + h * 3);
-        assert_eq!(p.sun[t], (v.probes[SIDE * SIDE * SIDE + l].sun * 255.0).round() as u8);
+        let q = v.probes[SIDE * SIDE * SIDE + l];
+        assert_eq!((p.sun[t * 2], p.sun[t * 2 + 1]), ((q.sun * 255.0).round() as u8, (q.open * 255.0).round() as u8));
     }
 
     #[test]

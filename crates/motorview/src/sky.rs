@@ -8,6 +8,12 @@
 //! and `Exposure` (stops) add to the F11 sky dome values; `Sun off` keeps the track's own sun for the
 //! light and shadows of cars and props (`SkyTune::sun`). The F11 Sky page's "save for track"
 //! writes that line (`save`).
+//!
+//! REMASTER rain sky (#639) [design choice]: a wet race takes Goldbridge's photo (`RAIN_SKY_TRACK`, a grey storm deck) in
+//! place of a sunny day photo, at the track's brightness (`RAIN_PHOTO`), lifted by `RAIN_LIGHT_STOPS` in light rain; the
+//! night tracks keep their own photo. A `Track06Rain File x.exr Yaw 0 Exposure -0.5` line overrides that for the wet race
+//! (its `File` defaults to Goldbridge's `track08.exr`; the F11 Sky page writes it while the race is wet). Without the rain
+//! photo the dry one stays.
 
 use std::path::{Path, PathBuf};
 
@@ -34,7 +40,24 @@ motor_tune::tunable! {
     SH_SUN_CLIP: f32 = 8.0;
 }
 
+// REMASTER rain sky (#639) [design choice]: the HDRI a wet race takes (module doc).
+/// The track whose photo a wet race takes (Goldbridge's grey storm deck).
+pub const RAIN_SKY_TRACK: u32 = 8;
+/// The tracks that take `RAIN_SKY_TRACK`'s photo when wet, with its exposure (stops) there; the others (NeoCity, RuhrStadt,
+/// Goldbridge: night skies) keep their own photo. RedRock is never rolled wet, but `--weather rain` can force it.
+const RAIN_PHOTO: [(u32, f32); 5] = [(1, 0.0), (2, 0.0), (4, 0.0), (5, 0.0), (6, 0.0)];
+motor_tune::tunable! {
+    /// Rain sky photo (HDRI mode): exposure lift in light rain (stops), so a light shower is a brighter grey than the storm.
+    /// range: -2..3
+    /// unit: stops
+    /// applies: reload
+    /// area: Graphics/Sky
+    RAIN_LIGHT_STOPS: f32 = 2.0;
+}
+
 pub struct Hdri {
+    /// the file it was decoded from (`load_for`: whether a change of weather needs another photo)
+    pub path: PathBuf,
     pub width: u32,
     pub height: u32,
     pub mip_levels: u32,
@@ -54,6 +77,8 @@ pub struct Hdri {
     /// sky.cfg: extra turn (degrees) and exposure (stops), and whether the light follows the image's sun
     pub yaw: f32,
     pub exposure: f32,
+    /// `Pick::lift`: light rain's extra exposure on the rain photo (in `dome`, never saved)
+    pub lift: f32,
     pub follow_sun: bool,
 }
 
@@ -73,13 +98,22 @@ pub struct Dome {
 
 impl Hdri {
     pub fn dome(&self) -> Dome {
-        Dome { sun_azimuth: self.sun_azimuth, sun_elevation: self.sun_elevation, horizon: self.horizon, sh: self.sh, yaw: self.yaw, exposure: self.exposure, follow_sun: self.follow_sun }
+        Dome { sun_azimuth: self.sun_azimuth, sun_elevation: self.sun_elevation, horizon: self.horizon, sh: self.sh, yaw: self.yaw, exposure: self.exposure + self.lift, follow_sun: self.follow_sun }
     }
 }
 
-/// Does this sky.cfg line name `track` (`Track06 ...`)?
-fn names_track(name: &str, track: u32) -> bool {
-    name.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("track")) && name[5..].parse::<u32>() == Ok(track)
+/// Does this sky.cfg line name `track` (`Track06 ...`), or with `rain` its wet race (`Track06Rain ...`)?
+fn names_track(name: &str, track: u32, rain: bool) -> bool {
+    let Some(rest) = name.get(..5).filter(|p| p.eq_ignore_ascii_case("track")).map(|_| &name[5..]) else { return false };
+    let num = if rain {
+        match rest.len().checked_sub(4).and_then(|i| rest.get(i..).filter(|s| s.eq_ignore_ascii_case("rain")).map(|_| &rest[..i])) {
+            Some(n) => n,
+            None => return false,
+        }
+    } else {
+        rest
+    };
+    num.parse::<u32>() == Ok(track)
 }
 
 /// One track's line of sky.cfg.
@@ -90,46 +124,50 @@ struct Entry {
     follow_sun: bool,
 }
 
-fn entry(root: &Path, track: u32) -> Entry {
+/// `track`'s line of sky.cfg (with `rain` its `TrackNNRain` line), and whether there is one.
+fn entry(root: &Path, track: u32, rain: bool) -> (Entry, bool) {
     let mut e = Entry { file: None, yaw: 0.0, exposure: 0.0, follow_sun: true };
-    let Ok(text) = std::fs::read_to_string(root.join("remaster/sky/sky.cfg")) else { return e };
+    let mut found = false;
+    let Ok(text) = std::fs::read_to_string(root.join("remaster/sky/sky.cfg")) else { return (e, found) };
     for line in text.lines() {
         let line = line.split("//").next().unwrap_or("");
         let mut t = line.split_whitespace();
         let Some(name) = t.next() else { continue };
-        if !names_track(name, track) {
+        if !names_track(name, track, rain) {
             continue;
         }
+        found = true;
         while let (Some(k), Some(v)) = (t.next(), t.next()) {
             match k.to_ascii_lowercase().as_str() {
                 "file" => e.file = Some(v.to_string()),
                 "yaw" => e.yaw = v.parse().unwrap_or(e.yaw),
                 "exposure" => e.exposure = v.parse().unwrap_or(e.exposure),
                 "sun" => e.follow_sun = !matches!(v.to_ascii_lowercase().as_str(), "off" | "0" | "no" | "false"),
-                _ => eprintln!("sky.cfg: unknown key {k}"),
+                _ => log::warn!(target: "render", "sky.cfg: unknown key {k}"),
             }
         }
     }
-    e
+    (e, found)
 }
 
-/// Write `track`'s line of `<root>/remaster/sky/sky.cfg` (its `File` is kept, other tracks' lines
-/// and comments stay as they are) and return the path.
-pub fn save(root: &Path, track: u32, yaw: f32, exposure: f32, follow_sun: bool) -> std::io::Result<PathBuf> {
+/// Write `track`'s line of `<root>/remaster/sky/sky.cfg` (with `rain` its `TrackNNRain` line; its `File` is kept, other
+/// lines and comments stay as they are) and return the path.
+pub fn save(root: &Path, track: u32, rain: bool, yaw: f32, exposure: f32, follow_sun: bool) -> std::io::Result<PathBuf> {
     let path = root.join("remaster/sky/sky.cfg");
     let old = std::fs::read_to_string(&path).unwrap_or_default();
     let round = |x: f32| (x * 100.0).round() / 100.0;
     let new_line = |file: Option<&str>| {
         let file = file.map_or(String::new(), |f| format!(" File {f}"));
         let sun = if follow_sun { "" } else { " Sun off" };
-        format!("Track{track:02}{file} Yaw {} Exposure {}{sun}", round(yaw), round(exposure))
+        let wet = if rain { "Rain" } else { "" };
+        format!("Track{track:02}{wet}{file} Yaw {} Exposure {}{sun}", round(yaw), round(exposure))
     };
     let mut done = false;
     let mut lines: Vec<String> = old
         .lines()
         .map(|l| {
             let mut t = l.split("//").next().unwrap_or("").split_whitespace();
-            if t.next().is_none_or(|n| !names_track(n, track)) {
+            if t.next().is_none_or(|n| !names_track(n, track, rain)) {
                 return l.to_string();
             }
             let file = std::iter::from_fn(|| Some((t.next()?, t.next()?))).find(|(k, _)| k.eq_ignore_ascii_case("file")).map(|(_, v)| v);
@@ -147,19 +185,74 @@ pub fn save(root: &Path, track: u32, yaw: f32, exposure: f32, follow_sun: bool) 
     Ok(path)
 }
 
-/// `<root>/remaster/sky/track{NN}.exr`, if it is there and decodes.
-pub fn load(root: &Path, track: u32) -> Option<Hdri> {
-    let e = entry(root, track);
-    let path = root.join("remaster/sky").join(e.file.clone().unwrap_or_else(|| format!("track{track:02}.exr")));
-    if !path.is_file() {
-        return None;
+/// Which photo a race takes and how (`pick`), before it is decoded.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pick {
+    pub path: PathBuf,
+    pub yaw: f32,
+    /// sky.cfg's (or `RAIN_PHOTO`'s) exposure, what F11 > Sky saves
+    pub exposure: f32,
+    /// `RAIN_LIGHT_STOPS` in light rain on the rain photo, else 0 (on top of `exposure`, never saved)
+    pub lift: f32,
+    pub follow_sun: bool,
+}
+
+/// The photo of a race on `track` in weather `w` (None: none is installed). Dry: `trackNN.exr` or its `TrackNN` line's.
+/// Wet (#639): the tracks of `RAIN_PHOTO` take Goldbridge's photo at their exposure, the others their dry photo; a
+/// `TrackNNRain` line overrides the turn, exposure and sun, and its `File` the photo. A missing rain photo = the dry one.
+pub fn pick(root: &Path, track: u32, w: motor_sim::Weather) -> Option<Pick> {
+    let dir = root.join("remaster/sky");
+    let (dry, _) = entry(root, track, false);
+    let dry_file = dry.file.clone().unwrap_or_else(|| format!("track{track:02}.exr"));
+    let dry_pick = || Some(dir.join(&dry_file)).filter(|p| p.is_file()).map(|path| Pick { path, yaw: dry.yaw, exposure: dry.exposure, lift: 0.0, follow_sun: dry.follow_sun });
+    if !w.wet() {
+        return dry_pick();
     }
-    match decode(&path) {
-        Ok(h) => Some(Hdri { yaw: e.yaw, exposure: e.exposure, follow_sun: e.follow_sun, ..h }),
+    let photo = RAIN_PHOTO.iter().find(|(t, _)| *t == track).map(|&(_, x)| x);
+    let (e, line) = entry(root, track, true);
+    let file = e.file.clone().unwrap_or_else(|| if photo.is_some() { format!("track{RAIN_SKY_TRACK:02}.exr") } else { dry_file.clone() });
+    let path = dir.join(file);
+    if !path.is_file() {
+        return dry_pick();
+    }
+    let base = match (line, photo) {
+        (true, _) => (e.yaw, e.exposure, e.follow_sun),
+        (false, Some(x)) => (0.0, x, true),
+        // a night track's own photo, as dry
+        (false, None) => (dry.yaw, dry.exposure, dry.follow_sun),
+    };
+    let lift = if w == motor_sim::Weather::LightRain && photo.is_some() { RAIN_LIGHT_STOPS.get() } else { 0.0 };
+    Some(Pick { path, yaw: base.0, exposure: base.1, lift, follow_sun: base.2 })
+}
+
+/// The photo `p` names, decoded (None: it does not decode, logged).
+pub fn load_pick(p: &Pick) -> Option<Hdri> {
+    match decode(&p.path) {
+        Ok(h) => Some(Hdri { yaw: p.yaw, exposure: p.exposure, lift: p.lift, follow_sun: p.follow_sun, ..h }),
         Err(e) => {
-            eprintln!("sky: {}: {e}", path.display());
+            log::warn!(target: "render", "sky: {}: {e}", p.path.display());
             None
         }
+    }
+}
+
+/// `<root>/remaster/sky/track{NN}.exr` (or its sky.cfg `File`), if it is there and decodes.
+pub fn load(root: &Path, track: u32) -> Option<Hdri> {
+    load_for(root, track, motor_sim::Weather::Dry)
+}
+
+/// The photo of a race on `track` in weather `w` (`pick`), decoded; a wet race whose rain photo does not decode takes the dry one.
+pub fn load_for(root: &Path, track: u32, w: motor_sim::Weather) -> Option<Hdri> {
+    let p = pick(root, track, w)?;
+    load_pick(&p).or_else(|| if w.wet() { load(root, track) } else { None })
+}
+
+impl Hdri {
+    /// The weather changed to `p` (`pick`): take its turn, exposure and sun; true when `p` is this photo (false: decode
+    /// it with `load_pick`; the turn and exposure alone need no new texture).
+    pub fn retune(&mut self, p: &Pick) -> bool {
+        (self.yaw, self.exposure, self.lift, self.follow_sun) = (p.yaw, p.exposure, p.lift, p.follow_sun);
+        self.path == p.path
     }
 }
 
@@ -203,7 +296,7 @@ fn decode(path: &Path) -> Result<Hdri, String> {
             (level, lw, lh) = downsample(&level, lw, lh);
         }
     }
-    Ok(Hdri { width: w as u32, height: h as u32, mip_levels, data, sun_azimuth, sun_elevation, horizon, sh, yaw: 0.0, exposure: 0.0, follow_sun: true })
+    Ok(Hdri { width: w as u32, height: h as u32, mip_levels, data, sun_azimuth, sun_elevation, horizon, sh, yaw: 0.0, exposure: 0.0, lift: 0.0, follow_sun: true, path: path.to_path_buf() })
 }
 
 /// 2x2 box filter (the u axis wraps by itself, v is clamped).
@@ -228,7 +321,7 @@ fn downsample(src: &[[f32; 4]], w: usize, h: usize) -> (Vec<[f32; 4]>, usize, us
 /// Mean radiance of the rows from the horizon up to 5 degrees above it (the fog colour's source).
 /// Texels brighter than 4x the ring's median luminance (the sun disc and its glare on a sunset
 /// image) are left out, so the haze takes the sky's colour, not the sun's.
-fn horizon(px: &[[f32; 4]], w: usize, h: usize) -> [f32; 3] {
+pub(crate) fn horizon(px: &[[f32; 4]], w: usize, h: usize) -> [f32; 3] {
     let rows = (h / 2).saturating_sub((h as f32 * 5.0 / 180.0).ceil() as usize)..h / 2;
     let ring = &px[rows.start * w..rows.end * w];
     let luma = |p: &[f32; 4]| 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2];
@@ -285,7 +378,7 @@ fn sun(px: &[[f32; 4]], w: usize, h: usize) -> (f32, f32) {
 /// and a constant sky of radiance L gives E = pi L. The direction of a texel is the dome's
 /// (`dome_radiance`): azimuth `a = (u - 0.5) 2pi`, polar angle `v pi`, d = (sin t sin a, cos t, -sin t cos a).
 /// The sun is clipped first (`SH_SUN_CLIP`).
-fn irradiance_sh(px: &[[f32; 4]], w: usize, h: usize) -> [[f32; 3]; 9] {
+pub(crate) fn irradiance_sh(px: &[[f32; 4]], w: usize, h: usize) -> [[f32; 3]; 9] {
     let luma = |p: &[f32; 4]| 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2];
     let mut upper: Vec<f32> = px[..w * h / 2].iter().map(luma).collect();
     let mid = upper.len() / 2;
@@ -324,9 +417,9 @@ fn irradiance_sh(px: &[[f32; 4]], w: usize, h: usize) -> [[f32; 3]; 9] {
     std::array::from_fn(|i| sh[i].map(|c| (c * scale[i] * basis[i]) as f32))
 }
 
-/// Evaluates what `irradiance_sh` returns towards `d` (the shader's `sky_ambient` in Rust).
-#[cfg(test)]
-fn eval_sh(sh: &[[f32; 3]; 9], d: [f32; 3]) -> [f32; 3] {
+/// Evaluates what `irradiance_sh` returns towards `d` (the shader's `sky_ambient` in Rust; the clouds' light from the
+/// sky, `cumulus.rs`).
+pub(crate) fn eval_sh(sh: &[[f32; 3]; 9], d: [f32; 3]) -> [f32; 3] {
     let [x, y, z] = d;
     let t = [1.0, y, z, x, x * y, y * z, 3.0 * z * z - 1.0, x * z, x * x - y * y];
     std::array::from_fn(|c| sh.iter().zip(t).map(|(s, t)| s[c] * t).sum())
@@ -382,15 +475,59 @@ mod tests {
         let root = std::env::temp_dir().join(format!("motorhead-sky-test-{}", std::process::id()));
         std::fs::create_dir_all(root.join("remaster/sky")).unwrap();
         std::fs::write(root.join("remaster/sky/sky.cfg"), "// my skies\nTrack02 File a.exr Yaw 1\nTrack06 File sunset.exr Yaw 20 Exposure -0.5 // old\nTrack07 Sun off\n").unwrap();
-        save(&root, 6, 35.25, -1.5, false).unwrap();
-        save(&root, 3, 0.0, 0.0, true).unwrap();
+        save(&root, 6, false, 35.25, -1.5, false).unwrap();
+        save(&root, 3, false, 0.0, 0.0, true).unwrap();
         let text = std::fs::read_to_string(root.join("remaster/sky/sky.cfg")).unwrap();
         assert_eq!(
             text,
             "// my skies\nTrack02 File a.exr Yaw 1\nTrack06 File sunset.exr Yaw 35.25 Exposure -1.5 Sun off\nTrack07 Sun off\nTrack03 Yaw 0 Exposure 0\n"
         );
-        let e = entry(&root, 6);
+        let e = entry(&root, 6, false).0;
         assert_eq!((e.file.as_deref(), e.yaw, e.exposure, e.follow_sun), (Some("sunset.exr"), 35.25, -1.5, false));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn rain_line_is_its_own() {
+        for (name, track, rain, hit) in [("Track02", 2, false, true), ("Track02Rain", 2, true, true), ("track2rain", 2, true, true), ("Track02Rain", 2, false, false), ("Track02", 2, true, false), ("Track12Rain", 2, true, false), ("Rain", 2, true, false), ("TrackRain", 2, true, false)] {
+            assert_eq!(names_track(name, track, rain), hit, "{name} {track} {rain}");
+        }
+        let root = std::env::temp_dir().join(format!("motorhead-sky-rain-test-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("remaster/sky")).unwrap();
+        std::fs::write(root.join("remaster/sky/sky.cfg"), "Track02 Yaw 5\nTrack02Rain File storm.exr Exposure -1\n").unwrap();
+        save(&root, 2, true, 10.0, -0.5, true).unwrap();
+        save(&root, 4, true, 0.0, 0.25, false).unwrap();
+        let text = std::fs::read_to_string(root.join("remaster/sky/sky.cfg")).unwrap();
+        assert_eq!(text, "Track02 Yaw 5\nTrack02Rain File storm.exr Yaw 10 Exposure -0.5\nTrack04Rain Yaw 0 Exposure 0.25 Sun off\n");
+        assert_eq!(entry(&root, 2, false).0.yaw, 5.0);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// #639: which file a wet race takes (the files only need to exist for `pick`).
+    #[test]
+    fn rain_pick() {
+        use motor_sim::Weather::{Dry, LightRain, Rain};
+        let root = std::env::temp_dir().join(format!("motorhead-sky-pick-test-{}", std::process::id()));
+        let dir = root.join("remaster/sky");
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in ["track02.exr", "track03.exr", "track04.exr"] {
+            std::fs::write(dir.join(f), "").unwrap();
+        }
+        let file = |p: Option<Pick>| p.map(|p| p.path.file_name().unwrap().to_string_lossy().into_owned());
+        // no Goldbridge photo: the dry one stays
+        assert_eq!(file(pick(&root, 2, Rain)), Some("track02.exr".into()));
+        std::fs::write(dir.join("track08.exr"), "").unwrap();
+        assert_eq!(file(pick(&root, 2, Dry)), Some("track02.exr".into()));
+        assert_eq!(file(pick(&root, 2, Rain)), Some("track08.exr".into()));
+        // a night track keeps its own
+        assert_eq!(file(pick(&root, 3, Rain)), Some("track03.exr".into()));
+        let (heavy, light) = (pick(&root, 2, Rain).unwrap(), pick(&root, 2, LightRain).unwrap());
+        assert_eq!((heavy.lift, light.lift, light.exposure), (0.0, RAIN_LIGHT_STOPS.get(), heavy.exposure));
+        assert_eq!(pick(&root, 3, LightRain).unwrap().lift, 0.0);
+        // a rain line: its exposure, its file
+        std::fs::write(dir.join("sky.cfg"), "Track04Rain Exposure -2\nTrack03Rain File track04.exr\n").unwrap();
+        assert_eq!(pick(&root, 4, Rain).map(|p| (file(Some(p.clone())), p.exposure)), Some((Some("track08.exr".into()), -2.0)));
+        assert_eq!(file(pick(&root, 3, Rain)), Some("track04.exr".into()));
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

@@ -4,7 +4,7 @@
 //! top-left cluster; phase 2: the top-right stack (clocks, POSITION, LAP); phase 3: the map disc. Every
 //! path here is REMASTER; the Classic HUD never calls this module.
 
-use crate::front::menu_modern::{circle, glass_time, hex, sector_runs, start_tick, Glass, G_DARK, G_DIM, G_LINE, G_ORANGE, G_S1, G_S2, G_S3, G_TEXT};
+use crate::front::menu_modern::{circle, ChatLine, glass_time, hex, sector_runs, start_tick, Glass, G_DARK, G_DIM, G_LINE, G_ORANGE, G_S1, G_S2, G_S3, G_TEXT};
 use crate::front::Game;
 use crate::hud::{digits, digits_width};
 use glam::Vec3;
@@ -49,13 +49,10 @@ pub struct Cluster<'a> {
     pub clock: f32,
 }
 
-/// `.cl`: bed, speed with KM/H (or MPH) and GEAR, the swoosh, the dashed rule.
+/// `.cl`: speed with KM/H (or MPH) and GEAR, the swoosh, the dashed rule. Design choice (user request): no dark
+/// bed (the mockup's `.wedge`) behind it, the cluster sits straight over the road.
 pub fn cluster(b: &mut Batch, d: Glass, c: &Cluster, tune: &RevMeterTune) {
     let red = c.frac >= REDLINE;
-    // bed (`.wedge`): a soft dark wash so the text reads over bright sky and grass
-    let mut m = Mesh::default();
-    m.ellipse([d.l(200.0), d.t(90.0)], [d.d(350.0), d.d(220.0)], [3.0 / 255.0, 8.0 / 255.0, 16.0 / 255.0, 0.55], [3.0 / 255.0, 8.0 / 255.0, 16.0 / 255.0, 0.0], 48);
-    b.mesh(&m);
 
     // speed (`.speed`): Glass 96, tracking -2, line height .78; chromatic fringes and a glow
     let speed = c.kmh.to_string();
@@ -131,11 +128,13 @@ const BRACKET_ARM: f32 = 10.0;
 /// The widest a block alone gets (a bracketed `POSITION` caption over `4 / 8`), design px.
 const BLOCK_W: f32 = 120.0;
 
-/// POSITION: your place of the field, or OUT in Knockout once you are eliminated.
+/// POSITION: your place of the field, or OUT in Knockout once you are eliminated. #578, a weekly run: RANK, your place
+/// in THIS WEEK of how many (`-` before your first time).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Pos {
     Place(u32, u32),
     Out,
+    Rank(Option<u32>, u32),
 }
 
 /// What the top-right stack shows; a `None` piece is hidden and the rest closes up.
@@ -149,6 +148,9 @@ pub struct Stack {
     pub lap: Option<(u32, u32)>,
     /// on the last lap: the LAP caption reads FINAL LAP in orange
     pub final_lap: bool,
+    /// #578, a weekly run: the LAP block is the ATTEMPT (`lap` = attempt, attempts), OUT on the out lap (attempt 0),
+    /// its caption orange on the last attempt
+    pub attempts: bool,
 }
 
 /// The mockup's `mono` cell of a character in em: digits (and the dash of an empty time) .93, `:` .30, `.` .26.
@@ -221,6 +223,16 @@ pub fn stack_size(clocks: usize, pos: bool, lap: bool) -> (f32, f32) {
     (d.d(left) + (d.d(1280.0 - STACK_RIGHT) - CLUSTER_ANCHOR.0).max(0.0), d.t(bottom) - CLUSTER_ANCHOR.1)
 }
 
+/// How far in from the stack's right edge its POSITION and LAP blocks draw, design px (`OUT` or `FINAL LAP` with the
+/// bracket; `BLOCK_W` is the layout's roomier figure).
+const BLOCKS_REACH: f32 = 100.0;
+
+/// The share of the stack's box (`stack_size` with clocks) that its blocks take at the right, under the clocks: all the
+/// podium emblem's panels (#719) have to keep clear of at their height.
+pub fn stack_blocks_share() -> f32 {
+    BLOCKS_REACH / CLOCK_W
+}
+
 /// text with its soft drop shadow (`0 1px 2px` black .9, as a dark copy)
 fn shadowed(b: &mut Batch, font: HudFont, s: &str, x: f32, y: f32, st: &FontStyle, off: f32) {
     b.font_text(font, s, x, y + off, &FontStyle { color: [0.0, 0.0, 0.0, 0.3], ..*st });
@@ -271,15 +283,21 @@ pub fn stack(b: &mut Batch, d: Glass, s: &Stack) {
     // POSITION and LAP (`.tr`): caption, then the numeral Glass 56 and ` / m` Glass 24 `dim`, a bracket on the right
     let orange = hex(G_ORANGE, 1.0);
     if let Some(pos) = s.pos {
-        let (big, of) = match pos {
-            Pos::Place(p, of) => (p.to_string(), Some(of)),
-            Pos::Out => ("OUT".to_string(), None),
+        let (caption, big, of) = match pos {
+            Pos::Place(p, of) => ("POSITION", p.to_string(), Some(of)),
+            Pos::Out => ("POSITION", "OUT".to_string(), None),
+            Pos::Rank(p, of) => ("RANK", p.map_or_else(|| "-".to_string(), |p| p.to_string()), (of > 0).then_some(of)),
         };
-        block(b, d, tops[1], ("POSITION", hex(G_DIM, 1.0)), &big, orange, [1.0, 154.0 / 255.0, 60.0 / 255.0, 0.25], of);
+        block(b, d, tops[1], (caption, hex(G_DIM, 1.0)), &big, orange, [1.0, 154.0 / 255.0, 60.0 / 255.0, 0.25], of);
     }
     if let Some((lap, laps)) = s.lap {
-        let cap = if s.final_lap { ("FINAL LAP", orange) } else { ("LAP", hex(G_DIM, 1.0)) };
-        block(b, d, tops[2], cap, &lap.to_string(), WHITE, [190.0 / 255.0, 230.0 / 255.0, 1.0, 0.22], Some(laps));
+        let cap = match (s.attempts, s.final_lap) {
+            (false, true) => ("FINAL LAP", orange),
+            (false, false) => ("LAP", hex(G_DIM, 1.0)),
+            (true, last) => ("ATTEMPT", if last { orange } else { hex(G_DIM, 1.0) }),
+        };
+        let big = if s.attempts && lap == 0 { "OUT".to_string() } else { lap.to_string() };
+        block(b, d, tops[2], cap, &big, WHITE, [190.0 / 255.0, 230.0 / 255.0, 1.0, 0.22], Some(laps));
     }
 }
 
@@ -348,6 +366,8 @@ pub struct MapDot {
     pub place: Option<u32>,
     pub me: bool,
     pub ghost: bool,
+    /// #578: a ghost dot in the accent colour (a weekly run's LEADER)
+    pub accent: bool,
     /// CHEAT avenger / zx (#322): drawn as the original's ninja picture instead of a dot
     pub ninja: bool,
 }
@@ -554,7 +574,7 @@ pub fn map(b: &mut Batch, d: Glass, info: [f32; 4], p: &TrackProfile, frame: Map
         }
         let fade = 1.0 - smooth(0.75, 1.0, dist);
         let col = (u32::from(dot.colour[0]) << 16) | (u32::from(dot.colour[1]) << 8) | u32::from(dot.colour[2]);
-        let (rd, colour) = if dot.ghost { (d.d(DOT), [0.75, 0.9, 1.0, 0.55 * fade]) } else { (d.d(if dot.me { DOT_ME } else { DOT }), hex(col, fade)) };
+        let (rd, colour) = if dot.ghost { (d.d(DOT), if dot.accent { hex(G_ORANGE, 0.85 * fade) } else { [0.75, 0.9, 1.0, 0.55 * fade] }) } else { (d.d(if dot.me { DOT_ME } else { DOT }), hex(col, fade)) };
         if let (true, Some(n)) = (dot.ninja, &ninja) {
             // CHEAT avenger / zx (#322)
             let rd = d.d(NINJA_H) * 0.5;
@@ -1095,6 +1115,7 @@ pub struct Plate {
     pub x: f32,
     pub y: f32,
     pub z: f32,
+    /// 0: no number (#578: a weekly run's other drivers, whose place in the run means nothing)
     pub place: u32,
     pub colour: [u8; 3],
     pub name: String,
@@ -1166,11 +1187,11 @@ fn dense(pts: &[[f32; 2]], step: f32) -> Vec<[f32; 2]> {
 /// The card of `p` at scale `sc`, the widths of its place and name beside it: `.npl` is a row of padding, the place,
 /// 8, the 3 px bar, 8, the name and padding; the card's bottom centre sits on the plate's point (`translate(-50%, -100%)`).
 fn plate_box(b: &Batch, d: Glass, p: &Plate, style: PlateStyle, sc: f32) -> (PlateBox, f32, f32) {
-    let pl = if style.place() { b.font_width(HudFont::Clock, &p.place.to_string(), &d.font(HudFont::Clock, 11.0 * sc, 0.0, WHITE)) } else { 0.0 };
+    let pl = if style.place() && p.place > 0 { b.font_width(HudFont::Clock, &p.place.to_string(), &d.font(HudFont::Clock, 11.0 * sc, 0.0, WHITE)) } else { 0.0 };
     let nm = b.font_width(HudFont::Glass, &p.name, &d.font(HudFont::Glass, 15.0 * sc, 0.6 * sc, WHITE));
     let pad = if style == PlateStyle::Glass { 9.0 + 12.0 } else { 12.0 };
     // the gap after the place only where there is a place
-    let w = d.d((pad + if style.place() { 8.0 } else { 0.0 } + 3.0 + 8.0) * sc) + pl + nm;
+    let w = d.d((pad + if style.place() && p.place > 0 { 8.0 } else { 0.0 } + 3.0 + 8.0) * sc) + pl + nm;
     let h = d.d(PLATE_H * sc);
     (PlateBox { x: p.x - w * 0.5, y: p.y - h, w, h }, pl, nm)
 }
@@ -1247,13 +1268,13 @@ fn draw_plate(b: &mut Batch, d: Glass, p: &Plate, style: PlateStyle, bx: &PlateB
     // the colour bar (3 x 15, 3 x 12 when flat) with its glow
     let bh = if glass { 15.0 } else { 12.0 };
     let pad = if glass { 9.0 } else { 6.0 };
-    let bar_x = x + u(pad + if style.place() { 8.0 } else { 0.0 }) + pl_w;
+    let bar_x = x + u(pad + if style.place() && p.place > 0 { 8.0 } else { 0.0 }) + pl_w;
     let bar = vec::rounded_rect(bar_x, y + (h - u(bh)) * 0.5, u(3.0), u(bh), u(1.5));
     m.soft_pad(&bar, u(8.0), hex(col, 0.6 * op));
     m.fill(&bar, hex(col, op), d.px);
     b.mesh(&m);
     // the place, then the name (Glass 15 / .6 in `--name`)
-    if style.place() {
+    if style.place() && p.place > 0 {
         let place = d.font(HudFont::Clock, 11.0 * sc, 0.0, hex(G_DIM, op));
         b.font_text(HudFont::Clock, &p.place.to_string(), x + u(pad), d.cap_top(HudFont::Clock, 11.0 * sc, y, Some(PLATE_H * sc)), &place);
     }
@@ -1267,6 +1288,105 @@ fn draw_plate(b: &mut Batch, d: Glass, p: &Plate, style: PlateStyle, bx: &PlateB
 fn smooth(e0: f32, e1: f32, x: f32) -> f32 {
     let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
+}
+
+// ---------------------------------------------------------------------------------------------
+// the chat of a multiplayer race (#7 phase 7a)
+
+/// The chat block's left edge, top and width (design px): under the cluster's rev arc and dashed line, over the splits' column; a line is 19 px
+/// (the room's chat, `multi_room_draw.rs`), 4 px between lines.
+const CHAT_LEFT: f32 = 36.0;
+const CHAT_TOP: f32 = 236.0;
+const CHAT_W: f32 = 380.0;
+const CHAT_ROW: f32 = 19.0;
+const CHAT_GAP: f32 = 4.0;
+
+/// The chat block's box for the layout (#558, nominal): from the entry bar's left edge at the top, as wide as the entry
+/// bar, tall enough for `race_chat::SHOWN` one-row lines and the entry bar.
+pub fn chat_home(d: Glass) -> [f32; 4] {
+    let rows = crate::race_chat::SHOWN as f32;
+    [d.l(CHAT_LEFT - 8.0), d.t(CHAT_TOP), d.d(CHAT_W + 16.0), d.d(rows * (CHAT_ROW + CHAT_GAP) + 2.0 + 26.0)]
+}
+
+/// The race's chat lines (`lines`: opacity and line, oldest first) in the room chat's look: a player's name in their
+/// colour then the text in white, the server's lines dim with the orange chevron. `entry`: the line being typed, its
+/// caret and the selection's other end (#707 `Game::edit_marks`) and whether the caret shows. REMASTER only (design
+/// choice: the Classic HUD has its own, plainer block).
+pub fn chat(b: &mut Batch, d: Glass, lines: &[(f32, &ChatLine)], entry: Option<(&str, (usize, usize), bool)>) {
+    let st = d.font(HudFont::GlassMed, 15.0, 0.3, WHITE);
+    let bold = d.font(HudFont::Glass, 15.0, 0.5, WHITE);
+    let sys = d.font(HudFont::GlassMed, 13.0, 1.0, hex(G_DIM, 1.0));
+    let (left, max_w) = (d.l(CHAT_LEFT), d.d(CHAT_W));
+    let mut y = CHAT_TOP;
+    let dim = |c: [f32; 4], a: f32| [c[0], c[1], c[2], c[3] * a];
+    for (alpha, line) in lines {
+        match &line.from {
+            None => {
+                let rows = crate::race_chat::wrap(&line.text.to_uppercase(), max_w - d.d(12.0), max_w - d.d(12.0), crate::race_chat::MAX_ROWS, &|t| b.font_width(HudFont::GlassMed, t, &sys) - sys.tracking);
+                for (i, row) in rows.iter().enumerate() {
+                    let lx = left + d.d(12.0);
+                    if i == 0 {
+                        let (cx0, cy0) = (left + d.d(1.0), d.t(y + 9.5));
+                        let mut m = Mesh::default();
+                        m.stroke(&[[cx0, cy0 - d.d(3.5)], [cx0 + d.d(3.5), cy0], [cx0, cy0 + d.d(3.5)]], false, d.w(1.4), vec::Ends::Round, hex(G_ORANGE, *alpha), d.px);
+                        b.mesh(&m);
+                    }
+                    let top = d.cap_top(HudFont::GlassMed, 13.0, d.t(y), Some(CHAT_ROW));
+                    b.font_text(HudFont::GlassMed, row, lx, top + d.d(1.0), &FontStyle { color: [0.0, 0.0, 0.0, 0.3 * alpha], ..sys });
+                    b.font_text(HudFont::GlassMed, row, lx, top, &FontStyle { color: dim(sys.color, *alpha), ..sys });
+                    y += CHAT_ROW;
+                }
+            }
+            Some((name, colour)) => {
+                let prefix = format!("{}:", name.to_uppercase());
+                let pw = b.font_width(HudFont::Glass, &prefix, &bold) + d.d(5.0);
+                let rows = crate::race_chat::wrap(&line.text, max_w - pw, max_w, crate::race_chat::MAX_ROWS, &|t| b.font_width(HudFont::GlassMed, t, &st) - st.tracking);
+                let col = (u32::from(colour[0]) << 16) | (u32::from(colour[1]) << 8) | u32::from(colour[2]);
+                let top = d.cap_top(HudFont::Glass, 15.0, d.t(y), Some(CHAT_ROW));
+                b.font_text(HudFont::Glass, &prefix, left, top + d.d(1.0), &FontStyle { color: [0.0, 0.0, 0.0, 0.3 * alpha], ..bold });
+                b.font_text(HudFont::Glass, &prefix, left, top, &FontStyle { color: hex(col, *alpha), ..bold });
+                for (i, row) in rows.iter().enumerate() {
+                    let lx = if i == 0 { left + pw } else { left };
+                    let top = d.cap_top(HudFont::GlassMed, 15.0, d.t(y), Some(CHAT_ROW));
+                    b.font_text(HudFont::GlassMed, row, lx, top + d.d(1.0), &FontStyle { color: [0.0, 0.0, 0.0, 0.3 * alpha], ..st });
+                    b.font_text(HudFont::GlassMed, row, lx, top, &FontStyle { color: dim(st.color, *alpha), ..st });
+                    y += CHAT_ROW;
+                }
+            }
+        }
+        y += CHAT_GAP;
+    }
+    if let Some((text, marks, caret)) = entry {
+        // the entry: a glass bar, "SAY" in orange (where you are), the typed text (the run round the caret when it is
+        // long: its end while the caret is there) and the caret
+        let h = 26.0;
+        let bar = vec::rounded_rect(left - d.d(8.0), d.t(y + 2.0), d.d(CHAT_W + 16.0), d.d(h), d.d(8.0));
+        let mut m = Mesh::default();
+        m.soft_pad(&bar, d.d(10.0), [3.0 / 255.0, 8.0 / 255.0, 16.0 / 255.0, 0.55]);
+        m.fill(&bar, [6.0 / 255.0, 14.0 / 255.0, 26.0 / 255.0, 0.78], d.px);
+        m.stroke(&bar, true, d.w(1.0), vec::Ends::Round, hex(G_ORANGE, 0.6), d.px);
+        b.mesh(&m);
+        let tag = d.font(HudFont::Glass, 11.0, 1.5, hex(G_ORANGE, 1.0));
+        let tw = b.font_width(HudFont::Glass, "SAY", &tag) + d.d(10.0);
+        b.font_text(HudFont::Glass, "SAY", left, d.cap_top(HudFont::Glass, 11.0, d.t(y + 2.0), Some(h)), &tag);
+        let room = max_w - tw - d.d(8.0);
+        let v = crate::line_edit::view(text, marks, room, |s| b.font_width(HudFont::GlassMed, s, &st));
+        let tx = left + tw;
+        let at = |b: &Batch, i: usize| tx + b.font_width(HudFont::GlassMed, v.head(i), &st);
+        let (cy, ch) = (d.t(y + 2.0 + 5.0), d.d(h - 10.0));
+        // the selection, a sector-1 blue band behind its characters
+        if let Some((s0, s1)) = v.sel {
+            let (x0, x1) = (at(b, s0), at(b, s1) - st.tracking);
+            b.rect(x0, cy, x1 - x0, ch, hex(G_S1, 0.35));
+        }
+        let top = d.cap_top(HudFont::GlassMed, 15.0, d.t(y + 2.0), Some(h));
+        let ex = tx + b.font_text(HudFont::GlassMed, &v.shown, tx, top, &st);
+        if caret {
+            // after the text, or on the boundary between two characters
+            let cx = if v.caret_at_end { ex + d.d(1.0) } else { at(b, v.caret) - d.w(1.5) * 0.5 };
+            b.rect(cx, cy, d.w(1.5), ch, hex(G_ORANGE, 1.0));
+        }
+    }
 }
 
 #[cfg(test)]

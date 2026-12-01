@@ -1,4 +1,4 @@
-//! DEBUG motorview's command search (#436, Blender F3 / VS Code Ctrl+Shift+P): Space opens one centred glass box that
+//! DEBUG motorview's command search (#436, Blender F3 / VS Code Ctrl+Shift+P): F1 opens one centred glass box that
 //! finds every key action (`BINDS`, with its key cap), the held keys, the tracks and cars, the tool shelf's groups, the
 //! dock pages and the Constants page's entries; and, harvested the pass the box opens (`harvest`), every toolbar item
 //! (Enter opens its tab and flyout) and every dock section and property (Enter opens its page searched for it). Typing ranks the rows (`score`), the arrows pick, Enter runs the
@@ -78,7 +78,8 @@ pub(crate) fn entries() -> Vec<Entry> {
             }
             Act::WorldNew => {
                 for (i, k) in Kind::ALL.iter().enumerate() {
-                    v.push(Entry::new(ic::MOUNTAIN, format!("world: new {} piece", k.name()), hint, CTRL_DIGITS[i], b.ctx, Run::Act(Act::WorldNew, i)));
+                    // the tools after the tenth (lamp, #673) have no Ctrl+digit key
+                    v.push(Entry::new(ic::MOUNTAIN, format!("world: new {} piece", k.name()), hint, CTRL_DIGITS.get(i).copied().unwrap_or(""), b.ctx, Run::Act(Act::WorldNew, i)));
                 }
             }
             a => v.push(Entry::new(ic::KEYBOARD, b.label(), hint, b.name, b.ctx, Run::Act(a, 0))),

@@ -604,7 +604,8 @@ impl CineEdit {
             l.heard = None;
         }
         let cut = l.heard.is_some_and(|h| h != i);
-        let ear = Ear { cam, focus, in_car, cine: Some(CineEar { doppler: seq.audio.doppler, cut }) };
+        l.race.amb = if seq.audio.ambience { RaceAudio::VOLUME } else { 0.0 };
+        let ear = Ear { cam, focus, in_car, enclosed: in_car, cine: Some(CineEar { doppler: seq.audio.doppler, cut }) };
         // #426: a `Pitch tape` shot plays the sound at the shot's Speed, as the render does
         let rate = audio_rate_at(seq, self.t);
         l.audio.with(|m| m.rate = rate);
@@ -884,7 +885,7 @@ impl CineEdit {
                 let at = match &seq.cameras[sel].kind {
                     CamKind::Path { drive: Drive::Car(t), .. } => {
                         let Some(ss) = sess else { return self.msg = "no race loaded".into() };
-                        ss.race.racers[cine::resolve(&ss.race, *t, None)].progress.s
+                        cine::car_arc(&ss.race, cine::resolve(&ss.race, *t, None))
                     }
                     _ => since_shot(seq, sel, self.t),
                 };
@@ -1325,14 +1326,14 @@ impl CineEdit {
     }
 
     /// Render the sequence as it is in the editor (saved or not) to `render_path` on a worker thread, with the
-    /// viewer's graphics options (`view`, `passes`; no racing line) at the sequence's size and fps.
-    pub fn render(&mut self, root: &Path, view: View, passes: Passes) {
+    /// viewer's graphics options (`view`, `passes`; no racing line) at the sequence's size and fps. `rt`: `RenderOpts::rt`.
+    pub fn render(&mut self, root: &Path, view: View, passes: Passes, rt: bool) {
         if self.job.is_some() {
             return self.msg = "a render is already running".into();
         }
         let (Some(seq), Some(out)) = (self.seq.clone(), self.render_path()) else { return self.msg = "no sequence file to render next to".into() };
         let watch = Watch::default();
-        let opts = RenderOpts { view: View { show_line: false, ..view }, passes, size: seq.size, fps: seq.fps, from: 0.0, to: None, codec: Codec::H264, watch: Some(watch.clone()), audio: true };
+        let opts = RenderOpts { view: View { show_line: false, ..view }, passes, size: seq.size, fps: seq.fps, from: 0.0, to: None, codec: Codec::H264, watch: Some(watch.clone()), audio: true, rt };
         let (root, o) = (root.to_path_buf(), out.clone());
         match std::thread::Builder::new().name("cine-render".into()).spawn(move || cine_render::render(&root, &opts, &seq, Out::Video(&o))) {
             Ok(t) => {
@@ -1638,6 +1639,7 @@ fn race_section(ui: &mut Ui, ed: &mut CineEdit) {
                     ch |= ui.checkbox(&mut seq.audio.on, "").on_hover_text("the race's sound, heard by the camera on air, in the rendered video and in the editor's live preview (the ribbon's Sound toggle mutes only the preview)").changed();
                     ui.add_enabled_ui(seq.audio.on, |ui| {
                         ch |= ui.checkbox(&mut seq.audio.doppler, "Doppler").on_hover_text("pitch rises as a car comes at the camera and drops as it goes away").changed();
+                        ch |= ui.checkbox(&mut seq.audio.ambience, "ambience").on_hover_text("the track's ambient sounds (crowds, machines, water); off leaves only the cars").changed();
                     });
                 });
                 ui.end_row();

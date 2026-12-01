@@ -33,6 +33,7 @@ pub const SPARKLES: &str = "\u{e412}";
 pub const SUN: &str = "\u{e178}";
 pub const MOON: &str = "\u{e11e}";
 pub const FOG: &str = "\u{e214}";
+pub const DROPLETS: &str = "\u{e0b5}";
 pub const CLOUD: &str = "\u{e088}";
 pub const BUILDING: &str = "\u{e290}";
 pub const SHADOW: &str = "\u{e1cb}";
@@ -100,6 +101,7 @@ pub const BINOCULARS: &str = "\u{e621}";
 pub const CHEVRON_UP: &str = "\u{e070}";
 pub const MOUSE_POINTER: &str = "\u{e11f}";
 pub const EYE_OFF: &str = "\u{e0bb}";
+pub const UMBRELLA: &str = "\u{e199}";
 pub const FILTER: &str = "\u{e0dc}";
 pub const SHRUB: &str = "\u{e2ee}";
 pub const GEM: &str = "\u{e242}";
@@ -108,3 +110,10 @@ pub const WARN: &str = "\u{e193}";
 pub const PEN_TOOL: &str = "\u{e131}";
 pub const SQUARE: &str = "\u{e167}";
 pub const PENTAGON: &str = "\u{e52b}";
+/// motortex night glow (#663): pipette, dices
+pub const PIPETTE: &str = "\u{e13b}";
+pub const DICES: &str = "\u{e2c5}";
+/// lucide `lamp-wall-down`: the World Editor's street lamp tool (#673)
+pub const STREET_LAMP: &str = "\u{e2dc}";
+/// lucide `mountain-snow`: the World Editor's cliff tool (#725)
+pub const MOUNTAIN_SNOW: &str = "\u{e232}";
