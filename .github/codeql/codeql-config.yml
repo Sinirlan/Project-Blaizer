@@ -1,0 +1,9 @@
+name: motorhead CodeQL config
+
+# Test code holds fake passwords, salts and nonces (multiplayer accounts, transport and daily-run tests);
+# CodeQL's hard-coded-cryptographic-value rule reads them as secrets (#766). Test modules live in
+# `<module>/tests.rs` files and `crates/*/tests/` for exactly this reason: a `#[cfg(test)]` block inside a
+# source file cannot be excluded by path. Keep new tests in those places.
+paths-ignore:
+  - '**/tests/**'
+  - '**/tests.rs'

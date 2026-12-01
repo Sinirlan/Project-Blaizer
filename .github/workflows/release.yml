@@ -9,6 +9,11 @@ on:
     tags: ['v*']
   workflow_dispatch:
 
+# Read-only token by default; only the `release` job below asks for contents: write (CodeQL
+# actions/missing-workflow-permissions, #766).
+permissions:
+  contents: read
+
 jobs:
   package:
     strategy:

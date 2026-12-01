@@ -1,0 +1,38 @@
+name: codeql
+
+# CodeQL "advanced setup" (#766): the same code-scanning query suites as GitHub's default setup, plus
+# .github/codeql/codeql-config.yml, which keeps test code (fake passwords and salts in the multiplayer
+# tests) out of the alerts. The repository's Code security settings must have the default setup switched off,
+# or GitHub refuses the upload of this workflow's results.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: '17 4 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  analyze:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [rust, actions]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: github/codeql-action/init@v4
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+          config-file: ./.github/codeql/codeql-config.yml
+      - uses: github/codeql-action/analyze@v4
+        with:
+          category: /language:${{ matrix.language }}

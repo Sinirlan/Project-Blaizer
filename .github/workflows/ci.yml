@@ -4,6 +4,10 @@ on:
   push:
   pull_request:
 
+# Read-only token for every job (CodeQL actions/missing-workflow-permissions, #766).
+permissions:
+  contents: read
+
 jobs:
   build:
     strategy:
