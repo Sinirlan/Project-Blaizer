@@ -133,10 +133,13 @@ jobs:
           want=$(printf '%s\n' LICENSE README.txt "motorhead${{ matrix.exe }}" | sort)
           have=$(cd "$PKG" && find . -type f | sed 's|^\./||' | sort)
           [[ $want == "$have" ]] || { echo "package content differs from the allowlist:" >&2; echo "$have" >&2; exit 1; }
-          # 3. Size: a stray game file or debug build would show here.
+          # 3. Size: a stray game file or debug build would show here. Linux gets more room: the release profile keeps
+          #    line tables for crash backtraces (#637), which on Linux sit inside the binary (about 70 MB of DWARF,
+          #    166 MB in all); Windows keeps them in a .pdb that is not packaged.
           kb=$(du -sk "$PKG" | cut -f1)
           echo "package: $kb KB"
-          (( kb < 102400 )) || { echo "package is over 100 MB" >&2; exit 1; }
+          if [[ ${{ matrix.archive }} == tar.gz ]]; then max=204800; else max=102400; fi
+          (( kb < max )) || { echo "package is over $((max / 1024)) MB" >&2; exit 1; }
           # 4. The tool downloads: present, not empty, and of a sane size (installer 50 MB, viewer 150 MB, server 20 MB).
           for f in "$INSTALLER_FILE:51200" "$VIEWER_FILE:153600" "$SERVER_FILE:20480"; do
             file=${f%:*}; max=${f#*:}
