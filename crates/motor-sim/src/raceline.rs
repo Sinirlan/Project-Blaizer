@@ -750,8 +750,7 @@ mod tests {
         let slack = LINE_MARGIN.get() - PAVED_MARGIN.get();
         // grass from x = 4.5 at nodes 100-109; one soft sample at x = -3.0 (left) everywhere
         let p = paved(&line, |i, x, _| ((100..110).contains(&i) && x >= 4.5) || (x + 3.0).abs() < 0.01);
-        for i in 100..110 {
-            let q = &p.nodes[i];
+        for (i, q) in p.nodes.iter().enumerate().take(110).skip(100) {
             assert!((q.w_right - (4.375 + slack)).abs() < 1e-3, "node {i}: w_right {}", q.w_right);
             assert_eq!(q.w_left, 8.0, "node {i}: the lone sample left is a lip");
         }
@@ -864,10 +863,9 @@ mod tests {
         let line = ring(square_nodes(200.0, 40.0), square(200.0, 40.0), 8.0, 8.0);
         // a lay-by on the second straight: nodes 450..550 moved up to 14 m to the left, 4 m wide either side
         let mut variant = line.clone();
-        for i in 450..550 {
+        for (i, q) in variant.nodes.iter_mut().enumerate().take(550).skip(450) {
             let t = (i - 450) as f32 / 100.0;
             let bump = 14.0 * (std::f32::consts::PI * t).sin().powi(2);
-            let q = &mut variant.nodes[i];
             let (nx, nz) = (q.dir[2], -q.dir[0]);
             (q.x, q.z, q.w_left, q.w_right) = (q.x - nx * bump, q.z - nz * bump, 4.0, 4.0);
         }

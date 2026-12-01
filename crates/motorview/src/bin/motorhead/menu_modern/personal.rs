@@ -1288,7 +1288,7 @@ impl Game {
     fn personal_chat(&self, b: &mut Batch, d: Glass, pulse: f32) {
         let s = &self.settings;
         let sel = self.sel.min(CHAT_KEYS - 1);
-        for i in 0..CHAT_KEYS {
+        for (i, key) in s.short_keys.iter().enumerate().take(CHAT_KEYS) {
             let (x, y) = key_card(i);
             let typing = self.osk.is_none() && matches!(&self.editing, Some((r, _)) if *r == 3 + i);
             let on = i == sel && self.editing.is_none();
@@ -1312,7 +1312,7 @@ impl Game {
             let dw = b.font_width(HudFont::Glass, &digit, &st) - st.tracking;
             b.font_text(HudFont::Glass, &digit, cap.0 + (cap.2 - dw) * 0.5, d.cap_top(HudFont::Glass, 17.0, cap.1, Some(32.0)), &st);
             // the 490 px field: no counter (127 characters), its end shown while typed into
-            let val = PauseVal::Text { hint: None, value: s.short_keys[i].clone(), max: SHORT_KEY_MAX, edit: self.edit_at(typing, 3 + i, &s.short_keys[i]) };
+            let val = PauseVal::Text { hint: None, value: key.clone(), max: SHORT_KEY_MAX, edit: self.edit_at(typing, 3 + i, key) };
             self.pause_control(b, d, &val, (d.x(x + 62.0), d.x(x + 62.0 + 490.0)), d.y(y + 16.0 + 13.0), false, 1.0);
         }
         // the lobby line, centred under the cards: the tag, 12 px, then "IN THE LOBBY: NAME: message" (the name in

@@ -15326,7 +15326,6 @@ impl Gpu {
     /// reading the copy and the depth (a read-only attachment, so it can be bound too): `draws` are (pipeline, mesh) in
     /// order: the wet road (#201 phase 2) and the water surface, each when there is one, or (#626 phase 3) the glass
     /// (#694 phase 2: its see-through panes first, with their light split stream).
-    #[allow(clippy::too_many_arguments)]
     /// `rt`: the traced scene as group 4, for the see-through glass's traced pipelines (#739, `rt_see_pipes`) and the wet
     /// road's and the water's (#741, `rt_water_pipes`).
     #[allow(clippy::too_many_arguments)]

@@ -565,8 +565,8 @@ impl CarParams {
         for k in 0..4 {
             self.grip[k] += 0.1 * levels * (grip_max[k] - grip_min[k]);
         }
-        for k in 2..4 {
-            self.grip[k] = self.grip[k].max(RETENTION_MIN);
+        for g in &mut self.grip[2..4] {
+            *g = g.max(RETENTION_MIN);
         }
     }
 

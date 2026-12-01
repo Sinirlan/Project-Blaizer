@@ -21,6 +21,8 @@ fn panic_is_on_disk_with_its_backtrace() {
     assert!(text.contains("INFO  sys: before the file"), "{text}");
     assert!(!text.contains("below the level"));
     assert!(text.contains("WARN  net: <player> joined from <addr>:9000"), "{text}");
+    // Windows paths use backslashes: compare the file names with forward slashes
+    let text = text.replace('\\', "/");
     let panic = text.lines().find(|l| l.contains("ERROR sys: PANIC in thread 'crasher' at")).unwrap_or_else(|| panic!("{text}"));
     assert!(panic.contains("tests/panic.rs") && panic.ends_with("boom at the hairpin"), "{panic}");
     assert!(text.contains("backtrace:") && text.contains("panic_is_on_disk_with_its_backtrace"), "{text}");
