@@ -9,10 +9,10 @@
 use super::ribbon::clock;
 use super::{Act, DebugState, TIME_SCALES};
 use egui::{Align2, Color32, FontId, Margin, Response, Sense, Stroke, StrokeKind, Ui, Vec2};
-use motorview::cine_edit::CineEdit;
-use motorview::drive::Session;
-use motorview::icons as ic;
-use motorview::{glass_ui, theme};
+use crate::cine_edit::CineEdit;
+use crate::drive::Session;
+use crate::icons as ic;
+use crate::{glass_ui, theme};
 
 /// The card's height and the room around the strip (points): 4 above, none below (the status bar has its own 10 on top).
 const H: f32 = 36.0;

@@ -45,11 +45,11 @@ pub enum Delta {
     Scale { axis: usize, dir: Vec3, factor: f32 },
 }
 
-/// Which of X, Y, Z the piece can use in `mode`. Hills turn about Y only, skirts have no position. Scale: blocks all sides, walls length and height, plants, models and scene objects one
+/// Which of X, Y, Z the piece can use in `mode`. Hills turn about Y only. Scale: blocks all sides, walls length and height, plants, models and scene objects one
 /// uniform size (any axis; they also turn about Y), flat pieces their plan.
 pub fn enabled(p: &Piece, mode: Mode) -> [bool; 3] {
     match (mode, &p.shape) {
-        (Mode::Handles, _) | (_, Shape::Skirt { .. }) => [false; 3],
+        (Mode::Handles, _) => [false; 3],
         (Mode::Rotate, Shape::Hill { .. } | Shape::Cliff { .. }) => [false, true, false],
         (Mode::Rotate, Shape::Plant { .. } | Shape::Model { .. } | Shape::Object { .. } | Shape::Stamp { .. } | Shape::Cloud { .. } | Shape::Hide { .. } | Shape::Cover { .. } | Shape::Lamp { .. }) => [false, true, false],
         // a lamp post (#673) scales its height: Y only
@@ -115,7 +115,7 @@ pub fn apply(base: &Piece, delta: Delta, vertex: Option<usize>, y: f32) -> Piece
         if pin {
             // a draped point gets a height once the change has a vertical part
             match &mut p.shape {
-                Shape::Ground { points } => {
+                Shape::Ground { points, .. } => {
                     if let Some(q) = points.get_mut(i).filter(|q| q.1.is_none()) {
                         q.1 = Some(to.y);
                     }
@@ -163,7 +163,7 @@ pub fn apply(base: &Piece, delta: Delta, vertex: Option<usize>, y: f32) -> Piece
                 Shape::Wall { height, .. } if axis == 1 => *height = (*height * f).max(0.1),
                 Shape::Hill { height, .. } | Shape::Cliff { height, .. } if axis == 1 => *height = (*height * f).max(0.5),
                 Shape::Lamp { height, .. } if axis == 1 => *height = (*height * f).clamp(0.5, 40.0),
-                Shape::Skirt { .. } | Shape::Lamp { .. } => {}
+                Shape::Lamp { .. } => {}
                 _ => {
                     // the handles' distance from the pivot along `dir` grows by `f`
                     for (i, h) in hs.iter().enumerate() {
@@ -176,23 +176,23 @@ pub fn apply(base: &Piece, delta: Delta, vertex: Option<usize>, y: f32) -> Piece
     p
 }
 
-/// `apply` for a hill whose draped ridge points are shown at `crest` (the heights of the last mesh,
+/// `apply` for a hill (or a ground, #791) whose draped points are shown at `crest` (the heights of the last mesh,
 /// one per point): they are pinned there for the change and freed again where it left them alone, so a
 /// point stays draped unless the change had a vertical part. Other pieces, or a `crest` of the wrong
 /// length, go to `apply` as they are.
 pub fn apply_crest(base: &Piece, delta: Delta, vertex: Option<usize>, y: f32, crest: &[f32]) -> Piece {
-    let (Shape::Hill { points, .. } | Shape::Cliff { points, .. }) = &base.shape else { return apply(base, delta, vertex, y) };
+    let (Shape::Hill { points, .. } | Shape::Cliff { points, .. } | Shape::Ground { points, .. }) = &base.shape else { return apply(base, delta, vertex, y) };
     if crest.len() != points.len() {
         return apply(base, delta, vertex, y);
     }
     let mut baked = base.clone();
-    if let Shape::Hill { points: bp, .. } | Shape::Cliff { points: bp, .. } = &mut baked.shape {
+    if let Shape::Hill { points: bp, .. } | Shape::Cliff { points: bp, .. } | Shape::Ground { points: bp, .. } = &mut baked.shape {
         for (q, &c) in bp.iter_mut().zip(crest) {
             q.1.get_or_insert(c);
         }
     }
     let mut out = apply(&baked, delta, vertex, y);
-    if let Shape::Hill { points: op, .. } | Shape::Cliff { points: op, .. } = &mut out.shape {
+    if let Shape::Hill { points: op, .. } | Shape::Cliff { points: op, .. } | Shape::Ground { points: op, .. } = &mut out.shape {
         for ((o, b), &c) in op.iter_mut().zip(points).zip(crest) {
             if b.1.is_none() && o.1.is_some_and(|v| (v - c).abs() < 1e-3) {
                 o.1 = None;
@@ -371,64 +371,6 @@ pub fn plane_angle(pivot: Vec3, ax: [Vec3; 3], i: usize, ray: (Vec3, Vec3)) -> O
     Some(v.dot(ax[(i + 2) % 3]).atan2(v.dot(ax[(i + 1) % 3])))
 }
 
-/// Ring segments of the skirt gizmo.
-const SKIRT_SEGMENTS: usize = 128;
-
-/// The skirt gizmo (12.11): its outer ring at `floor` and, on the ring point nearest `eye`, an arrow
-/// up the Y axis. The ring sets the radius, the arrow the drop (the floor's depth under the world).
-/// Both are hot (index 0 ring, 1 arrow) when hovered or dragged.
-pub fn skirt_ring(centre: Vec3, radius: f32, floor: f32) -> Vec<Vec3> {
-    (0..SKIRT_SEGMENTS)
-        .map(|k| {
-            let a = k as f32 / SKIRT_SEGMENTS as f32 * std::f32::consts::TAU;
-            Vec3::new(centre.x + a.cos() * radius, floor, centre.z + a.sin() * radius)
-        })
-        .collect()
-}
-
-/// Foot of the skirt's arrow: the ring point nearest `eye`.
-pub fn skirt_arrow(centre: Vec3, radius: f32, floor: f32, eye: Vec3) -> Vec3 {
-    let dir = (eye - centre).with_y(0.0).normalize_or(Vec3::X);
-    Vec3::new(centre.x + dir.x * radius, floor, centre.z + dir.z * radius)
-}
-
-pub fn skirt_draw(g: &mut Gizmos, centre: Vec3, radius: f32, floor: f32, drop: f32, hot: Option<usize>, eye: Vec3) {
-    let ring = skirt_ring(centre, radius, floor);
-    g.polyline(&ring, true, if hot == Some(0) { HOT } else { COLOURS[2] }, true);
-    let foot = skirt_arrow(centre, radius, floor, eye);
-    let l = length(foot, eye);
-    let c = if hot == Some(1) { HOT } else { COLOURS[1] };
-    rod(g, foot, foot + Vec3::Y * l * 0.85, 0.035 * l, 0.035 * l, c, eye);
-    rod(g, foot + Vec3::Y * l * 0.85, foot + Vec3::Y * l * 1.2, 0.1 * l, 0.0, c, eye);
-    g.label(foot + Vec3::Y * l * 1.3, format!("radius {radius:.0} m, drop {drop:.0} m"), c);
-}
-
-/// 0 when the cursor is on the ring, 1 on the arrow (the arrow wins where they meet).
-pub fn skirt_pick(centre: Vec3, radius: f32, floor: f32, eye: Vec3, project: &dyn Fn(Vec3) -> Option<(f32, f32)>, cursor: (f32, f32)) -> Option<usize> {
-    let foot = skirt_arrow(centre, radius, floor, eye);
-    let l = length(foot, eye);
-    let near = |pts: &[Vec3], closed: bool| {
-        let px: Vec<Option<(f32, f32)>> = pts.iter().map(|&p| project(p)).collect();
-        let n = px.len();
-        (0..if closed { n } else { n - 1 }).filter_map(|i| Some(dist_to_segment(cursor, px[i]?, px[(i + 1) % n]?))).any(|d| d <= GRAB_PX)
-    };
-    if near(&[foot, foot + Vec3::Y * l * 1.2], false) {
-        Some(1)
-    } else {
-        near(&skirt_ring(centre, radius, floor), true).then_some(0)
-    }
-}
-
-/// Distance from the centre, in plan, of the mouse ray's hit on the plane `y = floor`.
-pub fn ring_param(centre: Vec3, floor: f32, ray: (Vec3, Vec3)) -> Option<f32> {
-    let (o, d) = ray;
-    if d.y.abs() < 1e-4 {
-        return None;
-    }
-    let t = (floor - o.y) / d.y;
-    (t > 0.0).then(|| (o + d * t - centre).with_y(0.0).length())
-}
-
 /// `b - a` wrapped to -pi..pi.
 pub fn angle_diff(a: f32, b: f32) -> f32 {
     let d = (b - a) % std::f32::consts::TAU;
@@ -472,7 +414,7 @@ mod tests {
     fn move_one_vertex_and_pin_draped_ground() {
         let p = piece("Piece ground Texture A Point 0 0 Point 10 0 Point 10 10\n");
         let q = apply(&p, Delta::Move(Vec3::new(0.0, 3.0, 0.0)), Some(1), 1.0);
-        let Shape::Ground { points } = q.shape else { panic!() };
+        let Shape::Ground { points, .. } = q.shape else { panic!() };
         assert_eq!((points[0].1, points[1].1, points[2].1), (None, Some(4.0), None));
     }
 
@@ -506,7 +448,7 @@ mod tests {
     fn yaw_keeps_ground_draped() {
         let p = piece("Piece ground Texture A Point 0 0 Point 10 0 Point 10 10\n");
         let q = apply(&p, Delta::Rotate(Quat::from_rotation_y(0.7)), None, 0.0);
-        let Shape::Ground { points } = q.shape else { panic!() };
+        let Shape::Ground { points, .. } = q.shape else { panic!() };
         assert!(points.iter().all(|p| p.1.is_none()));
     }
 

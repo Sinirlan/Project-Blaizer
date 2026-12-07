@@ -17,6 +17,9 @@ pub const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const HDR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// REMASTER velocity blur (#690): the scene pass's second target, the car shadows' factor (shader.wgsl `px_shade`)
 const SHADE: wgpu::TextureFormat = wgpu::TextureFormat::R16Float;
+/// REMASTER sun mask (#761 phase 1): the prepass's image (shader.wgsl `fs_sun_pre`; rt.rs `SUN_MASK_FORMAT`): the distance
+/// from the eye, the receiver class, the octahedral face normal
+const SUN_PRE: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
 /// REMASTER: `Globals.env.w` bit of a draw into the HDR target: the shaders output linear,
 /// unclamped colour
 const LINEAR_FLAG: u32 = 8;
@@ -93,6 +96,12 @@ const CASCADES: usize = 3;
 /// texel against its 3 cm on the grid and 15 cm or more once the field spreads out); past them the car map. Cars only, so
 /// the velocity blur can divide out exactly what they cast.
 const CAR_CASCADES: usize = 2;
+motor_tune::tunable! {
+    /// Traced sun shadows with TAA (#761 phase 4): true = the main pass reads the filtered sun mask also with TAA (as without
+    /// it); false = with TAA every pixel sends its own rays to jittered points of the sun, averaged by TAA's history.
+    /// area: Graphics/Shadows
+    SUN_MASK_TAA: bool = false;
+}
 // REMASTER world sun shadows (#444 phase 6) [design choice]: the world, its fill and the scene objects cast into three
 // cascades along the live sun (`Look::sun_dir`), each a sphere round its slice of the main view's frustum; every sun shadow
 // on the world (cars' too) darkens by today's car-shadow strength, capped by the 1998 light's own sun share.
@@ -414,6 +423,14 @@ const RT_SHADOW_FLAG: u32 = 65536;
 /// `RT_LIGHT_FLAG`, `RT_LAMP_FLAG`, `rt_light_vis`)
 const RT_LIGHT_FLAG: u32 = 131072;
 const RT_LAMP_FLAG: u32 = 262144;
+/// REMASTER ray tracing (#798 phase 2, 09-remaster 9.53.12): `Globals.env.w` bit of the main view that adds the sun mirrored by
+/// the glass (`RemasterView::rt_glare`; set with `rt_bind` when `pack_mirrors` kept a mirror; shader.wgsl `RT_GLARE_FLAG`,
+/// `rt_glare`). Drawn only by the glare pipelines (`Gpu::rt_glare_pipes`, WGSL `override GLARE`)
+const RT_GLARE_FLAG: u32 = 524288;
+/// REMASTER RT emissive lights (#842 phase 2): the emissive pass ran for this view (render.rs `Gpu::emissive_pass`); its
+/// image is read through the traced scene's binding 23 by the emissive twin pipelines (shader.wgsl `EMISSIVE`,
+/// `RT_EMISSIVE_FLAG`), its scale in `Globals::rt_tune` w
+const RT_EMISSIVE_FLAG: u32 = 1048576;
 // REMASTER Neon grid (#320 phase 3, design choice): the glowing polygon sides are this wide at a 1080-line render,
 // in proportion at other heights (so SSAA and 4K keep the same look), half on each triangle of a shared side
 motor_tune::tunable! {
@@ -679,6 +696,8 @@ motor_tune::tunable! {
     NIGHT_HEAD_SPOT: f32 = 0.5;
 }
 const SSAO_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float;
+/// REMASTER sun beams (#839 phase 2): the half-size beams (brightness, view distance)
+const SUNBEAM_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float;
 /// the SSAO uniform: ssao.wgsl's `U` (64 bytes), then (#742, rtao.wgsl `AoU`) clip -> eye-relative world and the eye
 const SSAO_UNIFORM: u64 = 144;
 /// Car meshes drawn per frame (one uniform buffer each): 8 cars x (body + 4 wheels), plus a weekly run's two best-lap
@@ -812,16 +831,27 @@ struct Globals {
     /// [3] twinkle, its speed (Hz), the moon's glare (magnitudes), its reach (rad); [4] x the time (s), y the grid's margin
     /// (rad, `stars::MARGIN_DEG`), zw half the view's size in pixels (the points are measured on the screen)
     sky_star: [[f32; 4]; 5],
-    /// REMASTER rain (#201 phase 2, wet.wgsl): x how wet the road looks, y how much stands in puddles, z the rain's
-    /// intensity (`WeatherLook::wet`, `puddles`, `intensity`); w 0. All 0 outside a wet Remaster race.
+    /// REMASTER rain (#201 phase 2, wet.wgsl): x how wet the road looks, z the rain's intensity (`WeatherLook::wet`,
+    /// `intensity`), w the rain on the water map (mm/h, its streams; #744 phase 2), y 0 (the puddles were the look's amount
+    /// before the water map). All 0 outside a wet Remaster race.
     weather: [f32; 4],
-    /// REMASTER rain streaks (#201 phase 3, rain.wgsl): [0] xyz the drops' fall (m/s), w the exposure (s); [1] xyz the
-    /// camera's velocity (m/s), w 0. All 0 outside a wet Remaster race.
-    rain: [[f32; 4]; 2],
+    /// REMASTER rain drops (#201 phase 3, #774, rain.wgsl): [0] xyz the largest drops' fall (m/s), w the exposure (s); [1]
+    /// xyz the camera's velocity, its fall at most `RAIN_SINK_MAX` (m/s, #811 `rain_motion`), w the drops in the near box; [2] the distant rain (#774 phase
+    /// 2, rainveil.wgsl): x its strength (`RAIN_VEIL` x the rain's intensity; 0 = no shells), y the gusts' depth
+    /// (`RAIN_VEIL_GUST`), z the wet air's wash (#774 phase 3: 3.912 / `WeatherLook::visibility`, 1/m; 0 = none), w the
+    /// ground mist's density at the ground (`RAIN_MIST_DENSITY` x `WeatherLook::mist`, 1/m); [3] x the ground's height
+    /// under the camera (`Frame::cam_ground`), y 1 / the mist's height scale (`RAIN_MIST_HEIGHT`), z the splashes'
+    /// strength (#774 phase 4: `RAIN_SPLASH` x the rain's intensity; 0 = none), w how far the drops have slid down with
+    /// a falling camera (#811, m, never positive). [2] and [3].z are 0 with the Rain
+    /// option on Simple (`RemasterView::rain_full`). All 0 outside a wet Remaster race.
+    rain: [[f32; 4]; 4],
     /// REMASTER rain (#201 phase 4, wet.wgsl `wet_film`): the tyre-film window over the road (`Gpu::film_pass`): origin
     /// xz, 1 / span xz. All 0 outside a wet Remaster race.
     film: [f32; 4],
-    /// REMASTER rain (#201 phase 5, paint.wgsl `car_weather`): per car part x how wet its paint is, y its mud, z the part
+    /// REMASTER rain (#744 phase 2, wet.wgsl `wet_pool`): the water map's window (`Gpu::road_water_pass`, `roadwater::Window`):
+    /// its corner (game x, z, m), 1 / the cell size, its side in cells. All 0 without map water (dry, Classic, no map yet).
+    road_water: [f32; 4],
+    /// REMASTER rain (#201 phase 5, shader.wgsl `car_weather`): per car part x how wet its paint is, y its mud, z the part
     /// (1 body, 2 wheel; 0 = none: every other draw), w the wheel radius (m). All 0 in Classic and outside a wet race.
     car_fx: [f32; 4],
     /// REMASTER rain (#201 phase 5): the car's wheel frame in car-local view space (`Scene::wheel_hubs`): x half the track,
@@ -831,9 +861,10 @@ struct Globals {
     /// strength, w Fresnel at normal incidence (`WET_ROUGH`, `WET_PUDDLE_ROUGH`, `WET_SPEC`, `WET_F0`). All 0 outside a wet
     /// Remaster race.
     wet_look: [f32; 4],
-    /// REMASTER rain (#201 phase 5b, shader `car_weather`): the car part's water beads: x the bead cell's size (m,
-    /// `grime::CAR_BEAD_SIZE`), y the share of cells holding a bead (`CAR_BEAD_AMOUNT`), z how far the beads have run back, in
-    /// cells (`CarGrime::flow`), w their speed (m/s, `CarGrime::run`). Set with `car_fx`; read only where `car_fx.x` > 0.
+    /// REMASTER rain (#201 phase 5b, #770, shader `car_weather`): the car part's water beads: x the bead cell's size (m,
+    /// `grime::CAR_BEAD_SIZE`), y the share of cells holding a bead (`CAR_BEAD_AMOUNT`), z how much of the rain reaches the
+    /// car (`CarGrime::rain`), w its running drops' pair of layers in `tex_carwater`, plus 1 (#770 phase 4; 0 = it has none).
+    /// Set with `car_fx`; read only where `car_fx.x` > 0.
     car_bead: [f32; 4],
     /// REMASTER light split (#444 phase 2, shader `fs_remaster`): the gains of the baked world light's shares, x the ambient
     /// (rest), y the directional light, z the lamps (`WORLD_GAIN_*`, times the weather's: `storm_light`); all 1 = the bake.
@@ -890,6 +921,18 @@ struct Globals {
     covers: [[f32; 4]; COVER_ROWS * MAX_COVERS],
     /// x: boxes in use (0: every old expression), y: the edge fade (`fill::COVER_EDGE`, m), zw 0
     cover_n: [f32; 4],
+    /// REMASTER glass glare (#798 phase 2, `procgen::glass::Mirror::packed`): `MIRROR_ROWS` vec4 per mirror, nearest first
+    /// (`pack_mirrors`)
+    mirrors: [[f32; 4]; MIRROR_ROWS * MAX_MIRRORS],
+    /// x: mirrors in use (0 = no sun glare), y: headlight bounces in use (`bounces`, 0 = none), z: how far the glass throws
+    /// the sun (`GLARE_THROW`, m), w (#801) the glare pass's scale (phase 2: negative with the edge refinement's image)
+    mirror_n: [f32; 4],
+    /// (#801 phase 2) the screen rectangle the glare pass ran over (`glare_rect`, render pixels [x0, y0, x1, y1)); the
+    /// main pass reads no glare outside it
+    glare_rect: [f32; 4],
+    /// REMASTER headlight bounce (#798 phase 3, `pack_bounces`): `BOUNCE_ROWS` vec4 per (headlight, mirror) pair, the
+    /// brightest first: the headlight mirrored by the glass, then the mirror (`Mirror::packed`)
+    bounces: [[f32; 4]; BOUNCE_ROWS * MAX_BOUNCES],
     /// #718 phase 2 (shader `fade_cut`): x how far the car drawn with this uniform is dithered away (`Frame::car_fade`; 0 =
     /// solid, every other draw); y (#625 phase 4, shader `rt_sun_vis`) the TAA frame of the traced sun shadow's jitter
     /// (1 + the jitter index, 0 = no TAA: no jitter; phase 5: the traced light shadows' too); zw (#625 phase 5, shader
@@ -903,8 +946,38 @@ struct Globals {
     rt_car_n: [f32; 4],
     /// REMASTER ray tracing (#760 phase 2, shader `rt_tune`): x the traced shadows' softness (`RemasterView::rt_softness` / 100,
     /// a factor on `RT_SUN_CONE` / `RT_LIGHT_SOFT`), y the reflection distance (`rt_refl_distance` / 400, a factor on
-    /// `RT_REFL_FAR`); zw unused
+    /// `RT_REFL_FAR`); z (#800 phase 3) with glare mirrors the car windows' fade (`CAR_GLARE_FADE`, shader `glare_throw`),
+    /// else 0; w (#842 phase 2) with the emissive pass the render pixels per texel of its image (`EMIT_PASS_SCALE`), else 0
     rt_tune: [f32; 4],
+    /// REMASTER rain (#770, shader `car_weather`): the rain's velocity as the car meets it, in the car's own frame as the
+    /// shader has it (`car_space`: x right, y up, z to the rear; m/s), w 0 (`CarGrime::air`). Set with `car_bead`.
+    car_air: [f32; 4],
+    /// REMASTER rain (#770, shader `car_weather`): the rain the car's faces have taken, in bead lives (`CarGrime::dose`), by
+    /// the way the face looks in the shader's car frame: [0] +x, -x, +y, +z (the rear); [1] x: -z (the nose); [1] y (#800
+    /// phase 3) a Remaster car draw's slot + 1 (`mesh / CAR_MESHES`, the traced car's id; 0 = not a car, set in the car
+    /// loop), for the prepass's receiver class (shader `fs_sun_pre`); zw 0.
+    car_dose: [[f32; 4]; 2],
+    /// REMASTER rain (#770 phase 4, shader `car_runners`): where the car's five charts lie in its atlas and the slot's clock
+    /// (`carwater::CarWaterDraw::chart`). Read only where `car_bead.w` > 0.
+    car_chart: [[f32; 4]; 5],
+    /// REMASTER car headlight beam (#777, `head_beam`, shader `headlight`): tan of the pool's half width and half height,
+    /// the hot spot's strength, the share of light above the cutoff
+    head_beam: [f32; 4],
+    /// REMASTER rain lightning (#810 phase 2, `storm_glow`, shader `storm_glow_at`): xyz the world direction of the glow in
+    /// the clouds (the bolt's top, sheet lightning's wandering spot), w its strength (0 = no flash: every old expression)
+    storm_glow: [f32; 4],
+    /// REMASTER sun beams (#839, `sunbeam_rows`, sunbeam.wgsl): [0] x the strength (0 = no pass), y the reach (m), z the
+    /// forward scattering g, w the share of the light that scatters evenly; [1] x, y the probes' open share above at which
+    /// the air is fully dusty / dust-free (`SUNBEAM_OPEN_DUSTY` / `_CLEAR`), z the dust zones in use, w their fade (m);
+    /// [2..6] the zones (`DustZone`: centre in view space, radius), [6] their factors; [7] x, y the probes' sky visibility at
+    /// which the air is fully dusty / dust-free (#848, `SUNBEAM_ENCLOSED_DUSTY` / `_CLEAR`); [8] xyz the beams' colour gain
+    /// (#856, `FogTune::beam_tint`, luma 1)
+    sunbeam: [[f32; 4]; 9],
+    /// REMASTER night glow maps (#852, `glow_weight`, shader `glow_on`): x how much of a pack texture's night glow map (`NAME_e.png`)
+    /// shows: 1 at a night track's own night, `DAY_LIT_GLASS` on its day side, the night's excess on a day track's night
+    /// version, 0 = none (every old expression); y the sun's hue on the world's sunlit colour (#856, `sun_hue_weight`, shader
+    /// `sun_hue_k`; 0 = the bake's hue, every old expression); zw 0
+    glow: [f32; 4],
 }
 
 // Flashlight cone: cosine of the outer half angle, light colour (gamma-space gain) and range [design choice].
@@ -915,17 +988,34 @@ motor_tune::tunable! {
     FLASH_COS_OUTER: f32 = 0.88;
 }
 motor_tune::tunable! {
-    /// Rain streaks (#201 phase 3): how many drops fall at full intensity in the box round the camera (rain.wgsl).
-    /// range: 0..20000
+    /// Rain drops (#201 phase 3, #774): how many drops fall at full intensity in the small dense box round the camera
+    /// (rain.wgsl `RAIN_NEAR_BOX`).
+    /// range: 0..40000
     /// area: Graphics/Rain
-    RAIN_COUNT: f32 = 6000.0;
+    RAIN_COUNT: f32 = 14000.0;
 }
 motor_tune::tunable! {
-    /// Rain streaks: the drops' fall speed.
+    /// Rain drops (#774): how many drops fall at full intensity in the large sparse box round the camera (rain.wgsl
+    /// `RAIN_FAR_BOX`; each stands for `RAIN_FAR_ALPHA` drops).
+    /// range: 0..60000
+    /// area: Graphics/Rain
+    RAIN_COUNT_FAR: f32 = 20000.0;
+}
+motor_tune::tunable! {
+    /// Rain drops: the fall speed of a 4 mm drop (smaller ones fall slower, rain.wgsl `RAIN_VT_REF`).
     /// range: 2..20
     /// unit: m/s
     /// area: Graphics/Rain
     RAIN_FALL: f32 = 9.0;
+}
+motor_tune::tunable! {
+    /// Rain drops (#811): the most of the camera's downward speed the rain sees; a camera sinking faster (a steep downhill
+    /// at speed, a fall after a jump) carries the drops down with it, so none rises past the lens (`rain_motion`). Under
+    /// the slowest drop's fall (3.4 m/s) [design choice].
+    /// range: 0..3.4
+    /// unit: m/s
+    /// area: Graphics/Rain
+    RAIN_SINK_MAX: f32 = 2.5;
 }
 motor_tune::tunable! {
     /// Rain streaks: the share of the clouds' wind that carries the drops sideways.
@@ -934,19 +1024,62 @@ motor_tune::tunable! {
     RAIN_DRIFT: f32 = 0.25;
 }
 motor_tune::tunable! {
-    /// Rain streaks: the exposure a streak is drawn over (its length is the drop's speed past the camera times this).
+    /// Rain drops: the exposure a streak is drawn over (its length is the drop's speed past the camera times this).
     /// range: 0.005..0.2
     /// unit: s
     /// area: Graphics/Rain
-    RAIN_SHUTTER: f32 = 0.05;
+    RAIN_SHUTTER: f32 = 0.035;
+    /// Distant rain (#774 phase 2, rainveil.wgsl): how strong the rain beyond the near drops is drawn, times the track's
+    /// rain intensity (0 = none: the pass is not drawn).
+    /// range: 0..3
+    /// area: Graphics/Rain
+    RAIN_VEIL: f32 = 1.0;
+    /// Distant rain: how much the gusts thin and thicken it (0 = even rain, 1 = from none to twice as much).
+    /// range: 0..1
+    /// area: Graphics/Rain
+    RAIN_VEIL_GUST: f32 = 0.55;
+    /// Wet air (#774 phase 3, rainveil.wgsl): the low mist's density at the ground at full `WeatherLook::mist` (the share of
+    /// the light it takes per metre) [I: tuned by eye on track 2].
+    /// range: 0..0.05
+    /// unit: 1/m
+    /// area: Graphics/Rain
+    RAIN_MIST_DENSITY: f32 = 0.006;
+    /// Wet air: the low mist's height scale (its density falls to 1/e this far above the ground) [I].
+    /// range: 0.2..10
+    /// unit: m
+    /// area: Graphics/Rain
+    RAIN_MIST_HEIGHT: f32 = 1.5;
+    /// Wet air: the camera's height over the ground taken when the ground under it is not known (no race under the view)
+    /// [APPROX].
+    /// range: 0..10
+    /// unit: m
+    /// area: Graphics/Rain
+    RAIN_MIST_CAM: f32 = 1.5;
+    /// Splashes (#774 phase 4, rainveil.wgsl): how strong the drops' splashes on the road, kerbs and car roofs near the
+    /// camera are drawn, times the track's rain intensity (0 = none) [I: tuned by eye on track 2].
+    /// range: 0..3
+    /// area: Graphics/Rain
+    RAIN_SPLASH: f32 = 1.0;
 }
+
+/// Wet air (#774 phase 3): -ln(0.02), the optical depth at which a thing keeps 2 % of its contrast (Koschmieder): the wash
+/// over the visibility distance [O: the meteorological definition].
+const VISIBILITY_TAU: f32 = 3.912;
 motor_tune::tunable! {
     /// Wheel spray (#201 phase 4b): the exposure a spray drop's streak is drawn over (its length is the drop's speed past
     /// the camera times this, no longer than the drop's age).
     /// range: 0.005..0.2
     /// unit: s
     /// area: Graphics/Rain
-    SPRAY_SHUTTER: f32 = 0.0815;
+    SPRAY_SHUTTER: f32 = 0.02;
+    /// Wheel spray (#767 phase 5): the longest a drop's streak is drawn, in its widths (as drawn, at least `SPRAY_MIN_PX`): a
+    /// fast drop is a short teardrop, not a line across the picture.
+    /// range: 1..100
+    SPRAY_STREAK_MAX: f32 = 12.0;
+    /// Wheel spray (#767 phase 5): a drop whose streak would be fainter than this is not drawn (most fine drops beyond a few
+    /// metres: half of a pack's drops, which cost as much as the visible ones).
+    /// range: 0..0.1
+    SPRAY_ALPHA_CULL: f32 = 0.01;
     /// Wheel spray (#201 phase 4b): the least width of a drop's streak on the screen (a thinner one fades instead).
     /// range: 0..4
     /// unit: px
@@ -971,6 +1104,22 @@ motor_tune::tunable! {
     /// unit: m
     /// area: Graphics/Rain
     SPRAY_NEAR_FULL: f32 = 1.0;
+    /// Wheel spray mist (#767): a mist puff closer to the lens than this is not drawn (it fades in up to `MIST_NEAR_FULL`),
+    /// so the followed car's own plume never covers the screen.
+    /// range: 0..10
+    /// unit: m
+    /// area: Graphics/Rain
+    MIST_NEAR_MIN: f32 = 1.0;
+    /// Wheel spray mist (#767): a mist puff is at full opacity from this distance from the lens.
+    /// range: 0..20
+    /// unit: m
+    /// area: Graphics/Rain
+    MIST_NEAR_FULL: f32 = 3.5;
+    /// Wheel spray mist (#767): the most a mist puff's half width takes of the screen's half width (a puff next to the lens
+    /// is drawn smaller, not across the whole picture).
+    /// range: 0.05..2
+    /// area: Graphics/Rain
+    MIST_SCREEN_MAX: f32 = 0.5;
     /// Wheel spray: no drop is drawn farther from the lens than this.
     /// range: 5..500
     /// unit: m
@@ -1055,6 +1204,377 @@ pub fn pack_covers(covers: &[crate::procgen::fill::Cover], eye: Vec3, reach: f32
     }
     (out, n)
 }
+
+/// REMASTER glass glare per view (#798 phase 2): the nearest sun-facing mirrors ride in the globals
+pub const MAX_MIRRORS: usize = 16;
+pub const MIRROR_ROWS: usize = crate::procgen::glass::MIRROR_ROWS;
+
+motor_tune::tunable! {
+    /// REMASTER glass glare (#798 phase 2): how far from the camera a glass mirror may be (its nearest point, m) and still throw the sun's reflection; the nearest `MAX_MIRRORS` within it are kept.
+    /// range: 20..1000
+    /// unit: m
+    /// area: Graphics/Ray tracing
+    pub GLARE_REACH: f32 = 300.0;
+    /// REMASTER glass glare (#798 phase 2): the least cosine between a mirror's normal and the sun for the sun to strike it (0 = grazing).
+    /// range: 0..0.5
+    /// area: Graphics/Ray tracing
+    pub GLARE_MIN_COS: f32 = 0.02;
+    /// REMASTER glass glare (#798 phase 3): how far a glass front throws the sun (m, along the light from the glass); the patch fades out over the last fifth. Shorter = fewer rays sent towards far glass (the main cost).
+    /// range: 20..400
+    /// unit: m
+    /// area: Graphics/Ray tracing
+    pub GLARE_THROW: f32 = 120.0;
+    /// REMASTER glass glare pass (#801): render pixels per glare texel on each axis; the glare is traced at the render size over this and upsampled by depth in the main pass (1 = every pixel, for comparisons).
+    /// range: 1..4
+    /// area: Graphics/Ray tracing
+    pub GLARE_PASS_SCALE: u32 = 2;
+    /// REMASTER RT emissive lights (#842 phase 2): render pixels per texel of the emissive pass on each axis; the light of the signs and lit windows is summed at the render size over this and upsampled by depth in the main pass.
+    /// range: 1..4
+    /// area: Graphics/Ray tracing
+    pub EMIT_PASS_SCALE: u32 = 2;
+    /// REMASTER RT emissive lights (#842 phase 2): the strength of the signs' and lit windows' light on their surroundings (1 = a lit texel's own brightness as the light's radiance).
+    /// range: 0..8
+    /// area: Graphics/Ray tracing
+    pub EMIT_GAIN: f32 = 1.0;
+    /// REMASTER RT emissive lights (#842 phase 3): the signs' and lit windows' light casts shadows (one ray per texel of the pass to one of the texel's lights, picked by its share). Off = the unshadowed light, for comparisons and cost splits.
+    /// area: Graphics/Ray tracing
+    pub EMIT_SHADOWS: bool = true;
+    /// REMASTER RT emissive lights (#842 phase 3): shadow rays per texel of the pass; each goes to one of the texel's lights, picked by its share. More rays = finer steps where several lights reach a spot, at about the same cost again each.
+    /// range: 1..4
+    /// area: Graphics/Ray tracing
+    pub EMIT_RAYS: u32 = 2;
+    /// REMASTER RT emissive lights (#842 phase 3): the shadow rays' result is averaged over the neighbouring texels on the same surface. Off = the raw 4x4 pattern of the rays, for comparisons.
+    /// area: Graphics/Ray tracing
+    pub EMIT_FILTER: bool = true;
+    /// REMASTER RT emissive lights (#842 phase 3): a texel of the pass takes a shadow ray only when the signs' and windows' light on it is at least this (linear luma, 1 = display white).
+    /// range: 0..0.05
+    /// area: Graphics/Ray tracing
+    pub EMIT_RAY_MIN: f32 = 0.002;
+    /// REMASTER RT emissive lights (#842 phase 3): a blocked ray removes only its own light's share of the texel (the ticket's first estimator: less to filter, but where several lights reach a spot their shadows fade). For comparisons.
+    /// area: Graphics/Ray tracing
+    pub EMIT_SHARE_ONLY: bool = false;
+    /// REMASTER glass glare pass (#801 phase 2): with a scale over 1, trace again at full size the pixels along a patch's sharp edges, silhouettes and creases (glare.wgsl `cs_glare_refine`) and upsample the rest, so the half-size trace leaves no stair steps. Off = the half-size image read directly (for comparisons).
+    /// area: Graphics/Ray tracing
+    pub GLARE_REFINE: bool = true;
+    /// REMASTER glass glare pass (#801 phase 2): the edge refinement traces a pixel where the lights of the texels round it differ by more than this share of the brightest (0 = trace every lit pixel, 1 = only where a texel is another surface).
+    /// range: 0..1
+    /// area: Graphics/Ray tracing
+    pub GLARE_REFINE_RATIO: f32 = 0.25;
+    /// REMASTER car window glare (#800 phase 2): how far from the camera a car window may be (its nearest point, m) and still throw the sun's reflection onto the world.
+    /// range: 10..300
+    /// unit: m
+    /// area: Graphics/Ray tracing
+    pub CAR_GLARE_REACH: f32 = 60.0;
+    /// REMASTER car window glare (#800 phase 2): the most car window mirrors of a frame (nearest first), of the 16 the glare takes in all; the building glass keeps the rest.
+    /// range: 0..16
+    /// area: Graphics/Ray tracing
+    pub CAR_GLARE_SHARE: usize = 6;
+    /// REMASTER car window glare (#800 phase 3): a bent car window's patch spreads and dims as it travels; it is faded out (and no longer traced) where its brightness has fallen to this share of a flat window's. Lower = a longer faint tail, more glare work.
+    /// range: 0..0.2
+    /// area: Graphics/Ray tracing
+    pub CAR_GLARE_FADE: f32 = 0.01;
+    /// REMASTER glass glare (#800 phase 3): the cars catch the glare patches (building glass, other cars' windows, the headlights bounced by the glass) where the glare pass runs. Off = the world and the scene objects only, as before.
+    /// area: Graphics/Ray tracing
+    pub GLARE_CARS: bool = true;
+}
+
+/// REMASTER car window glare (#800 phase 3, 09-remaster 9.53.12): how far a mirror's light is swept (m) for the view test,
+/// the glare boxes and the shader's fade (shader.wgsl `glare_throw`, the same formula). A world mirror (or a flat car window,
+/// or a fade of 0) throws `GLARE_THROW`; a car window bulging by `curve` (1/m) only until its spread patch has dimmed to
+/// `fade` of a flat window's: `rt_glare`'s car branch gives brightness 1 / det(I + 2 t curve A), A's eigenvalues being
+/// ln and 1 / ln (ln the sun's cosine on the glass), so det = (1 + k ln)(1 + k / ln) with k = 2 t curve [D]; 1 / det = fade
+/// is the quadratic k^2 + (ln + 1 / ln) k + 1 - 1 / fade = 0.
+pub fn mirror_throw(throw: f32, car: bool, curve: f32, ln: f32, fade: f32) -> f32 {
+    if !car || curve <= 1e-4 || fade <= 0.0 || fade >= 1.0 {
+        return throw;
+    }
+    let ln = ln.clamp(1e-3, 1.0);
+    let s = ln + 1.0 / ln;
+    let k = 0.5 * ((s * s + 4.0 * (1.0 / fade - 1.0)).sqrt() - s);
+    (k / (2.0 * curve)).min(throw)
+}
+
+/// REMASTER glass glare (#798 phase 3): the view's side planes and its front plane from `view_proj` (render space to clip;
+/// Gribb-Hartmann, each unit-length (xyz, w): a point p is inside where xyz . p + w >= 0). Near and far are left out (the
+/// depth range's convention does not matter then).
+pub fn view_planes(view_proj: Mat4) -> [Vec4; 5] {
+    let r = |i: usize| view_proj.row(i);
+    let unit = |p: Vec4| p / p.truncate().length().max(1e-12);
+    [unit(r(3) + r(0)), unit(r(3) - r(0)), unit(r(3) + r(1)), unit(r(3) - r(1)), unit(r(3))]
+}
+
+/// Whether every point of `pts` lies more than `margin` outside one of `planes` (`view_planes`): what they bound is off
+/// screen. Conservative: a volume across a frustum corner may pass.
+fn all_outside(planes: &[Vec4; 5], pts: &[Vec3], margin: f32) -> bool {
+    planes.iter().any(|pl| pts.iter().all(|p| pl.truncate().dot(*p) + pl.w < -margin))
+}
+
+/// REMASTER glass glare (#798 phase 2): the mirrors of `mirrors` (render space) that the sun `sun` (unit, towards it) strikes
+/// from the front, within `reach` m of a view at `eye`, nearest first, at most `MAX_MIRRORS`, packed for the shader
+/// (`Mirror::packed`). (Phase 3) With `planes` (`view_planes`) a mirror whose light cannot reach the view is left out: its
+/// rectangle swept `GLARE_THROW` m along the reflected sun lies outside it (widened by the patch's spread over that run).
+/// (#800 phase 2) `cars`: the car window mirrors of this frame (`Mirror::placed`), picked the same way within
+/// `CAR_GLARE_REACH`, at most `CAR_GLARE_SHARE` of them; the world's fill the other rows (all of them without a car's),
+/// the world's rows first.
+pub fn pack_mirrors<'a>(mirrors: impl Iterator<Item = &'a crate::procgen::glass::Mirror>, cars: &[crate::procgen::glass::Mirror], eye: Vec3, sun: Vec3, reach: f32, planes: Option<&[Vec4; 5]>) -> ([[f32; 4]; MIRROR_ROWS * MAX_MIRRORS], usize) {
+    let car_near = near_mirrors(cars.iter(), eye, sun, CAR_GLARE_REACH.get(), planes);
+    let nc = car_near.len().min(CAR_GLARE_SHARE.get().min(MAX_MIRRORS));
+    let near = near_mirrors(mirrors, eye, sun, reach, planes);
+    let nw = near.len().min(MAX_MIRRORS - nc);
+    let mut out = [[0.0; 4]; MIRROR_ROWS * MAX_MIRRORS];
+    for (k, m) in near.iter().take(nw).chain(car_near.iter().take(nc)).enumerate() {
+        out[k * MIRROR_ROWS..(k + 1) * MIRROR_ROWS].copy_from_slice(&m.packed());
+    }
+    (out, nw + nc)
+}
+
+/// (#800 phase 2, `pack_mirrors`) The mirrors the sun strikes from the front within `reach` m of `eye` whose light can
+/// reach the view `planes`, nearest first
+fn near_mirrors<'a>(mirrors: impl Iterator<Item = &'a crate::procgen::glass::Mirror>, eye: Vec3, sun: Vec3, reach: f32, planes: Option<&[Vec4; 5]>) -> Vec<&'a crate::procgen::glass::Mirror> {
+    let min_cos = GLARE_MIN_COS.get();
+    let seen = |m: &crate::procgen::glass::Mirror| {
+        let Some(planes) = planes else { return true };
+        // the light leaves the glass along the sun mirrored (away from it, towards what it lights)
+        let out = 2.0 * sun.dot(m.normal) * m.normal - sun;
+        let c = m.corners();
+        // (#800 phase 3: a bent car window's light only until it has dimmed away)
+        let throw = mirror_throw(GLARE_THROW.get(), m.car.is_some(), m.curve, sun.dot(m.normal), CAR_GLARE_FADE.get());
+        let far = c.map(|p| p + out * throw);
+        !all_outside(planes, &[c, far].concat(), 1.0 + throw * GLARE_VIEW_SPREAD)
+    };
+    let mut near: Vec<(f32, &crate::procgen::glass::Mirror)> = mirrors.filter(|m| m.normal.dot(sun) > min_cos && seen(m)).map(|m| ((m.centre.distance(eye) - m.radius()).max(0.0), m)).filter(|(d, _)| *d < reach).collect();
+    near.sort_by(|a, b| a.0.total_cmp(&b.0));
+    near.into_iter().map(|(_, m)| m).collect()
+}
+
+/// (#798 phase 3) How far a mirror's light may stray from its swept rectangle per metre it travels, for the view test of
+/// `pack_mirrors` (the shader's `GLARE_SPREAD` plus the penumbra's, generously)
+const GLARE_VIEW_SPREAD: f32 = 0.1;
+
+/// REMASTER glass glare pass (#801 phase 2): the screen rectangle, render pixels [x0, y0, x1, y1) of a render `size`, that the
+/// light of the packed sun mirrors (`mirrors`, `n` of them, `pack_mirrors`' rows; `sun` unit, towards it) and headlight
+/// bounces (`bounces`, `nb`, `pack_bounces`') can reach in the view `view_proj` (render space to clip): per mirror the box
+/// round its rectangle swept `GLARE_THROW` m along the reflected sun (widened as `pack_mirrors`' view test), per bounce the
+/// box round the mirrored headlight's range, each box cut at the eye's front plane (`GLARE_RECT_W`: its corners in front
+/// and the points where its edges cross the plane; #804, before, a box reaching behind the eye took the whole screen) and
+/// projected. Two pixels of margin (TAA's jitter). [design choice] Boxes, not the volumes: conservative, cheap. [D] Exact:
+/// a lit point the view shows lies in front of the eye inside its box, so inside the cut box, whose projection is the hull
+/// of those points.
+pub fn glare_rect(view_proj: Mat4, sun: Vec3, mirrors: &[[f32; 4]], n: usize, bounces: &[[f32; 4]], nb: usize, size: (u32, u32)) -> [u32; 4] {
+    let boxes = glare_boxes(sun, mirrors, n, bounces, nb);
+    let (mut lo, mut hi) = (Vec2::splat(f32::MAX), Vec2::splat(f32::MIN));
+    let mut put = |c: Vec4| {
+        let q = Vec2::new((c.x / c.w * 0.5 + 0.5) * size.0 as f32, (0.5 - c.y / c.w * 0.5) * size.1 as f32);
+        (lo, hi) = (lo.min(q), hi.max(q));
+    };
+    for (a, b) in boxes {
+        let c: [Vec4; 8] = std::array::from_fn(|k| view_proj * Vec4::new(if k & 1 == 0 { a.x } else { b.x }, if k & 2 == 0 { a.y } else { b.y }, if k & 4 == 0 { a.z } else { b.z }, 1.0));
+        for (k, &p) in c.iter().enumerate() {
+            if p.w > GLARE_RECT_W {
+                put(p);
+            }
+            // (the box's 12 edges: each corner to the one past it along x, y, z)
+            for bit in [1, 2, 4] {
+                let q = c[k | bit];
+                if k & bit == 0 && (p.w > GLARE_RECT_W) != (q.w > GLARE_RECT_W) {
+                    put(p + (q - p) * ((GLARE_RECT_W - p.w) / (q.w - p.w)));
+                }
+            }
+        }
+    }
+    let lo = (lo - 2.0).floor().max(Vec2::ZERO);
+    let hi = (hi + 2.0).ceil().min(Vec2::new(size.0 as f32, size.1 as f32));
+    if hi.x <= lo.x || hi.y <= lo.y {
+        return [0; 4];
+    }
+    [lo.x as u32, lo.y as u32, hi.x as u32, hi.y as u32]
+}
+
+/// (#804) The eye's front plane `glare_rect` cuts its boxes at, as clip w (the distance in front of the eye)
+const GLARE_RECT_W: f32 = 1e-3;
+
+/// (#801 phase 2, #802) The boxes of `glare_rect` (render space): where the glare and the bounce can put light.
+fn glare_boxes(sun: Vec3, mirrors: &[[f32; 4]], n: usize, bounces: &[[f32; 4]], nb: usize) -> Vec<(Vec3, Vec3)> {
+    let mut boxes: Vec<(Vec3, Vec3)> = Vec::new();
+    for m in mirrors.chunks(MIRROR_ROWS).take(n) {
+        let (c, nrm) = (Vec3::from_slice(&m[0][..3]), Vec3::from_slice(&m[1][..3]));
+        let (a, b) = (Vec3::from_slice(&m[2][..3]) * m[2][3], Vec3::from_slice(&m[3][..3]) * m[3][3]);
+        let out = 2.0 * sun.dot(nrm) * nrm - sun;
+        // (#800 phase 3: a car window's row (row 0 w negative, its bulge in row 1 w) only until its light has dimmed away)
+        let throw = mirror_throw(GLARE_THROW.get(), m[0][3] < -0.5, m[1][3], sun.dot(nrm), CAR_GLARE_FADE.get());
+        let pad = Vec3::splat(1.0 + throw * GLARE_VIEW_SPREAD);
+        let pts = [c - a - b, c + a - b, c + a + b, c - a + b];
+        let (lo, hi) = pts.iter().flat_map(|&p| [p, p + out * throw]).fold((Vec3::MAX, Vec3::MIN), |(lo, hi), p| (lo.min(p), hi.max(p)));
+        boxes.push((lo - pad, hi + pad));
+    }
+    for b in bounces.chunks(BOUNCE_ROWS).take(nb) {
+        let (lamp, range) = (Vec3::from_slice(&b[0][..3]), Vec3::splat(b[0][3] + 1.0));
+        boxes.push((lamp - range, lamp + range));
+    }
+    boxes
+}
+
+/// (#802, #805, 09-remaster 9.53.12) Which runs of a world buffer (`run_bounds`) a pass must draw: a run's box inside every
+/// plane of `planes` (each unit-length (xyz, w), a point p inside where xyz . p + w >= 0, `view_planes`' form) and no farther
+/// from `eye` than `far`. [D] The kept runs keep their order, so the pass's pixels do not change when what it skips makes
+/// none of them.
+pub struct RunCull {
+    planes: [Vec4; 6],
+    eye: Vec3,
+    far: f32,
+}
+
+/// (#802) How far (m) a run's box may lie outside a plane of `RunCull`, or past its `far`, and still be drawn: room for
+/// the rounding of the test and of the glare rectangle's pixels
+const RUN_CULL_MARGIN: f32 = 0.5;
+
+impl RunCull {
+    /// (#805) The cull of a view `view_proj` (render space to clip, directx depth 0..1, the very matrix its vertex stage
+    /// uses: TAA jitter, mirror flip and lens shift in it): its four sides, near and far planes. [D] Exact: no pipeline
+    /// clamps depth (`unclipped_depth` off), so a triangle wholly outside one of them makes no fragment, and the world's
+    /// vertex stages put a vertex where `view_proj` puts its buffer position (`unspin` turns only wheel discs).
+    pub fn view(view_proj: Mat4) -> Self {
+        let r = |i: usize| view_proj.row(i);
+        let unit = |p: Vec4| p / p.truncate().length().max(1e-12);
+        let planes = [unit(r(3) + r(0)), unit(r(3) - r(0)), unit(r(3) + r(1)), unit(r(3) - r(1)), unit(r(2)), unit(r(3) - r(2))];
+        RunCull { planes, eye: Vec3::ZERO, far: f32::INFINITY }
+    }
+
+    /// REMASTER glass glare pass (#802): what a glare-only prepass must draw. The glare lights only points inside
+    /// `glare_boxes`; a triangle matters if it can show at such a point or in front of one, so it lies inside the view
+    /// through the pass's rectangle `rect` (`glare_rect`, render pixels of a render `size`: its four sides and the eye's
+    /// front plane) and no farther from `eye` than the farthest box corner. [D] What it skips can neither be lit nor hide a
+    /// lit point, so the texels the glare uses do not change. The rest as `glare_rect`'s.
+    #[allow(clippy::too_many_arguments)]
+    pub fn glare(view_proj: Mat4, eye: Vec3, sun: Vec3, mirrors: &[[f32; 4]], n: usize, bounces: &[[f32; 4]], nb: usize, rect: [u32; 4], size: (u32, u32)) -> Self {
+        let far = glare_boxes(sun, mirrors, n, bounces, nb).iter().map(|(a, b)| (a - eye).abs().max((b - eye).abs()).length()).fold(0.0, f32::max);
+        let r = |i: usize| view_proj.row(i);
+        let unit = |p: Vec4| p / p.truncate().length().max(1e-12);
+        // the rectangle's edges in normalised device coordinates (y up)
+        let (x0, x1) = (rect[0] as f32 / size.0 as f32 * 2.0 - 1.0, rect[2] as f32 / size.0 as f32 * 2.0 - 1.0);
+        let (y0, y1) = (1.0 - rect[3] as f32 / size.1 as f32 * 2.0, 1.0 - rect[1] as f32 / size.1 as f32 * 2.0);
+        // (the sixth plane holds everything: `far` stands for the far side)
+        let planes = [unit(r(0) - x0 * r(3)), unit(x1 * r(3) - r(0)), unit(r(1) - y0 * r(3)), unit(y1 * r(3) - r(1)), unit(r(3)), Vec4::W];
+        RunCull { planes, eye, far }
+    }
+
+    /// Whether the box `(lo, hi)` (render space) may hold a triangle the pass must draw.
+    fn keeps(&self, (lo, hi): (Vec3, Vec3)) -> bool {
+        if (self.eye.clamp(lo, hi) - self.eye).length() > self.far + RUN_CULL_MARGIN {
+            return false;
+        }
+        // (a box is outside a plane where its corner farthest along the plane's normal is)
+        !self.planes.iter().any(|pl| {
+            let nrm = pl.truncate();
+            nrm.dot(Vec3::select(nrm.cmpge(Vec3::ZERO), hi, lo)) + pl.w < -RUN_CULL_MARGIN
+        })
+    }
+}
+
+/// (#800 phase 3) A car's box for the glare-only prepass's cull (m round its origin; the longest generated body is under
+/// 5 m long) [design choice: generous, a car kept too many costs only its draw]
+const GLARE_CAR_RADIUS: f32 = 4.0;
+
+/// (#802, #805) Triangles per run of a world buffer (`run_bounds`)
+const WORLD_RUN: usize = 1024;
+
+/// (#802) The bounds (render space) of every run of `WORLD_RUN` triangles of a world buffer, in its order (the last
+/// may be short), for `draw_world_meshes`' cull.
+type Runs = Vec<(Vec3, Vec3)>;
+
+fn run_bounds(verts: &[Vertex]) -> Runs {
+    verts.chunks(3 * WORLD_RUN).map(|c| c.iter().fold((Vec3::MAX, Vec3::MIN), |(lo, hi), v| (lo.min(Vec3::from(v.pos)), hi.max(Vec3::from(v.pos))))).collect()
+}
+
+/// (#802) The vertex ranges of `range` (of a buffer whose runs are `runs`) that `cull` keeps, neighbouring runs merged,
+/// in the buffer's order.
+fn kept_ranges(runs: &Runs, range: std::ops::Range<u32>, cull: &RunCull) -> Vec<std::ops::Range<u32>> {
+    let run = 3 * WORLD_RUN as u32;
+    let mut out: Vec<std::ops::Range<u32>> = Vec::new();
+    for (k, b) in runs.iter().enumerate() {
+        let (a, e) = ((k as u32 * run).max(range.start), ((k as u32 + 1) * run).min(range.end));
+        if a >= e || !cull.keeps(*b) {
+            continue;
+        }
+        match out.last_mut() {
+            Some(last) if last.end == a => last.end = e,
+            _ => out.push(a..e),
+        }
+    }
+    out
+}
+
+/// REMASTER headlight bounce (#798 phase 3): (headlight, mirror) pairs per view, the brightest kept
+pub const MAX_BOUNCES: usize = 16;
+/// The rows of one pair: the mirrored headlight (position, range), (rgb, owner), (axis, 0), (up, 0), then the mirror's
+pub const BOUNCE_ROWS: usize = 4 + MIRROR_ROWS;
+
+/// REMASTER headlight bounce (#798 phase 3, 09-remaster 9.53.12): the headlights among the spots `spots` (`n` of them, as
+/// `dynamic_lights` packs `Globals::spots`) whose beam (`beam`: `Globals::head_beam`) reaches a mirror of `mirrors` from its
+/// front, within the light's range, each pair turned into the headlight mirrored by the glass (position, beam axis and up
+/// reflected in its plane; the cookie is symmetric left to right, so the flip of handedness changes nothing). Kept: pairs
+/// whose lit space (`range` round the glass, in front of it) can reach the view of `eye` (`far`, `planes`), the most light
+/// on the glass first (the light's brightness x its falloff at the glass), at most `MAX_BOUNCES`.
+pub fn pack_bounces<'a>(spots: &[[f32; 4]], n: usize, beam: [f32; 4], mirrors: impl Iterator<Item = &'a crate::procgen::glass::Mirror>, eye: Vec3, far: f32, planes: Option<&[Vec4; 5]>) -> ([[f32; 4]; BOUNCE_ROWS * MAX_BOUNCES], usize) {
+    // the cookie's widest reach (tan): the pool's ellipse round its centre 0.05 below the axis, the hot spot well inside
+    let tan = (beam[0] * beam[0] + (beam[1] + 0.05) * (beam[1] + 0.05)).sqrt().max(0.6);
+    let half = tan.atan();
+    let heads: Vec<usize> = (0..n.min(spots.len() / 4)).filter(|&i| spots[4 * i + 1][3] < 0.5 && Vec3::from_slice(&spots[4 * i + 1][..3]).max_element() > 0.0).collect();
+    let mut pairs: Vec<(f32, usize, &crate::procgen::glass::Mirror)> = Vec::new();
+    for m in mirrors {
+        if heads.is_empty() {
+            break;
+        }
+        let r = m.radius();
+        if m.centre.distance(eye) - r > far + HEADLIGHT_RANGE.get() {
+            continue;
+        }
+        for &i in &heads {
+            let pos = Vec3::from_slice(&spots[4 * i][..3]);
+            let range = spots[4 * i][3];
+            let axis = Vec3::from_slice(&spots[4 * i + 2][..3]);
+            let h = (pos - m.centre).dot(m.normal);
+            if h <= BOUNCE_MIN_FRONT {
+                continue;
+            }
+            let d = m.closest(pos).distance(pos);
+            if d >= range {
+                continue;
+            }
+            // inside the beam: the angle to the centre less the rectangle's angular radius
+            let to = m.centre - pos;
+            let dc = to.length().max(1e-4);
+            let ang = (to.dot(axis) / dc).clamp(-1.0, 1.0).acos() - (r / dc).min(1.0).asin();
+            if ang > half {
+                continue;
+            }
+            if planes.is_some_and(|planes| all_outside(planes, &[m.centre], range + r)) {
+                continue;
+            }
+            let rgb = Vec3::from_slice(&spots[4 * i + 1][..3]);
+            let f = 1.0 - d / range;
+            pairs.push((rgb.dot(Vec3::new(0.299, 0.587, 0.114)) * f * f, i, m));
+        }
+    }
+    pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut out = [[0.0; 4]; BOUNCE_ROWS * MAX_BOUNCES];
+    let k = pairs.len().min(MAX_BOUNCES);
+    for (j, &(_, i, m)) in pairs.iter().take(k).enumerate() {
+        let flip = |v: Vec3| v - 2.0 * v.dot(m.normal) * m.normal;
+        let pos = Vec3::from_slice(&spots[4 * i][..3]);
+        let row = &mut out[j * BOUNCE_ROWS..(j + 1) * BOUNCE_ROWS];
+        row[0] = (pos - 2.0 * (pos - m.centre).dot(m.normal) * m.normal).extend(spots[4 * i][3]).into();
+        row[1] = spots[4 * i + 1];
+        row[1][3] = spots[4 * i + 2][3];
+        row[2] = flip(Vec3::from_slice(&spots[4 * i + 2][..3])).extend(0.0).into();
+        row[3] = flip(Vec3::from_slice(&spots[4 * i + 3][..3])).extend(0.0).into();
+        row[4..].copy_from_slice(&m.packed());
+    }
+    (out, k)
+}
+
+/// (#798 phase 3) How far in front of the glass a headlight must be to bounce off it (m)
+const BOUNCE_MIN_FRONT: f32 = 0.05;
 
 /// REMASTER cover boxes (#649 phase 2): the invisible shadow casters (`fill::cover_casters`) and their box (view space).
 struct Casters {
@@ -1310,11 +1830,32 @@ pub struct FogTune {
     pub lamps: f32,
     /// Volumetric: how much the haze darkens in the sun's shadow (0 = only the sun glow is shadowed, 1 = the whole haze)
     pub shafts: f32,
+    /// REMASTER sun beams (#839, sunbeam.wgsl): the dust in the air under cover (tunnels, roofed stretches) that shows the
+    /// sun coming in through the openings, per metre (0 = no beams; any fog style)
+    pub dust: f32,
+    /// REMASTER sun beams (#856): the beams' colour over the sun's, a gain of which only the hue counts (`sunbeam_rows` divides
+    /// out its luma; fog file key `BeamTint`; 1 1 1 = the sun's own colour)
+    pub beam_tint: [f32; 3],
+    /// REMASTER sun beams (#839): places where the dust is scaled (`DustZone`, fog file key `DustZone`); radius 0 = unused
+    pub dust_zones: [DustZone; MAX_DUST_ZONES],
+}
+
+/// REMASTER sun beams (#839): how many `DustZone`s a track has at most (`Globals::sunbeam` rows 2..6)
+pub const MAX_DUST_ZONES: usize = 4;
+
+/// REMASTER sun beams (#839) [design choice]: a sphere where the track's dust is scaled by `factor` (0 = none, 1 = the
+/// track's), easing back to 1 over `SUNBEAM_ZONE_FADE` outside it; game coordinates, metres. Fog file line
+/// `DustZone X Y Z R F`. Weakens the beams in one place, such as the haze under the Olympos start canopy.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct DustZone {
+    pub at: [f32; 3],
+    pub radius: f32,
+    pub factor: f32,
 }
 
 impl FogTune {
     /// the values every track starts from (`fog::TABLE` sets the rest)
-    pub const BASE: FogTune = FogTune { start: 36.0, full: 180.0, opacity: 1.0, curve: 1.0, density: 0.3, height: 50.0, colour: FogColour::Sky, brightness: 1.0, tint: [1.0; 3], glow: 0.8, anisotropy: 0.5, sky_haze: 0.6, lamps: 5.0, shafts: 0.5 };
+    pub const BASE: FogTune = FogTune { start: 36.0, full: 180.0, opacity: 1.0, curve: 1.0, density: 0.3, height: 50.0, colour: FogColour::Sky, brightness: 1.0, tint: [1.0; 3], glow: 0.8, anisotropy: 0.5, sky_haze: 0.6, lamps: 5.0, shafts: 0.5, dust: 0.0, beam_tint: [1.0; 3], dust_zones: [DustZone { at: [0.0; 3], radius: 0.0, factor: 1.0 }; MAX_DUST_ZONES] };
 }
 
 impl Default for FogTune {
@@ -1477,11 +2018,44 @@ motor_tune::tunable! {
     /// unit: m
     /// area: Graphics/Lights
     pub HEADLIGHT_RANGE: f32 = 35.0;
+    /// Remaster car headlight beam: half angle of the light pool, sideways.
+    /// range: 10..60
+    /// unit: °
+    /// area: Graphics/Lights
+    pub HEADLIGHT_WIDTH: f32 = 30.9638;
+    /// Remaster car headlight beam: half angle of the light pool, up and down.
+    /// range: 5..35
+    /// unit: °
+    /// area: Graphics/Lights
+    pub HEADLIGHT_HEIGHT: f32 = 14.0362;
+    /// Remaster car headlight beam: strength of the bright spot about 10 m ahead.
+    /// range: 0..3
+    /// area: Graphics/Lights
+    pub HEADLIGHT_HOTSPOT: f32 = 0.8;
+    /// Remaster car headlight beam: share of the light let through above the low-beam cutoff (walls, cars ahead).
+    /// range: 0..1
+    /// area: Graphics/Lights
+    pub HEADLIGHT_SPILL: f32 = 0.12;
     /// Remaster car tail light spot range.
     /// range: 0.5..20
     /// unit: m
     /// area: Graphics/Lights
     pub TAIL_LIGHT_RANGE: f32 = 4.0;
+}
+
+/// REMASTER headlight beam shape (#777) as the shaders take it (`Globals::head_beam`, `volfog::VolU::head_beam`).
+fn head_beam() -> [f32; 4] {
+    let tan = |deg: f32| deg.clamp(1.0, 80.0).to_radians().tan();
+    [tan(HEADLIGHT_WIDTH.get()), tan(HEADLIGHT_HEIGHT.get()), HEADLIGHT_HOTSPOT.get().max(0.0), HEADLIGHT_SPILL.get().clamp(0.0, 1.0)]
+}
+
+/// How far a headlight shadow map reaches past the beam's half width / half height (#777), degrees.
+const HEAD_FOV_PAD: [f32; 2] = [14.0, 10.9];
+
+/// REMASTER the half angles (tangents) of a headlight shadow map: the tuned ones, widened when the beam would run past them.
+fn head_fov(t: &LampLightTune) -> (f32, f32) {
+    let tan = |set: f32, beam: f32| set.max(beam).min(85.0).to_radians().tan();
+    (tan(t.head_fov_x, HEADLIGHT_WIDTH.get() + HEAD_FOV_PAD[0]), tan(t.head_fov_y, HEADLIGHT_HEIGHT.get() + HEAD_FOV_PAD[1]))
 }
 
 /// REMASTER look of one kind of car lamp, headlights and tail lights tuned apart and apart from
@@ -1889,6 +2463,12 @@ pub struct RemasterView {
     /// REMASTER rain (#638 phase 4): the water drops on the camera's lens in a wet race (`Frame::lens`, 09-remaster
     /// 9.47.6); off: no lens pass, the rest of the rain look stays [design choice]
     pub camera_drops: bool,
+    /// REMASTER rain (#770 phase 5): the running drops and their wakes on the cars near the camera (`CarWater`, 09-remaster
+    /// 9.47.5). Off ("Simple"): the still beads only, and no drop is simulated. Classic ignores it.
+    pub car_water: bool,
+    /// REMASTER rain (#774 phase 4): Full draws the distant rain, the wet air and the splashes (rainveil.wgsl) besides the
+    /// near drops; off ("Simple"): the near drops only, no veil pass (09-remaster 9.47.2). Classic ignores it.
+    pub rain_full: bool,
     /// clear coat (Fresnel) on Reflection paint
     pub clear_coat: bool,
     /// post pass strengths in percent (post.wgsl): colour grade, vignette, film grain;
@@ -1952,7 +2532,7 @@ pub struct RemasterView {
     pub glass: GlassLevel,
     /// REMASTER ray tracing master switch (#760, 09-remaster 9.53.9): the effects below trace only while it is on. It
     /// never writes them, so they keep their state while it is off; read them through `traced_reflections` /
-    /// `traced_sun_shadows` / `traced_lamp_shadows` / `traced_fog_beams` / `traced_ao`. Not `Display::ray_tracing`,
+    /// `traced_sun_shadows` / `traced_lamp_shadows` / `traced_fog_beams` / `traced_ao` / `traced_glare`. Not `Display::ray_tracing`,
     /// which only asks the device for ray tracing
     pub rt: bool,
     /// REMASTER ray tracing (#625 phase 2, 09-remaster 9.53): gloss, metallic and pearl paint mirrors the traced scene
@@ -1982,6 +2562,16 @@ pub struct RemasterView {
     /// against the scene (rtao.wgsl) in place of the depth buffer's horizons; the blur, strength and multiply stay. Needs
     /// `Gpu::rt_available` (else the screen-space pass, the row is hidden)
     pub rt_ao: bool,
+    /// REMASTER ray tracing (#798 phase 2, 09-remaster 9.53.12): with Glass reflections on, the sun mirrored by the glass
+    /// lights the world and the scene objects facing it (shader.wgsl `rt_glare`, render.rs `RT_GLARE_FLAG`, `pack_mirrors`)
+    pub rt_glare: bool,
+    /// REMASTER ray tracing (#800 phase 2, 09-remaster 9.53.12): the sun mirrored by the generated cars' windows lights the
+    /// world and the scene objects facing them (`procgen::glass::car_mirrors`, `pack_mirrors`' car share, shader.wgsl
+    /// `rt_glare`'s car branch); independent of the Glass level
+    pub rt_car_glare: bool,
+    /// REMASTER ray tracing (#842 phase 2, 09-remaster 9.53.13): the signs and lit windows light their surroundings
+    /// (`emitters.rs`, emissive.wgsl, `Gpu::emissive_pass`); `--rt-emissive` only so far (no settings key, no menu row)
+    pub rt_emissive: bool,
     /// lit objects (cars, props) take their ambient light from the irradiance probes along the
     /// road (#83, probes.rs): darker in tunnels, tinted by the lit walls around them
     pub local_light: bool,
@@ -2027,6 +2617,11 @@ pub struct RemasterView {
     /// how thick the Enhanced / Volumetric fog is, percent (`FOG_STRENGTH`): scales the height haze's
     /// density and pulls the distance fog's start and full distance in or out (17-fog-rework.md "Fog strength")
     pub fog_strength: u32,
+    /// REMASTER Dynamic sky god rays (#836), percent of the track's own strength (the recipe's `GodRays`, `GOD_RAYS`):
+    /// 0 = none, 100 = as the track has them
+    pub god_rays: u32,
+    /// REMASTER sun beams in tunnels (#839, `SUN_BEAMS`), percent of the track's own dust (the fog file's `Dust`): 0 = none
+    pub sun_beams: u32,
 }
 
 impl Default for RemasterView {
@@ -2043,6 +2638,8 @@ impl Default for RemasterView {
             fog_tune: None,
             weather_tune: None,
             camera_drops: true,
+            car_water: true,
+            rain_full: true,
             clear_coat: true,
             grade: 0,
             vignette: 0,
@@ -2073,6 +2670,9 @@ impl Default for RemasterView {
             rt_lamp_shadows: false,
             rt_fog_beams: false,
             rt_ao: false,
+            rt_glare: false,
+            rt_car_glare: false,
+            rt_emissive: false,
             // (#760 phase 2: the values the shaders had before the sliders)
             rt_softness: 100,
             rt_refl_distance: 400,
@@ -2098,6 +2698,8 @@ impl Default for RemasterView {
             grass_range: 100,
             car_lod_distance: 100,
             fog_strength: 100,
+            god_rays: 100,
+            sun_beams: 100,
         }
     }
 }
@@ -2456,6 +3058,19 @@ impl RemasterView {
     pub fn traced_ao(&self) -> bool {
         self.rt && self.rt_ao
     }
+    /// REMASTER glass glare (#798 phase 2): needs glass drawn as glass
+    pub fn traced_glare(&self) -> bool {
+        self.rt && self.rt_glare && self.glass != GlassLevel::Off
+    }
+    /// REMASTER car window glare (#800 phase 2): wanted (`rt_car_glare` under ray tracing; the bodies must be generated,
+    /// `View::generated_cars`)
+    pub fn traced_car_glare(&self) -> bool {
+        self.rt && self.rt_car_glare
+    }
+    /// REMASTER RT emissive lights (#842 phase 2): wanted (`rt_emissive` under ray tracing)
+    pub fn traced_emissive(&self) -> bool {
+        self.rt && self.rt_emissive
+    }
     /// MSAA sample count of the full-screen views (1 = off). Drawn with the largest count the
     /// GPU supports (`msaa_samples`).
     pub fn msaa(&self) -> u32 {
@@ -2484,6 +3099,10 @@ impl RemasterView {
     pub const RT_AO_REACH: (u32, u32) = (50, 300);
     /// fog strength option range, percent (10 % steps)
     pub const FOG_STRENGTH: (u32, u32) = (20, 200);
+    /// god rays option range, percent (10 % steps, #836)
+    pub const GOD_RAYS: (u32, u32) = (0, 200);
+    /// sun beams option range, percent (10 % steps, #839)
+    pub const SUN_BEAMS: (u32, u32) = (0, 200);
     /// the grade / vignette / grain part of the post pass is in use
     pub fn post(&self) -> bool {
         self.grade + self.vignette + self.grain > 0
@@ -2494,8 +3113,9 @@ impl RemasterView {
     }
     /// `env.w` of the shader globals: 1 per-pixel light, 2 per-pixel fog, 4 clear coat,
     /// 16 smooth halos, 64 smooth flares, 256 reflective signs, 1024 Enhanced fog, 4096 texture pack (8, 32, 128, 512, 2048,
-    /// 8192, 16384, 32768 and 65536 are set per view: `LINEAR_FLAG`, `HALO_BLOOM_FLAG`, `SHADOW_FLAG`, `SPOT_FLAG`, `VOLFOG_FLAG`,
-    /// `CASCADE_FLAG`, `TRON_FLAG`, `RT_REFL_FLAG`, `RT_SHADOW_FLAG`)
+    /// 8192, 16384, 32768, 65536, 131072, 262144 and 524288 are set per view: `LINEAR_FLAG`, `HALO_BLOOM_FLAG`, `SHADOW_FLAG`,
+    /// `SPOT_FLAG`, `VOLFOG_FLAG`, `CASCADE_FLAG`, `TRON_FLAG`, `RT_REFL_FLAG`, `RT_SHADOW_FLAG`, `RT_LIGHT_FLAG`, `RT_LAMP_FLAG`,
+    /// `RT_GLARE_FLAG`)
     fn shader_flags(&self) -> f32 {
         (self.pixel_light as u32 | (self.pixel_fog as u32) << 1 | (self.clear_coat as u32) << 2 | (self.smooth_halos as u32) << 4 | (self.smooth_flares as u32) << 6 | (self.retro_signs as u32) << 8 | (self.enhanced_fog() as u32) << 10 | (self.texture_pack as u32) << 12) as f32
     }
@@ -2602,10 +3222,35 @@ pub enum DebugShade {
     RtDist,
     /// REMASTER ray tracing: a colour per traced instance (world, fill, cars, scene objects), shaded by the hit normal
     RtInst,
+    /// REMASTER sun mask (#761, rt.wgsl `rt_sun_mask_debug`): whether the main pass's fragment finds its texel in the sun
+    /// mask's prepass: the class where its own texel matches (world grey-blue, scenery green, car parts blue, shaded by the
+    /// normal), orange where only a neighbour does, magenta where none does (the fallback pixels), grey without the prepass
+    SunMask,
+    /// REMASTER sun mask (#761 phase 2, rt.wgsl `rt_sun_vis_debug`): the filtered sun visibility at the fragment's texel,
+    /// grey (black = shade), magenta where no texel matches (the single-ray fallback), dark blue without the mask
+    SunVis,
+    /// REMASTER sun mask: as `SunVis` with the filter off, the trace's one ray per pixel as it is
+    SunVisRaw,
+    /// REMASTER sun mask (#761 phase 3): as `SunVis`, the filter's radius in place of the visibility (black = a tile all
+    /// lit or all shaded, skipped; grey to white = 2 to `SUN_BLUR_MAX` pixels)
+    SunBlur,
+    /// REMASTER distant rain (#774 phase 2, rainveil.wgsl `fs_rainveil`): the rain shells alone over black, each in its own
+    /// colour (red the nearest, then yellow, green, cyan, violet), where the scene's depth and the shelter leave them;
+    /// black in a dry race
+    RainVeil,
+    /// REMASTER rain shelter (#775, rainveil.wgsl `fs_rainveil`): what the rain's shelter test (`rain_open`) reads at each
+    /// scene point, red = covered to green = open, blue = outside the probe bricks (read as open); black in a dry race
+    RainOpen,
+    /// REMASTER glass glare (#798 phase 2, shader.wgsl `rt_glare`): the sun the glass throws, alone, over the dimmed lighting;
+    /// traces the glare without `RemasterView::rt_glare` (glass on, a GPU that traces); dimmed lighting alone without mirrors
+    RtGlare,
+    /// REMASTER RT emissive lights (#842 phase 2, shader.wgsl case 28): the signs' and lit windows' light alone over the
+    /// dimmed lighting; runs the emissive pass without `RemasterView::rt_emissive` (a GPU that traces)
+    RtEmissive,
 }
 
 impl DebugShade {
-    pub const ALL: [DebugShade; 21] = [
+    pub const ALL: [DebugShade; 29] = [
         DebugShade::Off,
         DebugShade::Normals,
         DebugShade::UvChecker,
@@ -2627,9 +3272,17 @@ impl DebugShade {
         DebugShade::RtMatch,
         DebugShade::RtDist,
         DebugShade::RtInst,
+        DebugShade::SunMask,
+        DebugShade::SunVis,
+        DebugShade::SunVisRaw,
+        DebugShade::SunBlur,
+        DebugShade::RainVeil,
+        DebugShade::RainOpen,
+        DebugShade::RtGlare,
+        DebugShade::RtEmissive,
     ];
     pub fn name(self) -> &'static str {
-        ["off", "normals", "uv", "texture", "lighting", "depth", "lampshadow", "shares", "sunshare", "lampshare", "smooth", "tint", "pools", "night", "cascades", "gate", "lift", "unshaded", "rt-match", "rt-dist", "rt-inst"][self as usize]
+        ["off", "normals", "uv", "texture", "lighting", "depth", "lampshadow", "shares", "sunshare", "lampshare", "smooth", "tint", "pools", "night", "cascades", "gate", "lift", "unshaded", "rt-match", "rt-dist", "rt-inst", "sun-mask", "sun-vis", "sun-vis-raw", "sun-blur", "rain-veil", "rain-open", "rt-glare", "rt-emissive"][self as usize]
     }
     pub fn parse(s: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|m| m.name() == s)
@@ -2639,7 +3292,11 @@ impl DebugShade {
     }
     /// REMASTER ray tracing (#625): a view that traces (the main pass then draws its meshes with the RT pipelines)
     pub fn is_rt(self) -> bool {
-        matches!(self, DebugShade::RtMatch | DebugShade::RtDist | DebugShade::RtInst)
+        matches!(self, DebugShade::RtMatch | DebugShade::RtDist | DebugShade::RtInst | DebugShade::RtGlare | DebugShade::RtEmissive) || self.is_sun_mask()
+    }
+    /// REMASTER sun mask (#761): a view that shows it (the prepass and its trace run then, TAA or not)
+    pub fn is_sun_mask(self) -> bool {
+        matches!(self, DebugShade::SunMask | DebugShade::SunVis | DebugShade::SunVisRaw | DebugShade::SunBlur)
     }
 }
 
@@ -2655,6 +3312,8 @@ pub struct DebugView {
     pub hide_blades: bool,
     /// REMASTER: no sun shafts in the volumetric fog (the fog shadow map is not drawn)
     pub hide_shafts: bool,
+    /// REMASTER: no sun beams under cover (#839, the sunbeam pass is not drawn)
+    pub hide_sunbeams: bool,
     /// REMASTER rain (#201 phase 2): the wet road left out (the race still drives wet)
     pub hide_wet: bool,
     /// REMASTER rain (#201 phase 3): the rain streaks left out (the road's ripples are part of `hide_wet`)
@@ -2706,7 +3365,7 @@ impl View {
         let mut v = *self;
         (v.fog, v.shadows, v.halos, v.lens_flares, v.motion_blur, v.smoke, v.sparks, v.show_line) = (false, false, false, false, false, false, false, false);
         (v.remaster.ssao, v.remaster.bloom, v.remaster.vignette, v.remaster.grain) = (0, 0, 0, 0);
-        v.debug.hide_shafts = true;
+        (v.debug.hide_shafts, v.debug.hide_sunbeams) = (true, true);
         v
     }
     /// REMASTER: Enhanced car paint is in use
@@ -2892,8 +3551,9 @@ enum Pass {
     /// CHEAT tribute to tron, REMASTER Neon grid (#320): the cars' light walls (`vs_skid` / `fs_light_wall`), additive,
     /// depth tested, not written, both faces
     LightWall,
-    /// DEBUG: lines drawn over everything (no depth test or write; motorview gizmos)
-    Xray,
+    /// DEBUG motorview gizmos (#792): unlit, no fog, the vertex colour as is (`vs_flat` / `fs_gizmo`). `true` = drawn over
+    /// everything (no depth test or write: x-ray lines and solids), `false` = lines depth tested
+    Gizmo(bool),
     /// REMASTER procedural water surface: alpha-blended, depth tested, not written
     Water,
     /// REMASTER rain (#201 phase 2): the wet road (`vs_remaster` / wet.wgsl `fs_wet`, the water's module and group 3), over
@@ -2910,6 +3570,9 @@ enum Pass {
     GlassSee,
     /// REMASTER see-through glass (#694 phase 2, shader.wgsl `fs_glass_depth`): those texels' depth, no colour target
     GlassDepth,
+    /// REMASTER sun mask (#761 phase 1, shader.wgsl `fs_sun_pre`): the main view's opaque meshes with the main pass's vertex
+    /// stages, culled and tested as `Mesh(false)`, single sample into `SUN_PRE`
+    SunPre,
     /// REMASTER grass shells (grass.wgsl): opaque, depth tested and written, both faces, alpha
     /// to coverage with MSAA
     Grass,
@@ -3193,27 +3856,19 @@ fn mode1_flare_halo(k: ClassicHalo) -> HaloInst {
 /// distance away, from a little under the horizon up to `LIGHTNING_BOLT_TOP` degrees over it; the bolt's main channel and
 /// branches are drawn on it. Every channel is one mitred ribbon, so the bends leave no gaps and the additive blend no beads.
 /// A forced strike (`--lightning`) stands straight ahead of the camera.
+/// #810: before the stroke only the leader is drawn, the channels down to its front (`Flash::leader`, `Bolt::front` / `Bolt::cut`); the
+/// width takes `Flash::width` (wider at contact); the soft glow is a second, wider ribbon along a simplified channel.
 fn bolt_quads(out: &mut Vec<Vertex>, fl: &crate::lightning::Flash, cam: &Camera, far: f32) {
-    use crate::lightning::{Bolt, LIGHTNING_BOLT_GAIN, LIGHTNING_BOLT_R, LIGHTNING_BOLT_TOP, LIGHTNING_BOLT_WIDTH};
+    use crate::lightning::{Bolt, LIGHTNING_BOLT_GAIN, LIGHTNING_BOLT_WIDTH};
     let bolt = Bolt::new(fl.strike.seed);
-    let az = if fl.strike.forced { cam.yaw } else { fl.strike.az };
-    let r = (far * LIGHTNING_BOLT_R.get()).clamp(100.0, 6000.0);
-    let (dir, across) = (Vec3::new(az.sin(), 0.0, -az.cos()), Vec3::new(az.cos(), 0.0, az.sin()));
-    let y0 = cam.pos.y - 0.04 * r;
-    let h = cam.pos.y + r * LIGHTNING_BOLT_TOP.get().to_radians().tan() - y0;
-    let foot = Vec3::new(cam.pos.x, 0.0, cam.pos.z) + dir * r;
-    let world = |p: [f32; 2]| foot + across * (p[0] * h) + Vec3::Y * (y0 + p[1] * h);
-    let width = LIGHTNING_BOLT_WIDTH.get() * r / 1000.0;
+    let sheet = BoltSheet::new(fl, cam, far);
+    let (dir, r) = (sheet.dir, sheet.r);
+    let world = |p: [f32; 2]| sheet.world(p);
+    let width = LIGHTNING_BOLT_WIDTH.get() * r / 1000.0 * fl.width;
     let tint = Vec3::new(0.85, 0.9, 1.0) * (LIGHTNING_BOLT_GAIN.get() * fl.bolt);
-    for path in &bolt.paths {
-        let pts: Vec<Vec3> = path.pts.iter().map(|&p| world(p)).collect();
-        if pts.len() < 2 {
-            continue;
-        }
-        // the quad reaches three core widths to each side, the profile (BOLT_CORE) is in the shader
-        let hw = 3.0 * width * path.width;
-        let col = tint * path.intensity;
-        let color = [col.x, col.y, col.z, 5.0];
+    let front = Bolt::front(&bolt.paths[0].pts, fl.leader);
+    // one mitred ribbon along `pts`, `hw` to each side, `kind` in uv.x (0 the core, 1 the glow: the shader's profile)
+    let mut ribbon = |pts: &[Vec3], hw: f32, color: [f32; 4], kind: f32| {
         // the in-sheet normal of every segment, and per point the mitre of its two (capped at twice the width)
         let seg: Vec<Vec3> = pts.windows(2).map(|w| dir.cross(w[1] - w[0]).normalize_or_zero()).collect();
         let side = |k: usize, sgn: f32| {
@@ -3221,14 +3876,80 @@ fn bolt_quads(out: &mut Vec<Vertex>, fl: &crate::lightning::Flash, cam: &Camera,
             let m = (a + b).normalize_or(b);
             let scale = 1.0 / m.dot(b).max(0.5);
             let p = pts[k] + m * (hw * scale * sgn);
-            Vertex { pos: p.into(), uv: [0.0, (sgn + 1.0) * 0.5], color, layer: 0.0, normal: [0.0; 3], env: 0.0 }
+            Vertex { pos: p.into(), uv: [kind, (sgn + 1.0) * 0.5], color, layer: 0.0, normal: [0.0; 3], env: 0.0 }
         };
         for k in 0..pts.len() - 1 {
             let (l0, r0, l1, r1) = (side(k, -1.0), side(k, 1.0), side(k + 1, -1.0), side(k + 1, 1.0));
             out.extend([l0, r0, r1, l0, r1, l1]);
         }
+    };
+    for path in &bolt.paths {
+        let pts: Vec<Vec3> = Bolt::cut(&path.pts, front).into_iter().map(world).collect();
+        if pts.len() < 2 {
+            continue;
+        }
+        let col = tint * path.intensity;
+        let color = [col.x, col.y, col.z, 5.0];
+        // the core: three core widths to each side along the jagged channel
+        ribbon(&pts, 3.0 * width * path.width, color, 0.0);
+        // #810 the glow: BOLT_GLOW_REACH core widths to each side along every BOLT_GLOW_STEP-th point (a wide ribbon on
+        // the jagged channel folds over at its sharp bends, and the folds add up into star spikes)
+        let mut smooth: Vec<Vec3> = pts.iter().step_by(BOLT_GLOW_STEP).copied().collect();
+        if !(pts.len() - 1).is_multiple_of(BOLT_GLOW_STEP) {
+            smooth.push(pts[pts.len() - 1]);
+        }
+        ribbon(&smooth, BOLT_GLOW_REACH * width * path.width, color, 1.0);
     }
 }
+
+/// REMASTER rain lightning: the flat sheet a strike's bolt is drawn on (`bolt_quads`) and its cloud glow aimed at
+/// (`storm_glow`, #810 phase 2): at the strike's bearing (a forced strike straight ahead) `LIGHTNING_BOLT_R` of the view
+/// distance away, from a little under the camera's height up to `LIGHTNING_BOLT_TOP` degrees over the horizon.
+struct BoltSheet {
+    foot: Vec3,
+    /// the horizontal direction from the camera to the sheet, and the sheet's own across
+    dir: Vec3,
+    across: Vec3,
+    /// the sheet's distance, its bottom (world y) and height (m)
+    r: f32,
+    y0: f32,
+    h: f32,
+}
+
+impl BoltSheet {
+    fn new(fl: &crate::lightning::Flash, cam: &Camera, far: f32) -> BoltSheet {
+        use crate::lightning::{LIGHTNING_BOLT_R, LIGHTNING_BOLT_TOP};
+        let az = if fl.strike.forced { cam.yaw } else { fl.strike.az };
+        let r = (far * LIGHTNING_BOLT_R.get()).clamp(100.0, 6000.0);
+        let (dir, across) = (Vec3::new(az.sin(), 0.0, -az.cos()), Vec3::new(az.cos(), 0.0, az.sin()));
+        let y0 = cam.pos.y - 0.04 * r;
+        let h = cam.pos.y + r * LIGHTNING_BOLT_TOP.get().to_radians().tan() - y0;
+        BoltSheet { foot: Vec3::new(cam.pos.x, 0.0, cam.pos.z) + dir * r, dir, across, r, y0, h }
+    }
+
+    /// A point of the bolt's frame (x across, y up, in heights of the sheet) in the world.
+    fn world(&self, p: [f32; 2]) -> Vec3 {
+        self.foot + self.across * (p[0] * self.h) + Vec3::Y * (self.y0 + p[1] * self.h)
+    }
+}
+
+/// REMASTER rain lightning (#810 phase 2) [design choice, ideas after Shadertoy WscyWB, no code taken]: `Globals::storm_glow`
+/// of a flash: the direction from the camera to where the bolt leaves the cloud (`Bolt::top`) plus sheet lightning's
+/// wander, and the glow's strength (`Flash::glow` × `LIGHTNING_GLOW`; 0 = off).
+fn storm_glow(fl: &crate::lightning::Flash, cam: &Camera, far: f32) -> [f32; 4] {
+    let w = fl.glow * crate::lightning::LIGHTNING_GLOW.get();
+    if w <= 0.0 {
+        return [0.0; 4];
+    }
+    let top = crate::lightning::Bolt::top(fl.strike.seed);
+    let d = (BoltSheet::new(fl, cam, far).world([top[0] + fl.wander[0], top[1] + fl.wander[1]]) - cam.pos).normalize_or(Vec3::Y);
+    [d.x, d.y, d.z, w]
+}
+
+/// #810: the bolt's glow ribbon takes every this many points of a channel (`bolt_quads`).
+const BOLT_GLOW_STEP: usize = 4;
+/// #810: how many core widths the bolt's glow ribbon reaches to each side (the falloff is the shader's `BOLT_GLOW_*`).
+const BOLT_GLOW_REACH: f32 = 8.0;
 
 /// Halo quads (0x4354fc), world/view space: centred on the segment midpoint, stretched
 /// along the segment as seen from the camera (half-length 1.5 * L + base, half-width
@@ -4007,7 +4728,7 @@ fn car_levels(list: &[(usize, Mat4)], cam: &Camera, detail: CarDetail, width: f3
 }
 
 #[allow(clippy::too_many_arguments)]
-fn dynamic_lights(g: &mut Globals, s: &GpuScene, f: &Frame, eye: Vec3, far: f32, generated: bool, t: &CarLightTune, head: &SpotAlloc) {
+fn dynamic_lights(g: &mut Globals, s: &GpuScene, f: &Frame, eye: Vec3, far: f32, generated: bool, t: &CarLightTune, head: &SpotAlloc, car_lit: f32) {
     // (distance, position, range, rgb)
     let mut points: Vec<(f32, Vec3, f32, Vec3)> = Vec::new();
     for (i, &(mesh, m)) in f.props.iter().enumerate() {
@@ -4022,7 +4743,8 @@ fn dynamic_lights(g: &mut Globals, s: &GpuScene, f: &Frame, eye: Vec3, far: f32,
     // (distance, position, range, rgb, kind, beam axis, up, shadow layer, owner)
     type Spot = (f32, Vec3, f32, Vec3, f32, Vec3, Vec3, f32, f32);
     let mut spots: Vec<Spot> = Vec::new();
-    let night = s.night.amount;
+    // (#778: the cars' lights burn in the rain too, `car_lit`; the street lamps keep the night's amount)
+    let night = car_lit;
     if night > 0.0 {
         for &(mesh, m) in f.cars.iter().take(MAX_CARS).chain(f.light_cars) {
             let Some(halos) = s.halos(mesh, generated).filter(|h| !h.is_empty()) else { continue };
@@ -4283,8 +5005,10 @@ fn headlight_source(s: &GpuScene, mesh: usize, m: &Mat4, generated: bool) -> Opt
 /// The cars whose headlights deserve a shadow map this frame (at most `HEAD_LAYERS`, best first,
 /// as slots): near the camera and with another car body (`bodies`: slot, centre) in the map's
 /// frustum within `head_reach`. A car that already holds a layer in `held` scores more.
-fn head_select(sources: &[HeadSrc], bodies: &[(usize, Vec3)], held: &SpotAlloc, cam: Vec3, t: &LampLightTune) -> Vec<usize> {
-    let (tx, ty) = (t.head_fov_x.to_radians().tan(), t.head_fov_y.to_radians().tan());
+/// REMASTER (#814) [design choice]: with `world` (the maps take the world as a caster, `head_world`) every car near the camera
+/// qualifies, the world can stop any beam: the nearest win, as the traced path's `RT_HEAD_WORLD_N`.
+fn head_select(sources: &[HeadSrc], bodies: &[(usize, Vec3)], held: &SpotAlloc, cam: Vec3, t: &LampLightTune, world: bool) -> Vec<usize> {
+    let (tx, ty) = head_fov(t);
     let mut best: Vec<(f32, usize)> = Vec::new();
     for s in sources {
         let dist = s.pos.distance(cam);
@@ -4293,7 +5017,7 @@ fn head_select(sources: &[HeadSrc], bodies: &[(usize, Vec3)], held: &SpotAlloc, 
         }
         let right = s.fwd.cross(s.up);
         // a body is a point here: widen the frustum by its half size (~2 m)
-        let hit = bodies.iter().any(|&(k, c)| {
+        let hit = world || bodies.iter().any(|&(k, c)| {
             let d = c - s.pos;
             let z = d.dot(s.fwd);
             k != s.key && z > 0.5 && z < t.head_reach && (d.dot(right) / z).abs() < tx + 2.0 / z && (d.dot(s.up) / z).abs() < ty + 2.0 / z
@@ -4339,7 +5063,7 @@ fn lamp_shadow_view(pos: Vec3, dir: Vec3, outer_deg: f32) -> (Mat4, [f32; 4]) {
 /// A car's headlight shadow view: along the beam, `head_fov_x` by `head_fov_y`, and its window.
 fn head_shadow_view(s: &HeadSrc, t: &LampLightTune) -> (Mat4, [f32; 4]) {
     let view = glam::camera::rh::view::look_to_mat4(s.pos, s.fwd, s.up);
-    let (tx, ty) = (t.head_fov_x.to_radians().tan(), t.head_fov_y.to_radians().tan());
+    let (tx, ty) = head_fov(t);
     (view, [-tx, tx, -ty, ty])
 }
 
@@ -4393,7 +5117,8 @@ fn sprite_quads(sprites: &[Sprite], cam: &Camera, remaster: bool, tan_x: f32) ->
     let up = right.cross(cam.forward());
     let (mut add, mut smoke, mut sparks) = (Vec::new(), Vec::new(), Vec::new());
     // (REMASTER rain: the spray drops are streaks of their own, `drop_quads`)
-    let mut order: Vec<&Sprite> = sprites.iter().filter(|s| s.drop.is_none()).collect();
+    // (#767 phase 3: and the tyres' water sheets strips, `sheet_quads`)
+    let mut order: Vec<&Sprite> = sprites.iter().filter(|s| s.drop.is_none() && s.sheet.is_none()).collect();
     order.sort_by(|a, b| b.pos.distance_squared(cam.pos).total_cmp(&a.pos.distance_squared(cam.pos)));
     for s in order {
         if let Some(jet) = s.jet {
@@ -4420,8 +5145,6 @@ fn sprite_quads(sprites: &[Sprite], cam: &Camera, remaster: bool, tan_x: f32) ->
             None => (right, up),
         };
         let lit = s.lit && remaster;
-        // (REMASTER rain: y marks the wheels' spray, soft.wgsl lights it with the lamps and car lights)
-        let normal = if lit { [s.ground, if s.spray { 1.0 } else { 0.0 }, 0.0] } else { [0.0; 3] };
         // CLASSIC particles (0x43b398): the half size is capped at half the screen's half width, a
         // spark's quad runs from the point to one side, and every vertex moves `pull` metres nearer
         // along its eye ray (screen position kept, so the puff doesn't sink into the road)
@@ -4430,6 +5153,26 @@ fn sprite_quads(sprites: &[Sprite], cam: &Camera, remaster: bool, tan_x: f32) ->
         if s.pull > 0.0 {
             let cap = 0.5 * (s.pos - cam.pos).dot(fwd).max(NEAR) * tan_x;
             half = half.map(|h| h.min(cap));
+        }
+        let mut color = s.color;
+        // (REMASTER rain: y marks the wheels' spray, soft.wgsl lights it with the lamps and car lights)
+        let mut normal = if lit { [s.ground, if s.spray { 1.0 } else { 0.0 }, 0.0] } else { [0.0; 3] };
+        if let Some(phase) = s.mist.filter(|_| lit) {
+            // REMASTER rain (#767 phase 2) the mist's overdraw guard: it fades out near the lens (the followed car's plume
+            // runs through a chase camera) and a puff takes at most `MIST_SCREEN_MAX` of the screen's half width, keeping
+            // its shape. The vertex normal carries what shader.wgsl `mist_density` draws it from: y = 1 (the spray's mark)
+            // + its noise phase, z = its half width (m), so the wisps keep their size in the world while the puff grows
+            let (near_min, near_full) = (MIST_NEAR_MIN.get(), MIST_NEAR_FULL.get().max(MIST_NEAR_MIN.get() + 1e-3));
+            let t = (((s.pos - cam.pos).length() - near_min) / (near_full - near_min)).clamp(0.0, 1.0);
+            color[3] *= t * t * (3.0 - 2.0 * t);
+            // (under 1 / 255 at its core it shows nothing: shader.wgsl `MIST_CUT`; the old, largest puffs go first)
+            if color[3] < 0.004 {
+                continue;
+            }
+            let cap = MIST_SCREEN_MAX.get() * (s.pos - cam.pos).dot(fwd).max(NEAR) * tan_x;
+            let k = (cap / half[0].max(1e-6)).min(1.0);
+            normal = [s.ground, 1.0 + phase, half[0]];
+            half = half.map(|h| h * k);
         }
         let pull = |p: Vec3| {
             let z = (p - cam.pos).dot(fwd);
@@ -4440,7 +5183,7 @@ fn sprite_quads(sprites: &[Sprite], cam: &Camera, remaster: bool, tan_x: f32) ->
             }
         };
         let centre = s.pos + ax * half[0] * s.side;
-        let v = |a: f32, b: f32, uv: [f32; 2]| Vertex { pos: pull(centre + ax * half[0] * a + ay * half[1] * b).into(), uv, color: s.color, layer: s.layer, normal, env: 0.0 };
+        let v = |a: f32, b: f32, uv: [f32; 2]| Vertex { pos: pull(centre + ax * half[0] * a + ay * half[1] * b).into(), uv, color, layer: s.layer, normal, env: 0.0 };
         let (q0, q1, q2, q3) = (v(-1.0, -1.0, [u0, 1.0]), v(1.0, -1.0, [u1, 1.0]), v(1.0, 1.0, [u1, 0.0]), v(-1.0, 1.0, [u0, 0.0]));
         let spark = s.streak.is_some() && remaster;
         let dst = if lit { &mut smoke } else if spark { &mut sparks } else { &mut add };
@@ -4477,45 +5220,133 @@ const JET_GLOW: f32 = 1.6;
 /// (`SPRAY_SHUTTER`, no longer than the drop's age, so no streak reaches in front of the tyre), relative to the camera
 /// moving at `cam_vel` (view space), as rain.wgsl `vs_rain` draws the rain: at least SPRAY_MIN_PX wide (`px_m` = pixels
 /// per metre at 1 m; a thinner streak fades instead), a long one spread thinner, faded near the lens, none past
-/// SPRAY_CULL. Two triangles each, uv = (across -1..1, head 0 .. tail 1), alpha = the streak's opacity (spray.wgsl
-/// `fs_spray`). #735: the track's rain look scales the opacity by `alpha` (never above 1) and the colour factor
+/// SPRAY_CULL; #767 phase 5: no longer than `SPRAY_STREAK_MAX` widths, none fainter than `SPRAY_ALPHA_CULL`. Two triangles each, uv = (across in the streak's half
+/// widths, -`DROP_CLUSTER_HALF` .. `DROP_CLUSTER_HALF`, head 0 .. tail 1; #767: -cap .. 0 the round head beyond the drop, cap in
+/// `layer`), `env` its cluster (`drop_env`), alpha = the streak's opacity (spray.wgsl `fs_spray`). #735: the track's rain look scales the opacity by `alpha` (never above 1) and the colour factor
 /// (`DROP_R/G/B`, #734) by `bright` (`WeatherLook::spray_alpha`, `spray_bright`; 1 = as thrown), here so the F11 override acts
 /// on the drops already in the air; the factor is the vertex normal.
 fn drop_quads(sprites: &[Sprite], cam: &Camera, cam_vel: Vec3, px_m: f32, alpha: f32, bright: f32) -> Vec<Vertex> {
     let shutter = SPRAY_SHUTTER.get().max(0.0);
+    let (streak_max, alpha_cull) = (SPRAY_STREAK_MAX.get().max(1.0), SPRAY_ALPHA_CULL.get().max(1e-4));
     let (min_px, ref_len, long_min, cull) = (SPRAY_MIN_PX.get(), SPRAY_REF_LEN.get().max(0.01), SPRAY_LONG_MIN.get().clamp(0.0, 1.0), SPRAY_CULL.get());
     let (near_min, near_full) = (SPRAY_NEAR_MIN.get(), SPRAY_NEAR_FULL.get().max(SPRAY_NEAR_MIN.get() + 1e-3));
     let up = cam.right().cross(cam.forward());
     let mut out = Vec::new();
     for s in sprites {
-        let (Some(age), Some(vel)) = (s.drop, s.streak) else { continue };
+        let (Some(drop), Some(vel)) = (s.drop, s.streak) else { continue };
         let to_cam = cam.pos - s.pos;
         let dist = to_cam.length();
         if !(1e-3..cull).contains(&dist) {
             continue;
         }
         let width = s.half[0].max(if px_m > 0.0 { min_px * dist / px_m } else { 0.0 });
-        let mut seg = (vel - cam_vel) * shutter.min(age.max(0.0));
+        let mut seg = (vel - cam_vel) * shutter.min(drop.age.max(0.0));
         let len = seg.length();
-        // a streak shorter than its width is a round dot
+        // a streak shorter than its width is a round dot; #767 phase 5: one longer than `SPRAY_STREAK_MAX` widths is cut
+        // there (a teardrop, its opacity that of the cut length)
         if len < width {
             seg = seg.try_normalize().unwrap_or(up) * width;
+        } else if len > width * streak_max {
+            seg *= width * streak_max / len;
         }
-        let side = seg.cross(to_cam).try_normalize().unwrap_or(cam.right()) * (width * 0.5);
+        // #767 phase 5: the quad is `DROP_CLUSTER_HALF` times the streak's width either side, room for the cluster of
+        // droplets spray.wgsl `fs_spray` draws in it (uv.x in the drop's half widths)
+        let side = seg.cross(to_cam).try_normalize().unwrap_or(cam.right()) * (width * 0.5 * DROP_CLUSTER_HALF);
         let thin = (s.half[0] / width).clamp(0.0, 1.0);
-        let longer = (ref_len / len.max(width)).clamp(long_min, 1.0);
+        let longer = (ref_len / seg.length().max(width)).clamp(long_min, 1.0);
         let t = ((dist - near_min) / (near_full - near_min)).clamp(0.0, 1.0);
         let a = (s.color[3] * thin * longer * t * t * (3.0 - 2.0 * t) * alpha).min(1.0);
-        if a < 1e-4 {
+        if a < alpha_cull {
             continue;
         }
         let tail = s.pos - seg;
+        // #767: a round head, half the width beyond the drop (uv.y -cap .. 0), `cap` = that over the streak's length, sent in
+        // `layer` (the main view's globals swap no wheel layer, `NO_WHEEL_TEX`, so it arrives as sent; spray.wgsl `fs_spray`)
+        let cap = (width * 0.5 / seg.length().max(1e-6)).min(1.0);
+        let head = s.pos + seg * cap;
         // the colour factor rides in `normal` (as `sprite_quads` carries the lit smoke's flags): the vertex stage limits the vertex
         // colour to 1 and multiplies it by the user's Brightness, neither of which a factor above 1 can pass (spray.wgsl `fs_spray`)
         let factor = [s.color[0] * bright, s.color[1] * bright, s.color[2] * bright];
-        let v = |p: Vec3, uv: [f32; 2]| Vertex { pos: p.into(), uv, color: [1.0, 1.0, 1.0, a], layer: 0.0, normal: factor, env: 0.0 };
-        let (h0, h1, t0, t1) = (v(s.pos - side, [-1.0, 0.0]), v(s.pos + side, [1.0, 0.0]), v(tail - side, [-1.0, 1.0]), v(tail + side, [1.0, 1.0]));
+        // #767 phase 5: the cluster's pattern number and how far it has spread, in `env` (spray.wgsl `vs_spray` passes it on)
+        let env = drop_env(drop.seed, drop.spent);
+        let v = |p: Vec3, uv: [f32; 2]| Vertex { pos: p.into(), uv, color: [1.0, 1.0, 1.0, a], layer: cap, normal: factor, env };
+        let k = DROP_CLUSTER_HALF;
+        let (h0, h1, t0, t1) = (v(head - side, [-k, -cap]), v(head + side, [k, -cap]), v(tail - side, [-k, 1.0]), v(tail + side, [k, 1.0]));
         out.extend([h0, h1, t1, h0, t1, t0]);
+    }
+    out
+}
+
+/// REMASTER rain (#767 phase 5): a drop's quad reaches this many of its streak's half widths either side, room for the
+/// cluster of droplets spray.wgsl `fs_spray` draws in it (its `SPRAY_CLUSTER_HALF`, the same number) [design choice].
+const DROP_CLUSTER_HALF: f32 = 10.0;
+
+/// REMASTER rain (#767 phase 5): a drop's cluster pattern (`seed` 0..1, 1024 patterns) and its spread (`spent`, the age over
+/// the life, 0..1) as one number: the whole part the pattern, the fraction 0.9 x the spread (spray.wgsl `fs_spray` reads it
+/// back; the gap to the next whole number keeps the interpolated value from rounding into it).
+fn drop_env(seed: f32, spent: f32) -> f32 {
+    (seed.clamp(0.0, 1.0) * 1023.0).floor() + 0.9 * spent.clamp(0.0, 1.0)
+}
+
+/// REMASTER rain (#767 phase 3): the rows along and the columns across one strip of a tyre's water sheet (`sheet_quads`).
+const SHEET_ROWS: usize = 8;
+const SHEET_COLS: usize = 4;
+/// REMASTER rain (#767 phase 3): a strip of the water sheet seen at less than `SHEET_EDGE_MIN` (the cosine between its
+/// normal and the eye ray) is not drawn, from `SHEET_EDGE_FULL` it is whole: an edge-on strip fades out instead of
+/// showing as a hard line (the other strip of the pair faces the eye then). Only the last 5 degrees: a camera behind
+/// and above a car looks along its sheets (the water rises as it falls behind), and they must still show [design choice].
+const SHEET_EDGE_MIN: f32 = 0.01;
+const SHEET_EDGE_FULL: f32 = 0.08;
+
+/// REMASTER rain (#767 phase 3): the tyres' water sheets (`Sprite::sheet`, fx.rs `SheetSprite`): each strip as a grid of
+/// `SHEET_ROWS` x `SHEET_COLS` cells over `SheetSprite::point`, through `vs_remaster` into spray.wgsl `fs_sheet`. uv =
+/// (across -1..1, along 0 at the tread .. 1), `layer` = where the streaks are along the flow (m, scrolling with the
+/// water; the main view swaps no wheel layer, so it arrives as sent), the vertex normal = the colour factor x `bright`
+/// and alpha = the strip's opacity x `alpha` (the track's rain look, as `drop_quads`), faded towards the strip's end
+/// (`SheetSprite::tail`), where the strip is seen edge-on (`SHEET_EDGE_*`) and near the lens (`SPRAY_NEAR_*`); none past
+/// `SPRAY_CULL`.
+fn sheet_quads(sprites: &[Sprite], cam: &Camera, alpha: f32, bright: f32) -> Vec<Vertex> {
+    let cull = SPRAY_CULL.get();
+    let (near_min, near_full) = (SPRAY_NEAR_MIN.get(), SPRAY_NEAR_FULL.get().max(SPRAY_NEAR_MIN.get() + 1e-3));
+    let step = |lo: f32, hi: f32, x: f32| {
+        let t = ((x - lo) / (hi - lo)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    let mut out = Vec::new();
+    for s in sprites {
+        let (Some(sh), Some(vel)) = (s.sheet, s.streak) else { continue };
+        if s.pos.distance(cam.pos) >= cull || s.color[3] * alpha < 1e-4 {
+            continue;
+        }
+        let factor = [s.color[0] * bright, s.color[1] * bright, s.color[2] * bright];
+        let at = |c: usize, r: usize| (c as f32 / SHEET_COLS as f32 * 2.0 - 1.0, r as f32 / SHEET_ROWS as f32);
+        let point = |c: usize, r: usize| {
+            let (x, u) = at(c, r);
+            sh.point(s.pos, vel, s.ground, x, u)
+        };
+        let mut grid = [[None; SHEET_COLS + 1]; SHEET_ROWS + 1];
+        for (r, row) in grid.iter_mut().enumerate() {
+            for (c, v) in row.iter_mut().enumerate() {
+                let (x, u) = at(c, r);
+                let p = point(c, r);
+                // the strip's normal here, from its neighbours in the grid
+                let across = point((c + 1).min(SHEET_COLS), r) - point(c.saturating_sub(1), r);
+                let along = point(c, (r + 1).min(SHEET_ROWS)) - point(c, r.saturating_sub(1));
+                let to_cam = cam.pos - p;
+                let dist = to_cam.length();
+                let facing = across.cross(along).try_normalize().map_or(0.0, |n| (n.dot(to_cam) / dist.max(1e-6)).abs());
+                // (the fade towards the strip's end is here, per row: `SheetSprite::tail`)
+                let a = (s.color[3] * alpha * step(SHEET_EDGE_MIN, SHEET_EDGE_FULL, facing) * step(near_min, near_full, dist)).min(1.0) * (1.0 - u).powf(sh.tail);
+                *v = Some(Vertex { pos: p.into(), uv: [x, u], color: [1.0, 1.0, 1.0, a], layer: sh.run - u * sh.len, normal: factor, env: 0.0 });
+            }
+        }
+        for r in 0..SHEET_ROWS {
+            for c in 0..SHEET_COLS {
+                if let (Some(a), Some(b), Some(d), Some(e)) = (grid[r][c], grid[r][c + 1], grid[r + 1][c], grid[r + 1][c + 1]) {
+                    out.extend([a, b, e, a, e, d]);
+                }
+            }
+        }
     }
     out
 }
@@ -4673,6 +5504,27 @@ motor_tune::tunable! {
     /// area: Graphics/Rain
     FILM_SHIFT: f32 = 12.0;
 }
+// REMASTER rain (#744 phase 2): the water map's window round the camera [design choice]
+motor_tune::tunable! {
+    /// Remaster rain: the water map's window (puddles and streams, 256 m a side) is centred this far ahead of the camera
+    /// (along its view, flat).
+    /// range: 0..120
+    /// unit: m
+    /// area: Graphics/Rain
+    ROADWATER_AHEAD: f32 = 64.0;
+    /// Remaster rain: the water map's window follows the camera once its centre is this far from where it should be
+    /// (rebuilt on the CPU, about a millisecond).
+    /// range: 4..120
+    /// unit: m
+    /// area: Graphics/Rain
+    ROADWATER_SHIFT: f32 = 48.0;
+    /// Remaster rain: the water map's window is rebuilt when the camera's height changes by this much: each column takes
+    /// the road layer nearest the camera (a deck or the road under it).
+    /// range: 0.5..20
+    /// unit: m
+    /// area: Graphics/Rain
+    ROADWATER_RISE: f32 = 3.0;
+}
 /// REMASTER rain: the tyre-film window's texels a side (R8, 4 MB) and their size (m): 102 m round the camera (#201 phase 4c:
 /// 5 cm texels, a track of 0.4 m is 8 texels wide)
 const FILM_SIZE: u32 = 2048;
@@ -4769,7 +5621,10 @@ pub struct Frame<'a> {
     pub film: &'a [TrailStamp],
     /// REMASTER rain (#201 phases 5, 5b): per racer (indexed like `car_brake`) its paint's wetness and its mud (0..1), how far
     /// its water beads have run back (cells) and how fast (m/s) (`Session::grime`); empty = clean, dry cars
-    pub car_grime: &'a [[f32; 4]],
+    pub car_grime: &'a [crate::grime::CarGrime],
+    /// REMASTER rain (#770 phase 4): the cars that carry running drops and their atlases (`Session::water`); the changed
+    /// rows are uploaded by `Gpu::draw` (`upload_car_water`), the car's part reads them through `Globals::car_chart`
+    pub car_water: &'a [crate::carwater::CarWaterDraw],
     /// #718 phase 2: per racer (indexed like `car_brake`) how far it is dithered away, 0 solid .. 1 gone (`drive::net_fade`,
     /// `Globals::fade`, shader `fade_cut`); over `FADE_NO_CAST` it casts no shadow and is left out of the velocity pass and the
     /// env cube. Empty = every car solid.
@@ -4861,11 +5716,17 @@ pub struct Frame<'a> {
     /// and bolt of this moment are worked out from it (`lightning::Storm::flash_at`, at the weather look's rate). None =
     /// no storm (dry races, every view that is not the race's).
     pub storm: Option<crate::lightning::Clock>,
+    /// REMASTER rain (#774 phase 3): the height of the ground under the camera (view space y = game y), the floor of the
+    /// wet air's mist (`Session::cam_ground`); None: `RAIN_MIST_CAM` under the camera
+    pub cam_ground: Option<f32>,
+    /// REMASTER rain (#744 phase 2): the race's water map and the level of each basin (`roadwater`); the main view of a
+    /// wet Remaster race draws its puddles and streams from it (`Gpu::road_water_pass`). None = no map water
+    pub road_water: Option<&'a crate::roadwater::RoadWaterFrame>,
 }
 
 impl<'a> Frame<'a> {
     pub fn new(cars: &'a [(usize, Mat4)], shadows: &'a [Vertex]) -> Frame<'a> {
-        Frame { dof: None, holo_clip: None, frost: None, cheat_level: None, hell: None, underwater: None, tron: false, light_walls: &[], trail: &[], film: &[], car_grime: &[], car_fade: &[], sim_time: 0.0, cars, shadows, skids: &[], props: &[], emblem: None, prop_glow: &[], car_brake: &[], car_tint: &[], prop_tint: &[], car_spin: &[], car_odo: &[], car_blur: &[], car_motion: &[], light_cars: &[], ghost_cars: &[], ghost_tint: &[], viewport: None, overlay: false, cars_only: false, paint: None, studio: false, mirror: false, wire: WireStyle::Off, hologram: false, holo_road: 0.0, sprites: &[], env_probe: None, debug_lines: &[], debug_xray: &[], debug_xray_tris: &[], cam_vel: None, lens: &[], storm: None }
+        Frame { dof: None, holo_clip: None, frost: None, cheat_level: None, hell: None, underwater: None, tron: false, light_walls: &[], trail: &[], film: &[], car_grime: &[], car_water: &[], car_fade: &[], sim_time: 0.0, cars, shadows, skids: &[], props: &[], emblem: None, prop_glow: &[], car_brake: &[], car_tint: &[], prop_tint: &[], car_spin: &[], car_odo: &[], car_blur: &[], car_motion: &[], light_cars: &[], ghost_cars: &[], ghost_tint: &[], viewport: None, overlay: false, cars_only: false, paint: None, studio: false, mirror: false, wire: WireStyle::Off, hologram: false, holo_road: 0.0, sprites: &[], env_probe: None, debug_lines: &[], debug_xray: &[], debug_xray_tris: &[], cam_vel: None, lens: &[], storm: None, cam_ground: None, road_water: None }
     }
 }
 
@@ -4887,6 +5748,11 @@ pub struct Gpu {
     remaster: [[OnceCell<Pipes>; 5]; 2],
     /// REMASTER velocity blur (#690): the same with the car shadows' factor target (`remaster_shade_pipes`)
     remaster_shade: [[OnceCell<Pipes>; 5]; 2],
+    /// REMASTER rain (#773): `Pipes::tri` with the running drops (shader.wgsl `CAR_RUNNERS`), per [shade][hdr][log2 samples],
+    /// built on first use (`runner_pipe`)
+    run_pipes: [[[OnceCell<wgpu::RenderPipeline>; 5]; 2]; 2],
+    /// REMASTER sun mask (#761 phase 1): the prepass's pipelines [plain, light split] (`sun_pre_pipes`)
+    sun_pre_pipes: OnceCell<[wgpu::RenderPipeline; 2]>,
     /// REMASTER #596: the worker building a race's first-frame sets (`warm_race`), adopted into `remaster`, `water`, `grass`
     race_warm: RefCell<Option<std::thread::JoinHandle<RaceWarmed>>>,
     /// REMASTER: the MSAA sample counts this GPU can draw (colour and depth)
@@ -4904,6 +5770,13 @@ pub struct Gpu {
     aniso_layout: wgpu::BindGroupLayout,
     /// REMASTER cliff material (#725): the embedded maps are in `tex_mat` (or failed to decode: no second try)
     fill_mat_ready: bool,
+    /// what `tex_mat` shows now (the dummy, or the maps), and `tex_carwater`'s dummy: kept so that either texture can
+    /// rebuild bind group 1 when it comes in
+    mat_view: wgpu::TextureView,
+    water_dummy: wgpu::TextureView,
+    /// REMASTER rain (#770 phase 4): the cars' running drops, built on first use (`upload_car_water`); bind group 1 is its
+    /// `groups` from then on (`aniso_bind`)
+    car_water: OnceCell<CarWaterGpu>,
     /// REMASTER car shadows: the sun's depth map, built on first use
     shadow: OnceCell<ShadowMap>,
     /// REMASTER volumetric fog sun shafts: the world's depth map seen from the sun, built on first use
@@ -4975,8 +5848,8 @@ pub struct Gpu {
     rain: OnceCell<RainGpu>,
     /// REMASTER soft particles (#201 phase 4, soft.wgsl): built on the first frame with smoke on screen
     soft: OnceCell<SoftGpu>,
-    /// REMASTER rain streaks: the main view's camera at its last frame (position, clock, velocity), for the streaks' relative motion
-    rain_cam: Cell<Option<(Vec3, f32, Vec3)>>,
+    /// REMASTER rain streaks: the main view's camera at its last frame and the drops' slide (#811), for the rain's motion past it
+    rain_cam: Cell<crate::rain_motion::RainMotion>,
     /// REMASTER rain camera droplets (#201 phase 6c, lens.wgsl): built on the first frame with a wet lens
     lens: OnceCell<LensGpu>,
     frame_no: Cell<u32>,
@@ -5087,6 +5960,13 @@ struct PipeSrc {
     /// with it after the Remaster groups
     soft_groups: [wgpu::BindGroupLayout; 2],
     soft_layouts: [wgpu::PipelineLayout; 2],
+    /// REMASTER sun beams (#839 phase 2, sunbeam.wgsl): the upsample's group 3 (the scene's depth, the half-size beams;
+    /// [single, multisampled]) and its layout (group 0 and that), the blur passes' group 3 (the half-size beams) and
+    /// layout (that alone)
+    sunbeam_groups: [wgpu::BindGroupLayout; 2],
+    sunbeam_up_layouts: [wgpu::PipelineLayout; 2],
+    sunbeam_read_group: wgpu::BindGroupLayout,
+    sunbeam_blur_layout: wgpu::PipelineLayout,
     /// REMASTER grass: group 3 (the edge map and its sampler) and the pipeline layout with it
     grass_group: wgpu::BindGroupLayout,
     grass_layout: wgpu::PipelineLayout,
@@ -5113,6 +5993,18 @@ struct WaterGpu {
     no_fog: wgpu::TextureView,
     dummy: wgpu::BindGroup,
     film_state: RefCell<FilmState>,
+    /// REMASTER rain (#744 phase 2): where the water map's window stands (`Gpu::road_water_pass`)
+    road_state: RefCell<RoadWaterState>,
+}
+
+/// REMASTER rain (#744 phase 2): the water map's window as last written: the map it shows (its address: the race's
+/// `Arc`), the camera height its layers were picked for, its centre (game x, z) and its `Globals::road_water`.
+#[derive(Default)]
+struct RoadWaterState {
+    map: usize,
+    y: f32,
+    centre: Vec2,
+    globals: [f32; 4],
 }
 
 /// REMASTER water: what every view's group 3 binds besides its scene copy, depth and fog volume
@@ -5127,6 +6019,10 @@ struct WaterParts {
     /// its repeating sampler (binding 14)
     ocean: crate::ocean_fft::OceanFft,
     repeat: wgpu::Sampler,
+    /// REMASTER rain (#744 phase 2): the water map's window round the camera (binding 7, `roadwater::Window`'s words) and
+    /// the level of each basin (binding 8), written by `Gpu::road_water_pass`
+    road_cells: wgpu::Buffer,
+    road_levels: wgpu::Buffer,
 }
 
 /// REMASTER water: the copy of the opaque scene the water pass reads, and its group 3
@@ -5184,8 +6080,9 @@ struct BladeGpu {
 struct RainGpu {
     module: wgpu::ShaderModule,
     draw: [[OnceCell<wgpu::RenderPipeline>; 5]; 2],
-    /// the spray drops' streaks (#201 phase 4b, spray.wgsl `fs_spray`), per [HDR][log2 samples]
-    spray: [[OnceCell<wgpu::RenderPipeline>; 5]; 2],
+    /// the spray drops' streaks (#201 phase 4b, spray.wgsl `fs_spray`) and the tyres' water sheets (#767 phase 3,
+    /// `fs_sheet`), per [drops, sheets][HDR][log2 samples]
+    spray: [[[OnceCell<wgpu::RenderPipeline>; 5]; 2]; 2],
 }
 
 /// REMASTER soft particles (#201 phase 4, soft.wgsl): the shader per depth kind [single, multisampled] (its group 3 and
@@ -5195,6 +6092,40 @@ struct SoftGpu {
     draw: [[OnceCell<wgpu::RenderPipeline>; 5]; 2],
     /// REMASTER lighthouse beams (#676, beam.wgsl `fs_beam`), per [HDR][log2 samples]
     beam: [[OnceCell<wgpu::RenderPipeline>; 5]; 2],
+    /// REMASTER rain drops (#774 phase 1, rain.wgsl `vs_rain` into soft.wgsl `fs_rain_soft`), per [HDR][log2 samples]
+    rain: [[OnceCell<wgpu::RenderPipeline>; 5]; 2],
+    /// REMASTER distant rain (#774 phase 2, `vs_sky` into rainveil.wgsl `fs_rainveil`), per [HDR][log2 samples]
+    veil: [[OnceCell<wgpu::RenderPipeline>; 5]; 2],
+    /// REMASTER sun beams (#839, `vs_sky` into sunbeam.wgsl `fs_sunbeam`), per [HDR][log2 samples]
+    sunbeam: [[OnceCell<wgpu::RenderPipeline>; 5]; 2],
+    /// (#839 phase 2) the half-size march (`fs_sunbeam_half`) per depth kind, the blur passes per [depth kind][across, down]
+    /// and the upsample (`fs_sunbeam_up`) per [HDR][log2 samples]
+    sunbeam_half: [OnceCell<wgpu::RenderPipeline>; 2],
+    sunbeam_blur: [[OnceCell<wgpu::RenderPipeline>; 2]; 2],
+    sunbeam_up: [[OnceCell<wgpu::RenderPipeline>; 5]; 2],
+}
+
+/// #788 a first-use build that holds its thread this long is logged (the loading screen's shader work, `Built::built`).
+const SLOW_BUILD_MS: f32 = 100.0;
+
+/// #788 `OnceCell::get_or_init` for a shader, pipeline or target built on first use: a slow one is named in the log with
+/// its time (the outer of two nested ones includes the inner).
+pub(crate) trait Built<T> {
+    fn built(&self, what: &str, build: impl FnOnce() -> T) -> &T;
+}
+
+impl<T> Built<T> for OnceCell<T> {
+    fn built(&self, what: &str, build: impl FnOnce() -> T) -> &T {
+        self.get_or_init(|| {
+            let t0 = std::time::Instant::now();
+            let made = build();
+            let ms = t0.elapsed().as_secs_f32() * 1000.0;
+            if ms >= SLOW_BUILD_MS {
+                log::info!(target: "render", "first use: {what} built in {ms:.0} ms");
+            }
+            made
+        })
+    }
 }
 
 /// #596 REMASTER: what a `Gpu::warm_race` worker built: the water resources and the grass module when they were
@@ -5210,7 +6141,79 @@ struct RaceWarmed {
     flare: Option<(bool, (wgpu::BindGroupLayout, wgpu::ComputePipeline))>,
     /// (HDR target, samples, with the car shadows' factor target (#690), pipelines)
     sets: Vec<(bool, u32, bool, Pipes)>,
+    /// (#773) the car bodies' running-drop pipelines as (HDR target, samples, shade, pipeline): `Gpu::runner_pipe`'s
+    runs: Vec<(bool, u32, bool, wgpu::RenderPipeline)>,
+    /// (#788 phase 3) the ray-traced builds, when the race traces
+    rt: Option<RtWarmed>,
     ms: f32,
+}
+
+/// #788 phase 3 REMASTER: the ray-traced builds a `warm_race` worker is asked for: the handles they are built from and,
+/// for a module not built yet, its text (made on the main thread: it reads the tune overrides). Each `Some` pipeline is
+/// for (HDR target, samples[, shade]), as `Gpu::rt_pipes` / `runner_pipe` / `rt_see_pipes` / `rt_water_pipes` key them.
+struct RtWarmIn {
+    layout: wgpu::PipelineLayout,
+    /// the traced scene module (`Rt::shader`): built, or its text
+    shader: Result<wgpu::ShaderModule, String>,
+    pipes: Option<(bool, u32, bool)>,
+    /// (#842 phase 5) the last: the twin with the emissive pass's read (`Gpu::runner_pipe`)
+    run: Option<(bool, u32, bool, bool)>,
+    /// (#798 phase 2) the glare twin of `pipes` (`Gpu::rt_glare_pipes`; #801: and its mode)
+    glare: Option<(bool, u32, bool, u32)>,
+    /// (#842 phase 5) the emissive pass's twin of `pipes` for a glare mode (`Gpu::rt_glare_pipes` with `emissive`)
+    emissive: Option<(bool, u32, bool, u32)>,
+    /// the see-through glass's and the water's traced module for one depth kind (`Rt::see_shader`): (multisampled, built
+    /// or its text), and their layout
+    see_shader: Option<(usize, Result<wgpu::ShaderModule, String>, wgpu::PipelineLayout)>,
+    see: Option<(bool, u32)>,
+    water: Option<(bool, u32)>,
+}
+
+/// #788 phase 3 REMASTER: what a `warm_race` worker built of `RtWarmIn` (a module only when it built it).
+struct RtWarmed {
+    shader: Option<wgpu::ShaderModule>,
+    see_shader: Option<(usize, wgpu::ShaderModule)>,
+    pipes: Option<(bool, u32, bool, crate::rt::RtPipes)>,
+    run: Option<(bool, u32, bool, bool, wgpu::RenderPipeline)>,
+    glare: Option<(bool, u32, bool, u32, crate::rt::RtPipes)>,
+    emissive: Option<(bool, u32, bool, u32, crate::rt::RtPipes)>,
+    see: Option<(bool, u32, [wgpu::RenderPipeline; 2])>,
+    water: Option<(bool, u32, [wgpu::RenderPipeline; 2])>,
+}
+
+impl RtWarmIn {
+    /// Build them (on the worker).
+    fn build(self, device: &wgpu::Device, src: &PipeSrc, color_format: wgpu::TextureFormat) -> RtWarmed {
+        let format = |hdr: bool| if hdr { HDR } else { color_format };
+        let mut out = RtWarmed { shader: None, see_shader: None, pipes: None, run: None, glare: None, emissive: None, see: None, water: None };
+        if self.pipes.is_some() || self.run.is_some() || self.glare.is_some() || self.emissive.is_some() {
+            let shader = match self.shader {
+                Ok(m) => m,
+                Err(text) => {
+                    let m = rt_shader_build(device, text);
+                    out.shader = Some(m.clone());
+                    m
+                }
+            };
+            out.pipes = self.pipes.map(|(hdr, samples, shade)| (hdr, samples, shade, rt_pipes_build(device, src, &shader, &self.layout, format(hdr), samples, shade, 0, false)));
+            out.run = self.run.map(|(hdr, samples, shade, emissive)| (hdr, samples, shade, emissive, rt_run_build(device, src, &shader, &self.layout, format(hdr), samples, shade, emissive)));
+            out.glare = self.glare.map(|(hdr, samples, shade, mode)| (hdr, samples, shade, mode, rt_pipes_build(device, src, &shader, &self.layout, format(hdr), samples, shade, mode, false)));
+            out.emissive = self.emissive.map(|(hdr, samples, shade, mode)| (hdr, samples, shade, mode, rt_pipes_build(device, src, &shader, &self.layout, format(hdr), samples, shade, mode, true)));
+        }
+        if let Some((ms, module, layout)) = self.see_shader.filter(|_| self.see.is_some() || self.water.is_some()) {
+            let module = match module {
+                Ok(m) => m,
+                Err(text) => {
+                    let m = rt_see_shader_build(device, text);
+                    out.see_shader = Some((ms, m.clone()));
+                    m
+                }
+            };
+            out.see = self.see.map(|(hdr, samples)| (hdr, samples, rt_see_build(device, src, &module, &layout, format(hdr), samples)));
+            out.water = self.water.map(|(hdr, samples)| (hdr, samples, rt_water_build(device, src, &module, &layout, format(hdr), samples)));
+        }
+        out
+    }
 }
 
 /// The scene pipelines of one mode and sample count (09-remaster I3).
@@ -5259,7 +6262,9 @@ struct Pipes {
     halo: wgpu::RenderPipeline,
     smoke: wgpu::RenderPipeline,
     spark: wgpu::RenderPipeline,
-    /// DEBUG: line list without depth test (`Frame::debug_xray`)
+    /// DEBUG: unlit line list, depth tested (`Frame::debug_lines`, #792)
+    gizmo: wgpu::RenderPipeline,
+    /// DEBUG: unlit line list without depth test (`Frame::debug_xray`)
     xray: wgpu::RenderPipeline,
     xray_solid: wgpu::RenderPipeline,
     holo: wgpu::RenderPipeline,
@@ -5346,7 +6351,78 @@ struct Targets {
     soft: OnceCell<wgpu::BindGroup>,
     /// REMASTER rain camera droplets (#201 phase 6b): built on the first frame with a wet lens
     lens: OnceCell<LensTargets>,
+    /// REMASTER sun mask (#761 phase 1): built on the first frame with the prepass (`Gpu::sun_pre_targets`)
+    sun_pre: OnceCell<SunPreTargets>,
+    /// REMASTER sun beams (#839 phase 2): built on the first frame with the beams at half size (`Gpu::sunbeam_targets`)
+    sunbeam: OnceCell<SunbeamTargets>,
 }
+
+/// REMASTER sun beams (#839 phase 2, sunbeam.wgsl): the half-size march's image and the blur's other one (`SUNBEAM_FORMAT`,
+/// brightness and view distance), their size, the bind groups of the blur passes (across reads `a` into `b`, down reads
+/// `b` into `a`) and of the upsample (the scene's depth and `a`).
+struct SunbeamTargets {
+    a: wgpu::TextureView,
+    b: wgpu::TextureView,
+    size: wgpu::Extent3d,
+    blur_h: wgpu::BindGroup,
+    blur_v: wgpu::BindGroup,
+    up: wgpu::BindGroup,
+}
+
+/// REMASTER sun mask (#761 phases 1-3): the prepass's image (`SUN_PRE`, read by the main pass through rt.rs `Rt::mask_bind`)
+/// and its own depth, single sample at the render size; the trace's and the filter's images (`rt::SUN_VIS_FORMAT`, the
+/// trace -> `traced` -> `half` -> `vis`, which the main pass reads), the 8x8 tiles the trace sums (`tiles`) and their widened
+/// copy the filter reads (`wide`), their uniform (sunmask.wgsl `SmU`) and group 2.
+struct SunPreTargets {
+    image: wgpu::TextureView,
+    depth: wgpu::TextureView,
+    size: wgpu::Extent3d,
+    traced: wgpu::TextureView,
+    half: wgpu::TextureView,
+    vis: wgpu::TextureView,
+    tiles: wgpu::TextureView,
+    wide: wgpu::TextureView,
+    uniform: wgpu::Buffer,
+    binds: OnceCell<[wgpu::BindGroup; 4]>,
+    /// (#801) the glass glare pass's image, made on its first frame and again when `GLARE_PASS_SCALE` or (phase 2)
+    /// `GLARE_REFINE` changes
+    glare: RefCell<Option<GlareTargets>>,
+    /// (#842 phase 2) the emissive pass's image, made on its first frame and again when `EMIT_PASS_SCALE` or the emitters'
+    /// buffer changes
+    emissive: RefCell<Option<EmissiveTargets>>,
+}
+
+/// REMASTER RT emissive lights (#842 phases 2-3, emissive.wgsl): its image (`rt::GLARE_TEX_FORMAT`) at the render size over
+/// `scale`, which the main pass reads, its `GlU`-shaped uniform, its own uniform (`EmU`) and group 2 per pass (over the
+/// prepass's image and the emitters' buffer `emit`; phase 3: the unshadowed sum and the shadow ray's ratio and its filtered
+/// copy at the same size, kept alive by the groups).
+#[derive(Clone)]
+struct EmissiveTargets {
+    scale: u32,
+    image: wgpu::TextureView,
+    size: (u32, u32),
+    uniform: wgpu::Buffer,
+    eu: wgpu::Buffer,
+    emit: wgpu::Buffer,
+    binds: [wgpu::BindGroup; 3],
+}
+
+/// REMASTER glass glare pass (#801, glare.wgsl): its image (`rt::GLARE_TEX_FORMAT`) at the render size over `scale`, its
+/// uniform (`GlU`) and group 2 (over the prepass's image); (phase 2) with the edge refinement (`GLARE_REFINE`, a scale over
+/// 1) the refinement's full-size image and its group 2 (reading `image`).
+#[derive(Clone)]
+struct GlareTargets {
+    scale: u32,
+    /// the trace's image, all its mips (#809: the tile flags in `rt::GLARE_FLAG_MIP` with `flags`)
+    image: wgpu::TextureView,
+    size: (u32, u32),
+    uniform: wgpu::Buffer,
+    bind: wgpu::BindGroup,
+    full: Option<(wgpu::TextureView, wgpu::BindGroup)>,
+    /// (#809) `cs_glare` writes the tile flags
+    flags: bool,
+}
+
 
 /// REMASTER rain camera droplets (#201 phases 6b, 6c): the scene in `LENS_LEVELS` mips from half size down (what the drops
 /// on the lens show, upside down in miniature: lens.wgsl picks the mip of the miniature's scale), each filled by the
@@ -5782,6 +6858,8 @@ struct LocalLightGpu {
     sun: wgpu::TextureView,
     /// the brick coordinates of the index's low corner; None = the 1x1x1 dummies
     origin: Option<[i32; 3]>,
+    /// REMASTER sun beams (#839, `Packed::covered_bricks`): the bricks under cover, which the beams' pass is drawn near
+    covered: Vec<[i32; 3]>,
     /// when a volume baked in the background was uploaded (it fades in, `LOCAL_FADE`); None =
     /// shown at full strength
     shown: Option<std::time::Instant>,
@@ -5792,6 +6870,8 @@ struct GpuScene {
     n_tris: u32,
     /// REMASTER light split (#444 phase 2): `tris`' second stream (`split_buffer`); None when the track has no split
     tris_split: Option<wgpu::Buffer>,
+    /// REMASTER glass glare (#802): the world's runs (`run_bounds`)
+    tris_runs: Runs,
     /// REMASTER light split (#444 phase 3 stage B, `split_mean_gain`): the world corners' mean directional and lamp share
     /// (luminance, over all corners) and the share of corners that have shares
     split_mean: [f32; 3],
@@ -5804,6 +6884,8 @@ struct GpuScene {
     world_box: (Vec3, Vec3),
     /// REMASTER world fill (`Scene::fill`); None when there is none
     fill: Option<(wgpu::Buffer, u32)>,
+    /// REMASTER glass glare (#802): the fill's runs (`run_bounds`)
+    fill_runs: Runs,
     /// the fill's box (#725: a cliff may stand above or outside the world's own box): joins `world_box` as the depth
     /// range of the sun's casters (`draw_cascades`, `draw_shaft_map`), which draw the fill
     fill_bounds: Option<(Vec3, Vec3)>,
@@ -5822,8 +6904,6 @@ struct GpuScene {
     /// REMASTER hide boxes (#699): the wet road without the hidden objects, for the world fill (`Scene::wet_cut`): None when
     /// the hide leaves it as it is, Some(None) when none of it is left
     wet_cut: Option<Option<(wgpu::Buffer, u32)>>,
-    /// #201 phase 4e: `Scene::wet_lap` (the lap its road coordinates span; `Globals::weather` w)
-    wet_lap: f32,
     tris_dry: Option<GpuWorld>,
     /// REMASTER the world with the water texture but with the tree models (water off, trees on); None
     /// without trees
@@ -5844,6 +6924,17 @@ struct GpuScene {
     /// reflection pass (`glass_buffer`); None without glass
     glass_tris: Option<(wgpu::Buffer, u32)>,
     glass_fill: Option<(wgpu::Buffer, u32)>,
+    /// REMASTER glass glare (#798 phase 2, `procgen::glass::mirrors`): the flat mirrors of the world's glass and of the
+    /// fill's, rebuilt with `glass_tris` / `glass_fill`; picked per frame by `pack_mirrors`
+    mirrors: Vec<crate::procgen::glass::Mirror>,
+    fill_mirrors: Vec<crate::procgen::glass::Mirror>,
+    /// REMASTER car window glare (#800 phase 2, `procgen::glass::car_mirrors`): per car mesh (`Scene::remaster_cars`) its
+    /// window mirrors in car space (bodies only); placed per frame by `Mirror::placed`
+    car_mirrors: Vec<Vec<crate::procgen::glass::Mirror>>,
+    /// REMASTER RT emissive lights (#842 phase 2): `Scene::emitters` packed (`emitters::pack`, emissive.wgsl `em`), made at
+    /// load and again with the World Editor's hide boxes (`Gpu::set_fill_hide`); `emit_n` its patches that give light
+    emit_buf: wgpu::Buffer,
+    emit_n: u32,
     /// REMASTER see-through glass (#694 phase 2): the world's and the fill's triangles of the frameless styles with
     /// `GlassSee` above 0, drawn again by the see-through pass and its depth pass (`glass_see_world`, `glass_see_fill`);
     /// None without any
@@ -6043,10 +7134,10 @@ impl GpuScene {
     /// world draw goes through here, so the texture never shows under or beside the water).
     /// With trees, the tree models in place of the cards (`WorldVerts`).
     /// REMASTER (#444 phase 2): with the light split's stream in the same order (None: the track has no split).
-    fn world(&self, v: &View) -> (&wgpu::Buffer, std::ops::Range<u32>, Option<&wgpu::Buffer>) {
+    fn world(&self, v: &View) -> (&wgpu::Buffer, std::ops::Range<u32>, Option<&wgpu::Buffer>, &Runs) {
         let trees = v.trees();
-        fn pick(w: &GpuWorld, trees: bool) -> (&wgpu::Buffer, std::ops::Range<u32>, Option<&wgpu::Buffer>) {
-            (&w.0, if trees { w.2.clone() } else { w.1.clone() }, w.3.as_ref())
+        fn pick(w: &GpuWorld, trees: bool) -> (&wgpu::Buffer, std::ops::Range<u32>, Option<&wgpu::Buffer>, &Runs) {
+            (&w.0, if trees { w.2.clone() } else { w.1.clone() }, w.3.as_ref(), &w.4)
         }
         // REMASTER hide boxes (#687 phase 2): with the world fill, the world without the hidden objects
         if v.world_fill() {
@@ -6063,7 +7154,7 @@ impl GpuScene {
         if let Some(w) = self.tris_trees.as_ref().filter(|_| trees) {
             return pick(w, trees);
         }
-        (&self.tris, 0..self.n_tris, self.tris_split.as_ref())
+        (&self.tris, 0..self.n_tris, self.tris_split.as_ref(), &self.tris_runs)
     }
     /// Whether car mesh `mesh` draws its generated model: `generated`, turned over for the
     /// swapped car (DEBUG `car_swap`; in Classic that shows the generated body through the
@@ -6091,6 +7182,12 @@ impl GpuScene {
     fn car(&self, mesh: usize, generated: bool) -> Option<&(wgpu::Buffer, u32)> {
         let generated = self.gen_for(mesh, generated);
         generated.then(|| self.remaster_cars.get(mesh)).flatten().and_then(Option::as_ref).or_else(|| self.cars.get(mesh))
+    }
+
+    /// REMASTER glass glare (#798 phase 2, #800 phase 2): the view `v` may throw glare in this scene: the glass glare on
+    /// with glass mirrors, or the car window glare on with generated bodies that have window mirrors
+    fn glare_possible(&self, v: &View) -> bool {
+        (v.remaster.traced_glare() && !(self.mirrors.is_empty() && self.fill_mirrors.is_empty())) || (v.remaster.traced_car_glare() && v.generated_cars() && self.car_mirrors.iter().any(|m| !m.is_empty()))
     }
 
     /// REMASTER: car mesh `mesh` as `car`, or its original model (OBJ0 and the original wheels) when `far`
@@ -6216,6 +7313,9 @@ pub struct SceneUpload {
     pack_mips: Vec<Vec<Vec<u8>>>,
     /// and for its night glow layers (#669)
     glow_mips: Vec<Vec<Vec<u8>>>,
+    /// (#804) per base layer whether no texel the cut-outs read there is below full alpha: the layer's, and its texture
+    /// pack colour's where it has one (`pack_map`'s `solid` bits)
+    solid: Vec<bool>,
     dry: Option<WorldVerts>,
     /// the world for water off with trees on (None without trees)
     wet_trees: Option<WorldVerts>,
@@ -6253,6 +7353,10 @@ impl SceneUpload {
         let mips = s.layers.iter().map(|l| below(l, TEX)).collect();
         let pack_mips = s.pack.layers.iter().map(|l| below(l, s.pack.size)).collect();
         let glow_mips = s.pack.glow.iter().map(|l| below(l, s.pack.glow_size)).collect();
+        // (#804) level 0 alone: the levels below are box averages of it (`mips_of`), so they are opaque where it is
+        let opaque = |l: &[u8]| l.as_chunks::<4>().0.iter().all(|p| p[3] == 255);
+        let pack_opaque: Vec<bool> = s.pack.layers.iter().map(|l| opaque(l)).collect();
+        let solid = s.layers.iter().enumerate().map(|(k, l)| opaque(l) && s.pack.map.get(k).is_none_or(|m| m[0] < 0 || pack_opaque.get(m[0] as usize).copied().unwrap_or(false))).collect();
         let t_world = std::time::Instant::now();
         let dry = remaster_world(&s.tris, &s.water_hide, &s.water_bed, &s.tree_hide, &s.trees);
         let wet_trees = remaster_world(&s.tris, &[], &[], &s.tree_hide, &s.trees).filter(|_| !s.tree_hide.is_empty());
@@ -6275,7 +7379,7 @@ impl SceneUpload {
             (edge_verts * std::mem::size_of::<Vertex>()) as f64 / 1e6,
             ms(t_start, std::time::Instant::now())
         );
-        SceneUpload { mips, pack_mips, glow_mips, dry, wet_trees, cut, dry_cut, holo, holo_gen, holo_cars, world_box }
+        SceneUpload { mips, pack_mips, glow_mips, solid, dry, wet_trees, cut, dry_cut, holo, holo_gen, holo_cars, world_box }
     }
 }
 
@@ -6400,8 +7504,9 @@ impl VSrc {
 
 /// The box-filtered mip chain of a square RGBA8 image of `size` (a power of two).
 /// REMASTER bind group 1 per anisotropy level: `samp_hq`, its clamp-to-edge twin, and (#725) the fill material's maps
-/// `mat` (shader.wgsl `tex_mat`: the embedded cliff rock and scree gravel, or the 1x1 dummy until a fill needs them).
-fn aniso_groups(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, samplers: &[(wgpu::Sampler, wgpu::Sampler)], mat: &wgpu::TextureView) -> Vec<wgpu::BindGroup> {
+/// `mat` (shader.wgsl `tex_mat`: the embedded cliff rock and scree gravel, or the 1x1 dummy until a fill needs them) and
+/// (#770 phase 4) the cars' running drops `water` (`tex_carwater`: `CarWaterGpu`, or the 1x1 dummy until a car has drops).
+fn aniso_groups(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, samplers: &[(wgpu::Sampler, wgpu::Sampler)], mat: &wgpu::TextureView, water: &wgpu::TextureView) -> Vec<wgpu::BindGroup> {
     samplers
         .iter()
         .map(|(s, sc)| {
@@ -6412,10 +7517,23 @@ fn aniso_groups(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, samplers:
                     wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::Sampler(s) },
                     wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(sc) },
                     wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(mat) },
+                    wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(water) },
                 ],
             })
         })
         .collect()
+}
+
+/// REMASTER rain (#770 phase 4, carwater.rs): the running drops of the cars near the camera as the body shader reads them
+/// (shader.wgsl `tex_carwater`, group 1 binding 6): per car slot two layers of `ATLAS_W` x `ATLAS_H` Rgba8 (the state
+/// layer 2 x slot, the head layer after it). Built when a frame first carries a car with drops (`Gpu::upload_car_water`).
+struct CarWaterGpu {
+    tex: wgpu::Texture,
+    view: wgpu::TextureView,
+    /// bind group 1 with this texture (`Gpu::aniso` has the dummy)
+    groups: Vec<wgpu::BindGroup>,
+    /// per slot the atlas its layers hold (`Atlas::id`, 0 none) and the version uploaded
+    seen: [Cell<(u64, u32)>; crate::carwater::ATLAS_SLOTS],
 }
 
 /// The axis-aligned box (min, max) of `v`'s positions; None when empty.
@@ -6552,10 +7670,11 @@ impl Gpu {
                     count: None,
                 },
                 // REMASTER texture pack (#211, texpack.rs): its layers (a 1x1 dummy without one) and,
-                // per layer of binding 1, the pack's colour and normal layer ids
+                // per layer of binding 1, the pack's colour and normal layer ids (COMPUTE: a frameless glass style's pane
+                // mask in the glass glare pass, glare.wgsl via shader.wgsl `glare_panes`, #801)
                 wgpu::BindGroupLayoutEntry {
                     binding: 9,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
                     ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2Array, multisampled: false },
                     count: None,
                 },
@@ -6627,6 +7746,15 @@ impl Gpu {
                     ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2Array, multisampled: false },
                     count: None,
                 },
+                // REMASTER rain (#770 phase 4): the cars' running drops `tex_carwater` (`CarWaterGpu`), read with
+                // `textureLoad` by the car bodies; one more sampled texture in every fragment stage with this group (the
+                // water's 22nd, lib.rs `SAMPLED_TEXTURES_NEEDED`)
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2Array, multisampled: false },
+                    count: None,
+                },
             ],
         });
         let blur_layout = blur_bind_layout(&device);
@@ -6648,20 +7776,22 @@ impl Gpu {
                     ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
                     count: None,
                 },
+                // (the sampler and the lamp shadows are read in the vertex stage too: #774 the rain drops are lit per vertex,
+                // rain.wgsl `rain_light`)
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
                     count: None,
                 },
                 // REMASTER lamp shadows: the atlas and its matrices
                 wgpu::BindGroupLayoutEntry {
                     binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2Array, multisampled: false },
                     count: None,
                 },
-                uniform_entry_at(4, wgpu::ShaderStages::FRAGMENT),
+                uniform_entry_at(4, wgpu::ShaderStages::VERTEX_FRAGMENT),
                 // REMASTER world sun shadows (#444 phase 6): the cascades and their matrices
                 wgpu::BindGroupLayoutEntry {
                     binding: 5,
@@ -6701,7 +7831,10 @@ impl Gpu {
             };
             let repeat = wgpu::BindGroupLayoutEntry { binding: 14, visibility: both, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None };
             // REMASTER rain (#201 phase 4) binding 6: the tyre film (R8, wet.wgsl `w_film`)
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("water"), entries: &[tex_entry(0, true), depth, tex_entry(2, true), tex_entry(3, true), sampler_entry(4), fog_volume, tex_entry(6, true), waves, repeat] })
+            // REMASTER rain (#744 phase 2) bindings 7 / 8: the water map's window and the basins' levels (wet.wgsl `w_cells`,
+            // `w_levels`): storage buffers, so no sampled texture more (lib.rs `SAMPLED_TEXTURES_NEEDED`)
+            let store = |binding| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None };
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("water"), entries: &[tex_entry(0, true), depth, tex_entry(2, true), tex_entry(3, true), sampler_entry(4), fog_volume, tex_entry(6, true), store(7), store(8), waves, repeat] })
         });
         // REMASTER soft particles (#201 phase 4): binding 0 the scene's depth
         let soft_groups = [false, true].map(|msaa| {
@@ -6715,6 +7848,15 @@ impl Gpu {
                 }],
             })
         });
+        // REMASTER sun beams (#839 phase 2): binding 0 the scene's depth, binding 1 the half-size beams (sunbeam.wgsl `sb_half`)
+        let soft_depth_entry = |msaa| wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: msaa },
+            count: None,
+        };
+        let sunbeam_groups = [false, true].map(|msaa| device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("sun beams upsample"), entries: &[soft_depth_entry(msaa), tex_entry(1, false)] }));
+        let sunbeam_read_group = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("sun beams blur"), entries: &[tex_entry(1, false)] });
         // (the grass group is read by the Ultra blade placement compute pass too)
         let compute_too = |mut e: wgpu::BindGroupLayoutEntry| {
             e.visibility |= wgpu::ShaderStages::COMPUTE;
@@ -6803,6 +7945,12 @@ impl Gpu {
                 })
             }),
             soft_groups,
+            sunbeam_up_layouts: sunbeam_groups.each_ref().map(|sg| {
+                device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("sun beams upsample layout"), bind_group_layouts: &[Some(&layout), None, None, Some(sg)], immediate_size: 0 })
+            }),
+            sunbeam_groups,
+            sunbeam_blur_layout: device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("sun beams blur layout"), bind_group_layouts: &[None, None, None, Some(&sunbeam_read_group)], immediate_size: 0 }),
+            sunbeam_read_group,
             grass_layout: device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("grass layout"),
                 bind_group_layouts: &[Some(&layout), Some(&aniso_layout), Some(&shadow_read), Some(&grass_group)],
@@ -6903,7 +8051,25 @@ impl Gpu {
                 &[128, 128, 128, 255, 128, 128, 255, 255, 128, 128, 128, 255, 128, 128, 255, 255],
             )
             .create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
-        let aniso = aniso_groups(&device, &aniso_layout, &aniso_samplers, &mat_dummy);
+        // REMASTER rain (#770 phase 4): until a car carries running drops, `tex_carwater` is one empty texel
+        let water_dummy = device
+            .create_texture_with_data(
+                &queue,
+                &wgpu::TextureDescriptor {
+                    label: Some("car water (none yet)"),
+                    size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                },
+                wgpu::util::TextureDataOrder::LayerMajor,
+                &[0, 0, 0, 0],
+            )
+            .create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
+        let aniso = aniso_groups(&device, &aniso_layout, &aniso_samplers, &mat_dummy, &water_dummy);
         let (ui_pipe, ui_layout) = ui_pipeline(&device, color_format, false);
         let ui_uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ui globals"),
@@ -6922,6 +8088,8 @@ impl Gpu {
             classic,
             remaster: Default::default(),
             remaster_shade: Default::default(),
+            run_pipes: Default::default(),
+            sun_pre_pipes: OnceCell::new(),
             race_warm: RefCell::new(None),
             msaa_counts,
             rt,
@@ -6930,6 +8098,9 @@ impl Gpu {
             aniso_samplers,
             aniso_layout: aniso_layout.clone(),
             fill_mat_ready: false,
+            mat_view: mat_dummy,
+            water_dummy,
+            car_water: OnceCell::new(),
             shadow: OnceCell::new(),
             shaft: OnceCell::new(),
             cascades: OnceCell::new(),
@@ -6967,7 +8138,7 @@ impl Gpu {
             blades: OnceCell::new(),
             rain: OnceCell::new(),
             soft: OnceCell::new(),
-            rain_cam: Cell::new(None),
+            rain_cam: Cell::new(Default::default()),
             lens: OnceCell::new(),
             frame_no: Cell::new(0),
             taa_frame: Cell::new(0),
@@ -7059,7 +8230,7 @@ impl Gpu {
         if cell.get().is_none() {
             self.adopt_race_warm(true);
         }
-        cell.get_or_init(|| {
+        cell.built("scene pipeline set", || {
             let ms = (samples > 1) as usize;
             scene_pipes(&self.device, &self.src, format, samples, true, Some((&self.water_gpu().modules[ms], &self.src.water_layouts[ms])), Some(self.grass_shader()), false, shade)
         })
@@ -7075,7 +8246,7 @@ impl Gpu {
     fn rt_frame(&self, enc: &mut wgpu::CommandEncoder, s: &GpuScene, v: &View, f: &Frame, cars: &[(usize, Mat4)], eye: Vec3, clip_far: f32) -> Option<wgpu::BindGroup> {
         use crate::rt::{Inst, MeshRef, Sources, CAR, FILL, PROP, WORLD};
         let rt = self.rt.as_ref()?;
-        let (world, range, split) = s.world(v);
+        let (world, range, split, _) = s.world(v);
         let fill = s.fill.as_ref().filter(|_| v.world_fill());
         let mut gpu = vec![(world, range.clone(), split)];
         gpu.extend(fill.map(|(b, n)| (b, 0..*n, s.fill_split.as_ref())));
@@ -7102,18 +8273,212 @@ impl Gpu {
         rt.frame(&self.device, &self.queue, enc, &Sources { gpu, props: &s.props }, &insts)
     }
 
+    /// REMASTER sun mask (#761 phase 1): the prepass's pipelines [plain, light split] (`Pass::SunPre`, shader.wgsl
+    /// `fs_sun_pre`) from the scene module that does not trace and the Remaster layout, single sample into `SUN_PRE`; built
+    /// on first use or by `warm_race_targets`.
+    fn sun_pre_pipes(&self) -> &[wgpu::RenderPipeline; 2] {
+        self.sun_pre_pipes.built("sun mask prepass pipelines", || {
+            let c = PipeCtx { device: &self.device, src: &self.src, color_format: SUN_PRE, samples: 1, remaster: true, water: None, grass: None, alpha_out: false, shade: false, runners: false, glare: 0, emissive: false };
+            [false, true].map(|split| scene_pipe(&c, wgpu::PrimitiveTopology::TriangleList, if split { "sun mask prepass, light split" } else { "sun mask prepass" }, Pass::SunPre, split))
+        })
+    }
+
+    /// REMASTER sun mask (#761 phase 1): the prepass's image and depth of these targets, at their render size, made on first use.
+    fn sun_pre_targets<'t>(&self, t: &'t Targets) -> &'t SunPreTargets {
+        t.sun_pre.get_or_init(|| {
+            let tex_at = |label, size, format, usage| {
+                self.device
+                    .create_texture(&wgpu::TextureDescriptor { label: Some(label), size, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format, usage: usage | wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[] })
+                    .create_view(&Default::default())
+            };
+            let tex = |label, format, usage| tex_at(label, t.key.1, format, usage);
+            let tile = crate::rt::SUN_TILE;
+            let tile_size = wgpu::Extent3d { width: t.key.1.width.div_ceil(tile), height: t.key.1.height.div_ceil(tile), depth_or_array_layers: 1 };
+            let (att, store) = (wgpu::TextureUsages::RENDER_ATTACHMENT, wgpu::TextureUsages::STORAGE_BINDING);
+            let uniform = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("sun mask uniform"), size: 80, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+            SunPreTargets {
+                image: tex("sun mask prepass", SUN_PRE, att),
+                depth: tex("sun mask prepass depth", DEPTH, att),
+                size: t.key.1,
+                traced: tex("sun mask traced", crate::rt::SUN_VIS_FORMAT, store),
+                half: tex("sun mask filtered across", crate::rt::SUN_VIS_FORMAT, store),
+                vis: tex("sun mask", crate::rt::SUN_VIS_FORMAT, store),
+                tiles: tex_at("sun mask tiles", tile_size, crate::rt::SUN_VIS_FORMAT, store),
+                wide: tex_at("sun mask tiles widened", tile_size, crate::rt::SUN_VIS_FORMAT, store),
+                uniform,
+                binds: OnceCell::new(),
+                glare: RefCell::new(None),
+                emissive: RefCell::new(None),
+            }
+        })
+    }
+
+    /// REMASTER sun beams (#839 phase 2): the half-size targets for `t` over the scene's depth `z` (the soft pass's), made
+    /// on the first frame that draws the beams at half size.
+    fn sunbeam_targets<'t>(&self, t: &'t Targets, z: &wgpu::TextureView) -> &'t SunbeamTargets {
+        t.sunbeam.get_or_init(|| {
+            let size = wgpu::Extent3d { width: t.key.1.width.div_ceil(2), height: t.key.1.height.div_ceil(2), depth_or_array_layers: 1 };
+            let tex = |label| {
+                self.device
+                    .create_texture(&wgpu::TextureDescriptor { label: Some(label), size, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: SUNBEAM_FORMAT, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[] })
+                    .create_view(&Default::default())
+            };
+            let (a, b) = (tex("sun beams half"), tex("sun beams blur"));
+            let read = |v: &wgpu::TextureView| {
+                self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("sun beams blur"), layout: &self.src.sunbeam_read_group, entries: &[wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(v) }] })
+            };
+            let (blur_h, blur_v) = (read(&a), read(&b));
+            let up = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("sun beams upsample"),
+                layout: &self.src.sunbeam_groups[(t.key.2 > 1) as usize],
+                entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(z) }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&a) }],
+            });
+            SunbeamTargets { a, b, size, blur_h, blur_v, up }
+        })
+    }
+
+    /// REMASTER glass glare pass (#801): the pass's targets beside the prepass's `st`, at `GLARE_PASS_SCALE` (phase 2: with
+    /// the refinement's full-size image under `GLARE_REFINE`), made on first use or when those changed. None without ray
+    /// tracing.
+    fn glare_targets(&self, st: &SunPreTargets) -> Option<GlareTargets> {
+        let rt = self.rt.as_ref()?;
+        let scale = GLARE_PASS_SCALE.get().clamp(1, 4);
+        let refine = scale > 1 && GLARE_REFINE.get();
+        let mut slot = st.glare.borrow_mut();
+        if let Some(g) = slot.as_ref().filter(|g| g.scale == scale && g.full.is_some() == refine) {
+            return Some(g.clone());
+        }
+        let image = |label, (w, h), mips| {
+            self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                mip_level_count: mips,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: crate::rt::GLARE_TEX_FORMAT,
+                usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+        };
+        let mip = |t: &wgpu::Texture, level| t.create_view(&wgpu::TextureViewDescriptor { base_mip_level: level, mip_level_count: Some(1), ..Default::default() });
+        let size = (st.size.width.div_ceil(scale), st.size.height.div_ceil(scale));
+        // (#809: the trace's image with the tile flags in its `GLARE_FLAG_MIP` where that exists; the mips between are unused)
+        let flag_mip = crate::rt::GLARE_FLAG_MIP;
+        let flags = size.0.min(size.1) >> flag_mip > 0;
+        let half_tex = image("glass glare", size, if flags { flag_mip + 1 } else { 1 });
+        let half = half_tex.create_view(&Default::default());
+        let flag_view = flags.then(|| mip(&half_tex, flag_mip));
+        let uniform = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("glass glare uniform"), size: 112, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let bind = rt.glare_bind(&self.device, &uniform, &st.image, &mip(&half_tex, 0), None, flag_view.as_ref());
+        let full = refine.then(|| {
+            let full = image("glass glare refined", (st.size.width, st.size.height), 1).create_view(&Default::default());
+            let bind = rt.glare_bind(&self.device, &uniform, &st.image, &full, Some(&half), None);
+            (full, bind)
+        });
+        let g = GlareTargets { scale, image: half, size, uniform, bind, full, flags };
+        *slot = Some(g.clone());
+        Some(g)
+    }
+
+    /// REMASTER RT emissive lights (#842 phase 2): `s`'s emitters as the GPU reads them (`emit_buffer`).
+    fn emit_upload(&self, s: &Scene) -> (wgpu::Buffer, u32) {
+        emit_buffer(&self.device, &s.emitters)
+    }
+
+    /// REMASTER RT emissive lights (#842 phase 2): the pass's targets beside the prepass's `st`, at `EMIT_PASS_SCALE`, over
+    /// the emitters' buffer `emit`; made on first use or when those changed. None without ray tracing.
+    fn emissive_targets(&self, st: &SunPreTargets, emit: &wgpu::Buffer) -> Option<EmissiveTargets> {
+        let rt = self.rt.as_ref()?;
+        let scale = EMIT_PASS_SCALE.get().clamp(1, 4);
+        let mut slot = st.emissive.borrow_mut();
+        if let Some(e) = slot.as_ref().filter(|e| e.scale == scale && e.emit == *emit) {
+            return Some(e.clone());
+        }
+        let size = (st.size.width.div_ceil(scale), st.size.height.div_ceil(scale));
+        let tex = |label, format| {
+            self.device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default())
+        };
+        let image = tex("emissive lights", crate::rt::GLARE_TEX_FORMAT);
+        // (phase 3: the unshadowed sum, the shadow ray's ratio and its copy filtered across)
+        let sum = tex("emissive lights unshadowed", crate::rt::GLARE_TEX_FORMAT);
+        let vis = [tex("emissive lights ratio", crate::rt::SUN_VIS_FORMAT), tex("emissive lights ratio filtered across", crate::rt::SUN_VIS_FORMAT)];
+        let buf = |label, size| self.device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let (uniform, eu) = (buf("emissive lights view", 112), buf("emissive lights uniform", 48));
+        let binds = rt.emissive_binds(&self.device, &uniform, &st.image, &sum, [&vis[0], &vis[1]], &image, emit, &eu);
+        let e = EmissiveTargets { scale, image, size, uniform, eu, emit: emit.clone(), binds };
+        *slot = Some(e.clone());
+        Some(e)
+    }
+
     /// REMASTER ray tracing (#625): the mesh pass's pipelines that trace (`tri` and the light split's), `remaster_set`'s
     /// state from the RT shader module and `Rt::layout` (group 3 = the traced scene); built on first use. None without
-    /// ray tracing.
+    /// ray tracing. #788 phase 3: built behind the loading screen by the race-warm worker (waited for here).
     fn rt_pipes(&self, samples: u32, hdr: bool, shade: bool) -> Option<&crate::rt::RtPipes> {
         let rt = self.rt.as_ref()?;
         let format = if hdr { HDR } else { self.color_format };
-        Some(rt.pipes[shade as usize][hdr as usize][samples.ilog2() as usize].get_or_init(|| {
-            let src = PipeSrc { shader: rt.shader(&self.device).clone(), remaster_layout: rt.layout.clone(), ..self.src.clone() };
-            let c = PipeCtx { device: &self.device, src: &src, color_format: format, samples, remaster: true, water: None, grass: None, alpha_out: false, shade };
-            let list = wgpu::PrimitiveTopology::TriangleList;
-            crate::rt::RtPipes { tri: scene_pipe(&c, list, "tris traced", Pass::Mesh(false), false), tri_split: scene_pipe(&c, list, "world with light split traced", Pass::Mesh(false), true) }
-        }))
+        let cell = &rt.pipes[shade as usize][hdr as usize][samples.ilog2() as usize];
+        if cell.get().is_none() {
+            self.adopt_race_warm(true);
+        }
+        Some(cell.built("traced scene pipelines", || rt_pipes_build(&self.device, &self.src, rt.shader(&self.device), &rt.layout, format, samples, shade, 0, false)))
+    }
+
+    /// REMASTER glass glare (#798 phase 2): `rt_pipes` with the sun mirrored by the glass (shader.wgsl `GLARE`), for the
+    /// world and the scene objects of a main view with mirrors (`RT_GLARE_FLAG`); the cars keep `rt_pipes`, except (#800 phase 3)
+    /// where the glare pass runs over them (`glare_cars`: `tri` in mode 2). Built on first
+    /// use or by the race-warm worker: the glare's code slows a pipeline down even where it does not run (#773).
+    /// (#801) `mode` 1: the glare traced in the fragment (a view without the glare pass); 2: read from the glare pass.
+    /// (#842 phase 2) `emissive`: with the emissive pass's read (shader.wgsl `EMISSIVE`), for the cars too; mode 0 without
+    /// it is `rt_pipes`.
+    fn rt_glare_pipes(&self, samples: u32, hdr: bool, shade: bool, mode: u32, emissive: bool) -> Option<&crate::rt::RtPipes> {
+        if mode == 0 && !emissive {
+            return self.rt_pipes(samples, hdr, shade);
+        }
+        let rt = self.rt.as_ref()?;
+        let format = if hdr { HDR } else { self.color_format };
+        let cell = &rt.glare_pipes[emissive as usize][mode as usize][shade as usize][hdr as usize][samples.ilog2() as usize];
+        if cell.get().is_none() {
+            self.adopt_race_warm(true);
+        }
+        Some(cell.built("traced glare pipelines", || rt_pipes_build(&self.device, &self.src, rt.shader(&self.device), &rt.layout, format, samples, shade, mode, emissive)))
+    }
+
+    /// REMASTER rain (#773): the mesh pipeline that draws a car body with running drops (shader.wgsl `CAR_RUNNERS`):
+    /// `tri` of the set `remaster_set(samples, hdr, shade)` builds, or with `traced` the RT one (`rt_pipes`); built on first
+    /// use, or by the race-warm worker. Every other draw goes without, as the drops' code slows a pipeline down even where
+    /// it does not run. (#842 phase 4) `emissive` (traced only): with the emissive pass's read.
+    fn runner_pipe(&self, samples: u32, hdr: bool, shade: bool, traced: bool, emissive: bool) -> &wgpu::RenderPipeline {
+        let format = if hdr { HDR } else { self.color_format };
+        let k = samples.ilog2() as usize;
+        match self.rt.as_ref().filter(|_| traced) {
+            Some(rt) => {
+                let cell = &rt.run_pipes[emissive as usize][shade as usize][hdr as usize][k];
+                // (#788 phase 3: a wet race's worker builds it; not the emissive one yet)
+                if cell.get().is_none() && !emissive {
+                    self.adopt_race_warm(true);
+                }
+                cell.built("traced running-drop pipeline", || rt_run_build(&self.device, &self.src, rt.shader(&self.device), &rt.layout, format, samples, shade, emissive))
+            }
+            None => {
+                let cell = &self.run_pipes[shade as usize][hdr as usize][k];
+                // (a pipeline the loading screen's worker is building is waited for, as `remaster_set`)
+                if cell.get().is_none() {
+                    self.adopt_race_warm(true);
+                }
+                cell.built("running-drop pipeline", || run_pipe_build(&self.device, &self.src, format, samples, shade))
+            }
+        }
     }
 
     /// REMASTER ray tracing (#739): the see-through glass's pipelines that trace (`Pass::GlassSee` without and with the
@@ -7125,10 +8490,14 @@ impl Gpu {
         let layouts = rt.see_layouts.as_ref()?;
         let format = if hdr { HDR } else { self.color_format };
         let ms = (samples > 1) as usize;
-        Some(rt.see_pipes[hdr as usize][samples.ilog2() as usize].get_or_init(|| {
-            let module = rt.see_shader[ms].get_or_init(|| self.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("water shader with ray tracing"), source: wgpu::ShaderSource::Wgsl(water_rt_text(ms == 1).into()) }));
-            let c = PipeCtx { device: &self.device, src: &self.src, color_format: format, samples, remaster: true, water: Some((module, &layouts[ms])), grass: None, alpha_out: false, shade: false };
-            [false, true].map(|split| scene_pipe(&c, wgpu::PrimitiveTopology::TriangleList, "see-through glass traced", Pass::GlassSee, split))
+        let cell = &rt.see_pipes[hdr as usize][samples.ilog2() as usize];
+        // (#788 phase 3: the race-warm worker builds them once the race's scene is up)
+        if cell.get().is_none() {
+            self.adopt_race_warm(true);
+        }
+        Some(cell.built("traced see-through pipelines", || {
+            let module = rt.see_shader[ms].built("traced see-through shader", || rt_see_shader_build(&self.device, water_rt_text(ms == 1)));
+            rt_see_build(&self.device, &self.src, module, &layouts[ms], format, samples)
         }))
     }
 
@@ -7140,17 +8509,21 @@ impl Gpu {
         let layouts = rt.see_layouts.as_ref()?;
         let format = if hdr { HDR } else { self.color_format };
         let ms = (samples > 1) as usize;
-        Some(rt.water_pipes[hdr as usize][samples.ilog2() as usize].get_or_init(|| {
-            let module = rt.see_shader[ms].get_or_init(|| self.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("water shader with ray tracing"), source: wgpu::ShaderSource::Wgsl(water_rt_text(ms == 1).into()) }));
-            let c = PipeCtx { device: &self.device, src: &self.src, color_format: format, samples, remaster: true, water: Some((module, &layouts[ms])), grass: None, alpha_out: false, shade: false };
-            [Pass::Wet, Pass::Water].map(|pass| scene_pipe(&c, wgpu::PrimitiveTopology::TriangleList, "water traced", pass, false))
+        let cell = &rt.water_pipes[hdr as usize][samples.ilog2() as usize];
+        // (#788 phase 3: the race-warm worker builds them once the race's scene is up)
+        if cell.get().is_none() {
+            self.adopt_race_warm(true);
+        }
+        Some(cell.built("traced water pipelines", || {
+            let module = rt.see_shader[ms].built("traced water shader", || rt_see_shader_build(&self.device, water_rt_text(ms == 1)));
+            rt_water_build(&self.device, &self.src, module, &layouts[ms], format, samples)
         }))
     }
 
     /// REMASTER menu car preview: pipelines for its offscreen frame, which keep the coverage alpha (no water or
     /// grass: the preview draws cars only)
     fn studio_pipes(&self, samples: u32) -> &Pipes {
-        self.studio_pipes.get_or_init(|| scene_pipes(&self.device, &self.src, self.color_format, samples, true, None, None, true, false))
+        self.studio_pipes.built("studio pipelines", || scene_pipes(&self.device, &self.src, self.color_format, samples, true, None, None, true, false))
     }
 
     /// DEBUG Constants page (#398): build every shader again from `shaders` (the WGSL overrides of
@@ -7172,6 +8545,7 @@ impl Gpu {
         *self.race_warm.get_mut() = None;
         self.remaster = Default::default();
         self.remaster_shade = Default::default();
+        self.run_pipes = Default::default();
         if let Some(rt) = &mut self.rt {
             rt.reset_shaders();
         }
@@ -7251,7 +8625,75 @@ impl Gpu {
 
     /// REMASTER: the sampler group for an anisotropy (the nearest level at or below it)
     fn aniso_bind(&self, a: u16) -> &wgpu::BindGroup {
-        &self.aniso[RemasterView::ANISOTROPY_LEVELS.iter().rposition(|&l| l <= a).unwrap_or(0)]
+        &self.car_water.get().map_or(&self.aniso, |w| &w.groups)[RemasterView::ANISOTROPY_LEVELS.iter().rposition(|&l| l <= a).unwrap_or(0)]
+    }
+
+    /// REMASTER rain (#770 phase 4): the running drops of `f`'s cars into `tex_carwater`: the texture on first use (bind
+    /// group 1 holds it from then on), all of an atlas the first time its layers show it, afterwards the tiles a step has
+    /// changed (`Atlas::tiles`, joined into rectangles: a copy costs more than its bytes). False when no car has drops (the
+    /// shader reads `car_bead.w` = 0 then).
+    fn upload_car_water(&self, f: &Frame) -> bool {
+        use crate::carwater::{ATLAS_BAND, ATLAS_COLS, ATLAS_H, ATLAS_SLOTS, ATLAS_TILE, ATLAS_W};
+        if f.car_water.is_empty() {
+            return false;
+        }
+        let gw = self.car_water.built("car water", || {
+            let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("car water"),
+                size: wgpu::Extent3d { width: ATLAS_W as u32, height: ATLAS_H as u32, depth_or_array_layers: 2 * ATLAS_SLOTS as u32 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
+            let groups = aniso_groups(&self.device, &self.aniso_layout, &self.aniso_samplers, &self.mat_view, &view);
+            CarWaterGpu { tex, view, groups, seen: Default::default() }
+        });
+        for w in f.car_water.iter().filter(|w| (w.layer as usize) < ATLAS_SLOTS) {
+            let a = w.atlas.lock().unwrap_or_else(|e| e.into_inner());
+            let seen = gw.seen[w.layer as usize].get();
+            let since = if seen.0 == a.id { seen.1 } else { 0 };
+            if since == a.version {
+                continue;
+            }
+            let bands = a.rows.div_ceil(ATLAS_BAND);
+            for (k, data) in [&a.state, &a.heads].into_iter().enumerate() {
+                let changed = |band: usize, c0: usize, c1: usize| (c0..c1).all(|c| a.tiles[k][band * ATLAS_COLS + c] > since);
+                let mut done = vec![false; bands * ATLAS_COLS];
+                for band in 0..bands {
+                    let mut c = 0;
+                    while c < ATLAS_COLS {
+                        if done[band * ATLAS_COLS + c] || !changed(band, c, c + 1) {
+                            c += 1;
+                            continue;
+                        }
+                        // a run of changed tiles along the band, and the bands under it that changed over the same run
+                        let c0 = c;
+                        while c < ATLAS_COLS && !done[band * ATLAS_COLS + c] && changed(band, c, c + 1) {
+                            c += 1;
+                        }
+                        let mut b1 = band + 1;
+                        while b1 < bands && changed(b1, c0, c) && (c0..c).all(|x| !done[b1 * ATLAS_COLS + x]) {
+                            b1 += 1;
+                        }
+                        (band..b1).for_each(|b| done[b * ATLAS_COLS + c0..b * ATLAS_COLS + c].fill(true));
+                        let (y0, y1) = (band * ATLAS_BAND, (b1 * ATLAS_BAND).min(ATLAS_H));
+                        let (x0, wide) = (c0 * ATLAS_TILE, (c - c0) * ATLAS_TILE);
+                        self.queue.write_texture(
+                            wgpu::TexelCopyTextureInfo { texture: &gw.tex, mip_level: 0, origin: wgpu::Origin3d { x: x0 as u32, y: y0 as u32, z: 2 * w.layer as u32 + k as u32 }, aspect: wgpu::TextureAspect::All },
+                            &data[(y0 * ATLAS_W + x0) * 4..((y1 - 1) * ATLAS_W + x0 + wide) * 4],
+                            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(ATLAS_W as u32 * 4), rows_per_image: Some((y1 - y0) as u32) },
+                            wgpu::Extent3d { width: wide as u32, height: (y1 - y0) as u32, depth_or_array_layers: 1 },
+                        );
+                    }
+                }
+            }
+            gw.seen[w.layer as usize].set((a.id, a.version));
+        }
+        true
     }
 
     /// REMASTER main-view targets for this frame (rebuilt on a size or option change).
@@ -7468,7 +8910,7 @@ impl Gpu {
                     src,
                 }
             });
-            *self.targets.borrow_mut() = Some(Targets { key, msaa, depth, vblur, ssao, vol, scene, hi, ldr, smaa, taa, bloom, water, dof, soft: OnceCell::new(), lens: OnceCell::new() });
+            *self.targets.borrow_mut() = Some(Targets { key, msaa, depth, vblur, ssao, vol, scene, hi, ldr, smaa, taa, bloom, water, dof, soft: OnceCell::new(), lens: OnceCell::new(), sun_pre: OnceCell::new(), sunbeam: OnceCell::new() });
         }
         std::cell::Ref::map(self.targets.borrow(), |t| t.as_ref().unwrap())
     }
@@ -7478,15 +8920,15 @@ impl Gpu {
         if self.post.get().is_none() {
             self.adopt_race_warm(true);
         }
-        self.post.get_or_init(|| post_pipeline(&self.device, self.color_format))
+        self.post.built("post pipeline", || post_pipeline(&self.device, self.color_format))
     }
 
     fn smaa_pipes(&self) -> &Smaa {
-        self.smaa.get_or_init(|| smaa_pipeline(&self.device, self.color_format))
+        self.smaa.built("SMAA pipelines", || smaa_pipeline(&self.device, self.color_format))
     }
 
     fn taa_pipes(&self) -> &Taa {
-        self.taa.get_or_init(|| taa_pipeline(&self.device, self.color_format))
+        self.taa.built("TAA pipeline", || taa_pipeline(&self.device, self.color_format))
     }
 
     /// REMASTER TAA: the history is stale (TAA was not drawn this frame)
@@ -7512,7 +8954,7 @@ impl Gpu {
     }
 
     fn aa_pipes(&self) -> &Aa {
-        self.aa.get_or_init(|| aa_pipeline(&self.device, self.color_format))
+        self.aa.built("AA pipeline", || aa_pipeline(&self.device, self.color_format))
     }
 
     /// REMASTER SSAA: the size the scene is drawn at, `scale` times the output, never above the
@@ -7570,7 +9012,7 @@ impl Gpu {
 
     /// REMASTER rain camera droplets (#201 phase 6c): `LensGpu`, built on the first frame with a wet lens.
     fn lens_gpu(&self) -> &LensGpu {
-        self.lens.get_or_init(|| {
+        self.lens.built("lens drops", || {
             let d = &self.device;
             let shader = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("lens drops"), source: wgpu::ShaderSource::Wgsl(crate::shaders::src("lens.wgsl")) });
             let vf = wgpu::ShaderStages::VERTEX_FRAGMENT;
@@ -7623,7 +9065,7 @@ impl Gpu {
     }
 
     fn bloom_pipes(&self) -> &Bloom {
-        self.bloom.get_or_init(|| bloom_pipeline(&self.device))
+        self.bloom.built("bloom pipelines", || bloom_pipeline(&self.device))
     }
 
     /// REMASTER grass shader (shader.wgsl plus grass.wgsl; the Remaster layout, no bindings of
@@ -7632,7 +9074,7 @@ impl Gpu {
         if self.grass.get().is_none() {
             self.adopt_race_warm(true);
         }
-        self.grass.get_or_init(|| grass_module(&self.device, grass_text()))
+        self.grass.built("grass shader", || grass_module(&self.device, grass_text()))
     }
 
     /// REMASTER water resources (`WaterGpu`), built on first use
@@ -7640,7 +9082,7 @@ impl Gpu {
         if self.water.get().is_none() {
             self.adopt_race_warm(true);
         }
-        self.water.get_or_init(|| water_build(&self.device, &self.queue, &self.src.water_groups[0], water_texts()))
+        self.water.built("water", || water_build(&self.device, &self.queue, &self.src.water_groups[0], water_texts()))
     }
 }
 
@@ -7664,11 +9106,11 @@ fn water_text(scene: String, msaa: bool) -> String {
 }
 
 /// REMASTER soft particles (#201 phase 4): the shader text per depth kind [single, multisampled] (shader.wgsl plus
-/// soft.wgsl)
+/// soft.wgsl, beam.wgsl, rain.wgsl: #774 the rain drops' `fs_rain_soft`, rainveil.wgsl: the distant rain's `fs_rainveil`, and #839 sunbeam.wgsl: the sun beams' `fs_sunbeam`)
 fn soft_texts() -> [String; 2] {
     [false, true].map(|msaa| {
         let ty = if msaa { "texture_depth_multisampled_2d" } else { "texture_depth_2d" };
-        format!("{}\n{}\n{}", crate::shaders::scene(), crate::shaders::src("soft.wgsl").replace("DEPTH_TEX", ty), crate::shaders::src("beam.wgsl"))
+        format!("{}\n{}\n{}\n{}\n{}\n{}", crate::shaders::scene(), crate::shaders::src("soft.wgsl").replace("DEPTH_TEX", ty), crate::shaders::src("beam.wgsl"), crate::shaders::src("rain.wgsl"), crate::shaders::src("rainveil.wgsl"), crate::shaders::src("sunbeam.wgsl"))
     })
 }
 
@@ -7748,9 +9190,13 @@ fn water_build(d: &wgpu::Device, queue: &wgpu::Queue, group: &wgpu::BindGroupLay
             view_formats: &[],
         })
         .create_view(&Default::default());
-    let parts = WaterParts { normal, foam, sampler, film, ocean: crate::ocean_fft::OceanFft::new(d), repeat };
+    // REMASTER rain (#744 phase 2): the water map's window and levels, written in a wet race only (a dry one never reads them)
+    let store = |label, size| d.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+    let road_cells = store("road water window", (crate::roadwater::WIN as u64).pow(2) * crate::roadwater::WORDS as u64 * 4);
+    let road_levels = store("road water levels", crate::roadwater::MAX_BASINS as u64 * 4);
+    let parts = WaterParts { normal, foam, sampler, film, ocean: crate::ocean_fft::OceanFft::new(d), repeat, road_cells, road_levels };
     let dummy = water_bind(d, group, &tex("water no scene", wgpu::TextureFormat::Rgba8Unorm), &tex("water no depth", DEPTH), &parts, &no_fog);
-    WaterGpu { modules, parts, no_fog, dummy, film_state: RefCell::new(FilmState::default()) }
+    WaterGpu { modules, parts, no_fog, dummy, film_state: RefCell::new(FilmState::default()), road_state: RefCell::new(RoadWaterState::default()) }
 }
 
 impl Gpu {
@@ -7759,7 +9205,7 @@ impl Gpu {
     /// writes the car footprints with max blending; both read one small uniform
     /// (`TrailUniform`: the edge map's transform, the step, the sim time).
     fn trail_gpu(&self) -> &TrailGpu {
-        self.trail.get_or_init(|| {
+        self.trail.built("water trails", || {
             let d = &self.device;
             let shader = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("grass trail"), source: wgpu::ShaderSource::Wgsl(crate::shaders::src("trail.wgsl")) });
             let group = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -7874,6 +9320,40 @@ impl Gpu {
         map
     }
 
+    /// REMASTER rain (#744 phase 2): bring the water map's window and levels to the frame (`roadwater`): the basins' levels
+    /// every frame (a few KB), the window (`roadwater::WIN` cells round the spot `ROADWATER_AHEAD` in front of the camera)
+    /// when that spot is `ROADWATER_SHIFT` from its centre, the camera's height `ROADWATER_RISE` from its layers' or the map
+    /// another. Returns `Globals::road_water` (0 = no map water: the wet road draws no puddles or streams).
+    fn road_water_pass(&self, f: &Frame, cam: &Camera) -> [f32; 4] {
+        let w = self.water_gpu();
+        let Some(rw) = f.road_water else {
+            // (a wet race without map water: the next view of it reads none either)
+            *w.road_state.borrow_mut() = RoadWaterState::default();
+            return [0.0; 4];
+        };
+        // (the camera is in view space: game z negated)
+        let fwd = cam.forward();
+        let want = Vec2::new(cam.pos.x, -cam.pos.z) + Vec2::new(fwd.x, -fwd.z).normalize_or_zero() * ROADWATER_AHEAD.get();
+        let map = std::sync::Arc::as_ptr(&rw.map) as usize;
+        let mut st = w.road_state.borrow_mut();
+        if st.map != map || st.centre.distance(want) > ROADWATER_SHIFT.get() || (st.y - cam.pos.y).abs() > ROADWATER_RISE.get() {
+            let t0 = std::time::Instant::now();
+            let win = crate::roadwater::Window::build(&rw.map, want, cam.pos.y);
+            self.queue.write_buffer(&w.parts.road_cells, 0, bytemuck::cast_slice(&win.words));
+            log::debug!(target: "render", "road water window at ({:.0}, {:.0}) built in {:.2} ms", want.x, want.y, t0.elapsed().as_secs_f64() * 1e3);
+            *st = RoadWaterState { map, y: cam.pos.y, centre: want, globals: win.globals() };
+        }
+        if !rw.levels.is_empty() {
+            self.queue.write_buffer(&w.parts.road_levels, 0, bytemuck::cast_slice(&rw.levels));
+        }
+        st.globals
+    }
+
+    /// REMASTER rain (#744 phase 2): the water map's window as the main view last left it (0 = none yet).
+    fn road_water_map(&self) -> [f32; 4] {
+        self.water.get().map_or([0.0; 4], |w| w.road_state.borrow().globals)
+    }
+
     /// REMASTER rain (#201 phase 4): the tyre-film window's transform as the main view last left it (0 = none yet).
     fn film_map(&self) -> [f32; 4] {
         let span = FILM_SIZE as f32 * FILM_TEXEL;
@@ -7935,7 +9415,7 @@ impl Gpu {
     /// REMASTER Ultra grass blades: the placement pipeline, the record and indirect-args buffers
     /// and the draw's record group, built on first use (64 MB of records, kept alive).
     fn blade_gpu(&self) -> &BladeGpu {
-        self.blades.get_or_init(|| {
+        self.blades.built("grass blades", || {
             use crate::procgen::grass::{BLADE_SEGMENTS, ULTRA_MAX_BLADES};
             let d = &self.device;
             let compute = d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -7959,7 +9439,7 @@ impl Gpu {
     /// `fs_blade_shade`).
     fn blade_pipe(&self, samples: u32, hdr: bool, shade: bool) -> &wgpu::RenderPipeline {
         let bg = self.blade_gpu();
-        bg.draw[shade as usize][hdr as usize][samples.ilog2() as usize].get_or_init(|| {
+        bg.draw[shade as usize][hdr as usize][samples.ilog2() as usize].built("grass blade pipeline", || {
             let format = if hdr { HDR } else { self.color_format };
             let constants = blade_constants();
             self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -7983,7 +9463,7 @@ impl Gpu {
 
     /// REMASTER rain (#201 phases 3, 4b): the rain streaks' and spray drops' shader module and pipelines.
     fn rain_gpu(&self) -> &RainGpu {
-        self.rain.get_or_init(|| RainGpu {
+        self.rain.built("rain shader", || RainGpu {
             // (the spray drops' fragment stage is in the same module: one compile)
             module: self.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("rain shader"), source: wgpu::ShaderSource::Wgsl(format!("{}\n{}\n{}", crate::shaders::scene(), crate::shaders::src("rain.wgsl"), crate::shaders::src("spray.wgsl")).into()) }),
             draw: Default::default(),
@@ -7995,7 +9475,7 @@ impl Gpu {
     /// instance index (rain.wgsl), alpha blended, depth tested and not written, both faces.
     fn rain_pipe(&self, samples: u32, hdr: bool) -> &wgpu::RenderPipeline {
         let rg = self.rain_gpu();
-        rg.draw[hdr as usize][samples.ilog2() as usize].get_or_init(|| {
+        rg.draw[hdr as usize][samples.ilog2() as usize].built("rain pipeline", || {
             let format = if hdr { HDR } else { self.color_format };
             self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("rain streaks"),
@@ -8017,22 +9497,23 @@ impl Gpu {
     }
 
     /// REMASTER wheel spray (#201 phase 4b): the spray drops' streaks for a target, CPU quads (`drop_quads`) through
-    /// `vs_remaster` into spray.wgsl `fs_spray`, alpha blended, depth tested and not written, both faces.
-    fn spray_pipe(&self, samples: u32, hdr: bool) -> &wgpu::RenderPipeline {
+    /// spray.wgsl `vs_spray` (`vs_remaster`, #767 phase 5: with the drop's cluster in `env`) into `fs_spray`, alpha blended, depth tested and not written, both faces. `sheet` (#767
+    /// phase 3): the same for the tyres' water sheets (`sheet_quads`, `fs_sheet`).
+    fn spray_pipe(&self, sheet: bool, samples: u32, hdr: bool) -> &wgpu::RenderPipeline {
         let rg = self.rain_gpu();
-        rg.spray[hdr as usize][samples.ilog2() as usize].get_or_init(|| {
+        rg.spray[sheet as usize][hdr as usize][samples.ilog2() as usize].built("spray pipeline", || {
             let format = if hdr { HDR } else { self.color_format };
             let vbuf = wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<Vertex>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &SCENE_ATTRS };
             self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("spray drops"),
+                label: Some(if sheet { "spray sheets" } else { "spray drops" }),
                 layout: Some(&self.src.remaster_layout),
-                vertex: wgpu::VertexState { module: &rg.module, entry_point: Some("vs_remaster"), compilation_options: Default::default(), buffers: &[Some(vbuf)] },
+                vertex: wgpu::VertexState { module: &rg.module, entry_point: Some("vs_spray"), compilation_options: Default::default(), buffers: &[Some(vbuf)] },
                 primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
                 depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH, depth_write_enabled: Some(false), depth_compare: Some(wgpu::CompareFunction::LessEqual), stencil: Default::default(), bias: Default::default() }),
                 multisample: wgpu::MultisampleState { count: samples, mask: !0, alpha_to_coverage_enabled: false },
                 fragment: Some(wgpu::FragmentState {
                     module: &rg.module,
-                    entry_point: Some("fs_spray"),
+                    entry_point: Some(if sheet { "fs_sheet" } else { "fs_spray" }),
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState::ALPHA_BLENDING), write_mask: wgpu::ColorWrites::COLOR })],
                 }),
@@ -8043,10 +9524,155 @@ impl Gpu {
     }
 
     fn soft_gpu(&self) -> &SoftGpu {
-        self.soft.get_or_init(|| SoftGpu {
+        self.soft.built("soft particles shader", || SoftGpu {
             modules: soft_texts().map(|t| self.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("soft particles shader"), source: wgpu::ShaderSource::Wgsl(t.into()) })),
             draw: Default::default(),
             beam: Default::default(),
+            rain: Default::default(),
+            veil: Default::default(),
+            sunbeam: Default::default(),
+            sunbeam_half: Default::default(),
+            sunbeam_blur: Default::default(),
+            sunbeam_up: Default::default(),
+        })
+    }
+
+    /// REMASTER distant rain (#774 phase 2): the soft pass's veil pipeline: one full-screen triangle (`vs_sky`), rainveil.wgsl
+    /// `fs_rainveil` sorting its shells against the depth it reads (no depth test, none written), premultiplied alpha.
+    fn soft_veil_pipe(&self, samples: u32, hdr: bool) -> &wgpu::RenderPipeline {
+        let sg = self.soft_gpu();
+        let msaa = (samples > 1) as usize;
+        sg.veil[hdr as usize][samples.ilog2() as usize].built("veil pipeline", || {
+            let format = if hdr { HDR } else { self.color_format };
+            let over = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add };
+            self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("distant rain"),
+                layout: Some(&self.src.soft_layouts[msaa]),
+                vertex: wgpu::VertexState { module: &sg.modules[msaa], entry_point: Some("vs_sky"), compilation_options: Default::default(), buffers: &[] },
+                primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+                depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH, depth_write_enabled: Some(false), depth_compare: Some(wgpu::CompareFunction::Always), stencil: Default::default(), bias: Default::default() }),
+                multisample: wgpu::MultisampleState { count: samples, mask: !0, alpha_to_coverage_enabled: false },
+                fragment: Some(wgpu::FragmentState {
+                    module: &sg.modules[msaa],
+                    entry_point: Some("fs_rainveil"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState { color: over, alpha: over }), write_mask: wgpu::ColorWrites::COLOR })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        })
+    }
+
+    /// REMASTER sun beams (#839): the soft pass's sun beam pipeline: one full-screen triangle (`vs_sky`), sunbeam.wgsl
+    /// `fs_sunbeam` marching to the depth it reads (no depth test, none written), added.
+    fn sunbeam_pipe(&self, samples: u32, hdr: bool) -> &wgpu::RenderPipeline {
+        let sg = self.soft_gpu();
+        let msaa = (samples > 1) as usize;
+        sg.sunbeam[hdr as usize][samples.ilog2() as usize].built("sun beam pipeline", || {
+            let format = if hdr { HDR } else { self.color_format };
+            let add = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add };
+            let keep = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add };
+            self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("sun beams"),
+                layout: Some(&self.src.soft_layouts[msaa]),
+                vertex: wgpu::VertexState { module: &sg.modules[msaa], entry_point: Some("vs_sky"), compilation_options: Default::default(), buffers: &[] },
+                primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+                depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH, depth_write_enabled: Some(false), depth_compare: Some(wgpu::CompareFunction::Always), stencil: Default::default(), bias: Default::default() }),
+                multisample: wgpu::MultisampleState { count: samples, mask: !0, alpha_to_coverage_enabled: false },
+                fragment: Some(wgpu::FragmentState {
+                    module: &sg.modules[msaa],
+                    entry_point: Some("fs_sunbeam"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState { color: add, alpha: keep }), write_mask: wgpu::ColorWrites::COLOR })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        })
+    }
+
+    /// REMASTER sun beams (#839 phase 2): a half-size pass's pipeline: one full-screen triangle (`vs_sky`) into
+    /// `SUNBEAM_FORMAT`, single sample, no depth; `blur` None = the march (`fs_sunbeam_half`, soft layout), else the blur
+    /// across (false) or down (true).
+    fn sunbeam_half_pipe(&self, msaa: bool, blur: Option<bool>) -> &wgpu::RenderPipeline {
+        let sg = self.soft_gpu();
+        let m = msaa as usize;
+        let (cell, label, entry, layout) = match blur {
+            None => (&sg.sunbeam_half[m], "sun beams half", "fs_sunbeam_half", &self.src.soft_layouts[m]),
+            Some(down) => (&sg.sunbeam_blur[m][down as usize], "sun beams blur", if down { "fs_sunbeam_blur_v" } else { "fs_sunbeam_blur_h" }, &self.src.sunbeam_blur_layout),
+        };
+        cell.built("sun beam pipeline", || {
+            self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(layout),
+                vertex: wgpu::VertexState { module: &sg.modules[m], entry_point: Some("vs_sky"), compilation_options: Default::default(), buffers: &[] },
+                primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+                depth_stencil: None,
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &sg.modules[m],
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState { format: SUNBEAM_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        })
+    }
+
+    /// REMASTER sun beams (#839 phase 2): the soft pass's upsample pipeline (`sunbeam_pipe`'s, with `fs_sunbeam_up` reading
+    /// the half-size beams).
+    fn sunbeam_up_pipe(&self, samples: u32, hdr: bool) -> &wgpu::RenderPipeline {
+        let sg = self.soft_gpu();
+        let msaa = (samples > 1) as usize;
+        sg.sunbeam_up[hdr as usize][samples.ilog2() as usize].built("sun beam pipeline", || {
+            let format = if hdr { HDR } else { self.color_format };
+            let add = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add };
+            let keep = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add };
+            self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("sun beams upsample"),
+                layout: Some(&self.src.sunbeam_up_layouts[msaa]),
+                vertex: wgpu::VertexState { module: &sg.modules[msaa], entry_point: Some("vs_sky"), compilation_options: Default::default(), buffers: &[] },
+                primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+                depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH, depth_write_enabled: Some(false), depth_compare: Some(wgpu::CompareFunction::Always), stencil: Default::default(), bias: Default::default() }),
+                multisample: wgpu::MultisampleState { count: samples, mask: !0, alpha_to_coverage_enabled: false },
+                fragment: Some(wgpu::FragmentState {
+                    module: &sg.modules[msaa],
+                    entry_point: Some("fs_sunbeam_up"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState { color: add, alpha: keep }), write_mask: wgpu::ColorWrites::COLOR })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        })
+    }
+
+    /// REMASTER rain drops (#774 phase 1): the soft pass's rain pipeline (`rain_pipe`'s, with `fs_rain_soft` fading each
+    /// drop into the depth behind it).
+    fn soft_rain_pipe(&self, samples: u32, hdr: bool) -> &wgpu::RenderPipeline {
+        let sg = self.soft_gpu();
+        let msaa = (samples > 1) as usize;
+        sg.rain[hdr as usize][samples.ilog2() as usize].built("soft rain pipeline", || {
+            let format = if hdr { HDR } else { self.color_format };
+            self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("soft rain drops"),
+                layout: Some(&self.src.soft_layouts[msaa]),
+                vertex: wgpu::VertexState { module: &sg.modules[msaa], entry_point: Some("vs_rain"), compilation_options: Default::default(), buffers: &[] },
+                primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, cull_mode: None, ..Default::default() },
+                depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH, depth_write_enabled: Some(false), depth_compare: Some(wgpu::CompareFunction::LessEqual), stencil: Default::default(), bias: Default::default() }),
+                multisample: wgpu::MultisampleState { count: samples, mask: !0, alpha_to_coverage_enabled: false },
+                fragment: Some(wgpu::FragmentState {
+                    module: &sg.modules[msaa],
+                    entry_point: Some("fs_rain_soft"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState::ALPHA_BLENDING), write_mask: wgpu::ColorWrites::COLOR })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
         })
     }
 
@@ -8055,7 +9681,7 @@ impl Gpu {
     fn beam_pipe(&self, samples: u32, hdr: bool) -> &wgpu::RenderPipeline {
         let sg = self.soft_gpu();
         let msaa = (samples > 1) as usize;
-        sg.beam[hdr as usize][samples.ilog2() as usize].get_or_init(|| {
+        sg.beam[hdr as usize][samples.ilog2() as usize].built("beam pipeline", || {
             let format = if hdr { HDR } else { self.color_format };
             let vbuf = wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<BeamVertex>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &BEAM_ATTRS };
             let add = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add };
@@ -8084,7 +9710,7 @@ impl Gpu {
     fn soft_smoke_pipe(&self, samples: u32, hdr: bool) -> &wgpu::RenderPipeline {
         let sg = self.soft_gpu();
         let msaa = (samples > 1) as usize;
-        sg.draw[hdr as usize][samples.ilog2() as usize].get_or_init(|| {
+        sg.draw[hdr as usize][samples.ilog2() as usize].built("smoke pipeline", || {
             let format = if hdr { HDR } else { self.color_format };
             let vbuf = wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<Vertex>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &SCENE_ATTRS };
             self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -8139,7 +9765,7 @@ impl Gpu {
     }
 
     fn atmosphere(&self) -> &crate::atmosphere::Atmosphere {
-        self.atmosphere.get_or_init(|| crate::atmosphere::Atmosphere::new(&self.device))
+        self.atmosphere.built("atmosphere", || crate::atmosphere::Atmosphere::new(&self.device))
     }
 
     /// REMASTER Dynamic sky clouds (holds views of the atmosphere's captures: dropped with it)
@@ -8148,14 +9774,14 @@ impl Gpu {
         if self.cumulus.get().is_none() {
             self.adopt_race_warm(true);
         }
-        self.cumulus.get_or_init(|| {
+        self.cumulus.built("clouds", || {
             let atm = self.atmosphere();
             cumulus_build(&self.device, &self.queue, atm.clear_view(), atm.composed_target(), &self.src.sky_group, &self.cloud_shade)
         })
     }
 
     fn volfog(&self) -> &crate::volfog::VolFog {
-        self.volfog.get_or_init(|| {
+        self.volfog.built("volumetric fog", || {
             let m = self.shaft_map();
             crate::volfog::VolFog::new(&self.device, &m.view, &m.sampler, &self.cloud_shade)
         })
@@ -8166,7 +9792,7 @@ impl Gpu {
         if self.ssao.get().is_none() {
             self.adopt_race_warm(true);
         }
-        self.ssao.get_or_init(|| ssao_pipeline(&self.device))
+        self.ssao.built("ambient occlusion pipelines", || ssao_pipeline(&self.device))
     }
 
     /// Lens-flare visibility (flarevis.wgsl, both modes; #123): after the opaque scene, each
@@ -8179,7 +9805,7 @@ impl Gpu {
         if self.flare_vis[msaa as usize].get().is_none() {
             self.adopt_race_warm(true);
         }
-        let (layout, pipe) = self.flare_vis[msaa as usize].get_or_init(|| flare_vis_build(&self.device, msaa));
+        let (layout, pipe) = self.flare_vis[msaa as usize].built("flare visibility pipeline", || flare_vis_build(&self.device, msaa));
         let d = &self.device;
         let params = d.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("flare visibility"), contents: bytemuck::cast_slice(&[NEAR, far, FLARE_CLEARANCE.get(), 0.0]), usage: wgpu::BufferUsages::UNIFORM });
         let lights_buf = d.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("flare lights"), contents: bytemuck::cast_slice(lights), usage: wgpu::BufferUsages::STORAGE });
@@ -8203,7 +9829,7 @@ impl Gpu {
     /// output (the pass has the scene's depth attached, so the pipeline declares it, unused)
     fn ssao_apply(&self, samples: u32, hdr: bool) -> &wgpu::RenderPipeline {
         let s = self.ssao_pipes();
-        s.apply[samples.ilog2() as usize][hdr as usize].get_or_init(|| {
+        s.apply[samples.ilog2() as usize][hdr as usize].built("ambient occlusion apply pipeline", || {
             let format = if hdr { HDR } else { self.color_format };
             let pl = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("ssao apply"), bind_group_layouts: &[Some(&s.apply_layout)], immediate_size: 0 });
             // scene * visibility
@@ -8231,11 +9857,11 @@ impl Gpu {
     }
 
     fn dof_pipes(&self) -> &DofPipes {
-        self.dof.get_or_init(|| dof_pipeline(&self.device, self.color_format))
+        self.dof.built("depth of field pipelines", || dof_pipeline(&self.device, self.color_format))
     }
 
     fn vel_blur(&self) -> &VelBlur {
-        self.vel_blur.get_or_init(|| vel_blur_pipeline(&self.device))
+        self.vel_blur.built("velocity blur pipelines", || vel_blur_pipeline(&self.device))
     }
 }
 
@@ -8256,6 +9882,33 @@ fn dome_sun(v: &View, s: &GpuScene) -> Option<crate::sky::Dome> {
 /// REMASTER the view draws the Dynamic sky (#439): its sun disc (`Globals::sky_sun`), else None.
 fn dynamic_sun(v: &View, s: &GpuScene) -> Option<[f32; 4]> {
     (v.mode == RenderMode::Remaster && v.remaster.sky == SkySource::Dynamic && !s.tron && s.dome_bound == SkySource::Dynamic).then_some(s.sky_dyn?.1)
+}
+
+/// REMASTER Dynamic sky, the sunlight's colour (#856) [design choice]: the recipe's `sun_tint` as a gamma-space gain of luma 1
+/// (hue only; the luma weights are the shader's), None when it is white or the view has no Dynamic sky. Cars, props, water and
+/// the beams take it through `sky_look`'s sun, the world's baked sun share through `Globals::day` (`split_sun_gain`).
+/// APPROX: the probes' bounce (`view_look`) keeps the untinted sun.
+fn sun_tint(v: &View, s: &GpuScene) -> Option<[f32; 3]> {
+    dynamic_sun(v, s)?;
+    let t = v.remaster.sky_recipe.unwrap_or(s.look.sky).sun_tint.map(|c| c.max(0.0));
+    let l = 0.3 * t[0] + 0.59 * t[1] + 0.11 * t[2];
+    let t = t.map(|c| c / l.max(1e-4));
+    (l > 1e-4 && t.iter().any(|c| (c - 1.0).abs() > 1e-4)).then_some(t)
+}
+
+/// REMASTER Dynamic sky, the sun's hue on the world (#856) [design choice]: the recipe's `sun_hue` (0..1) for `Globals::glow.y`,
+/// under `sun_tint`'s gates (the Dynamic sky, a world with shares, not on a night track's day side), faded by the night as the
+/// daylight is; 0 = off (the bake's hue).
+fn sun_hue_weight(v: &View, s: &GpuScene) -> f32 {
+    if dynamic_sun(v, s).is_none() || s.tris_split.is_none() || s.night.lift > 0.0 {
+        return 0.0;
+    }
+    sun_hue_fade(v.remaster.sky_recipe.unwrap_or(s.look.sky).sun_hue, s.night.amount)
+}
+
+/// `sun_hue_weight`'s value: the recipe's strength (clamped to 0..1) as far as the daylight goes (`1 - night`)
+fn sun_hue_fade(hue: f32, night: f32) -> f32 {
+    (hue.clamp(0.0, 1.0) * (1.0 - night).clamp(0.0, 1.0)).max(0.0)
 }
 
 /// REMASTER the dome's turn (radians, `fog3.y`) and exposure scale (`fog3.z`). HDRI: the track's sun azimuth over the
@@ -8482,6 +10135,10 @@ fn sky_look(v: &View, s: &GpuScene) -> crate::scene::Look {
         l.sun = std::array::from_fn(|i| l.sun[i] * g(k.sun[i]));
         l.specular *= g(luma709(k.sun));
         l.object_ambient = l.object_ambient.map(|c| c * g(k.ambient));
+    }
+    // REMASTER Dynamic sky, the sunlight's colour (#856): before the moon takes over, so a night keeps its own light
+    if let Some(t) = sun_tint(v, s) {
+        l.sun = std::array::from_fn(|i| l.sun[i] * t[i]);
     }
     // REMASTER night versions (#444 phase 5 stage B): a sun placed under the horizon hands the light over to the moon
     if let Some(m) = moon_light(v, &s.look, s.tron).filter(|_| dynamic_sun(v, s).is_some()) {
@@ -8734,6 +10391,107 @@ fn world_shadows_wanted(v: &View, s: &GpuScene) -> bool {
     v.car_shadows() && WORLD_SHADOWS.get() > 0.5 && s.night.amount <= OVERHEAD_DARKNESS.get()
 }
 
+motor_tune::tunable! {
+    /// Sun beams (#839): a probe brick counts as covered, so the beams' pass is drawn when the camera is near it, when one
+    /// of its probes sees less than this share of the sky straight above.
+    /// range: 0..1
+    /// area: Graphics/Sun beams
+    SUNBEAM_COVERED: f32 = 0.5;
+    /// Sun beams (#839): how far along each pixel's view ray the dust is marched (also how near a covered brick the camera
+    /// must be for the pass to run).
+    /// range: 10..200
+    /// unit: m
+    /// area: Graphics/Sun beams
+    SUNBEAM_REACH: f32 = 120.0;
+    /// Sun beams (#839): the beams' brightness per unit of the track's dust (the fog file's `Dust`).
+    /// range: 0..50
+    /// area: Graphics/Sun beams
+    SUNBEAM_GAIN: f32 = 6.0;
+    /// Sun beams (#839): the dust's forward scattering (Henyey-Greenstein g): higher = brighter looking towards the sun.
+    /// range: 0..0.95
+    /// area: Graphics/Sun beams
+    SUNBEAM_G: f32 = 0.6;
+    /// Sun beams (#839): the share of the light the dust scatters evenly, so the beams still show looking away from the sun.
+    /// range: 0..1
+    /// area: Graphics/Sun beams
+    SUNBEAM_EVEN: f32 = 0.065;
+    /// Sun beams (#839): the air is fully dusty where the probes' open sky above is this share or less (under a roof; the
+    /// Olympos tunnel's air reads 0 to 0.2).
+    /// range: 0..1
+    /// area: Graphics/Sun beams
+    SUNBEAM_OPEN_DUSTY: f32 = 0.1;
+    /// Sun beams (#839): the air is dust-free from this share of open sky above (the open road; under the gaps of the
+    /// Olympos start canopy 0.25 to 0.5).
+    /// range: 0..1
+    /// area: Graphics/Sun beams
+    SUNBEAM_OPEN_CLEAR: f32 = 0.5;
+    /// Sun beams (#839): over how many metres outside a dust zone (the fog file's `DustZone`) the dust eases back to the
+    /// track's own.
+    /// range: 0..50
+    /// unit: m
+    /// area: Graphics/Sun beams
+    SUNBEAM_ZONE_FADE: f32 = 15.0;
+    /// Sun beams (#848): the air is dusty only where it is closed in as well as roofed: fully where the probes' sky
+    /// visibility (all directions, 1 in the open) is this or less (the Olympos tunnel's road reads under 0.2).
+    /// range: 0..1
+    /// area: Graphics/Sun beams
+    SUNBEAM_ENCLOSED_DUSTY: f32 = 0.2;
+    /// Sun beams (#848): the air is dust-free from this sky visibility, however roofed (under Atlantika's footbridges,
+    /// overpasses and overhangs 0.27 to 0.45). Also which bricks start the pass, listed when the probes are uploaded.
+    /// range: 0..1
+    /// area: Graphics/Sun beams
+    SUNBEAM_ENCLOSED_CLEAR: f32 = 0.3;
+    /// Sun beams (#839 phase 2): march at half size, blur and upsample by depth (off: the full-size march, grainy and
+    /// dearer; the debug view `--wgsl SUNBEAM_DEBUG=1` needs it off).
+    /// area: Graphics/Sun beams
+    SUNBEAM_HALF: bool = true;
+}
+
+/// REMASTER sun beams (#848): the probes' sky visibility at which the air is fully dusty / dust-free, ordered
+fn sunbeam_enclosed() -> (f32, f32) {
+    let dusty = SUNBEAM_ENCLOSED_DUSTY.get().clamp(0.0, 0.99);
+    (dusty, SUNBEAM_ENCLOSED_CLEAR.get().max(dusty + 0.01))
+}
+
+/// REMASTER sun beams (#839): the camera is within `reach` of a covered probe brick (`LocalLightGpu::covered`), so the
+/// beams' pass can show something.
+fn sunbeam_near(covered: &[[i32; 3]], eye: Vec3, reach: f32) -> bool {
+    let (b, r2) = (crate::probes::BRICK, reach * reach);
+    covered.iter().any(|c| {
+        let lo = Vec3::new(c[0] as f32, c[1] as f32, c[2] as f32) * b;
+        eye.clamp(lo, lo + Vec3::splat(b)).distance_squared(eye) <= r2
+    })
+}
+
+/// REMASTER sun beams (#839): the frame's `Globals::sunbeam` rows for the option's `percent`, the track's `dust` and the
+/// sun's strength by its elevation (`cascade_sun_fade`) and the track's `zones`; None = nothing to draw.
+fn sunbeam_rows(percent: u32, dust: f32, sun_fade: f32, zones: &[DustZone], tint: [f32; 3]) -> Option<[[f32; 4]; 9]> {
+    let strength = percent as f32 / 100.0 * dust.max(0.0) * SUNBEAM_GAIN.get().max(0.0) * sun_fade.clamp(0.0, 1.0);
+    let dusty = SUNBEAM_OPEN_DUSTY.get().clamp(0.0, 0.99);
+    let clear = SUNBEAM_OPEN_CLEAR.get().max(dusty + 0.01);
+    if strength <= 0.0 {
+        return None;
+    }
+    let mut rows = [[0.0; 4]; 9];
+    rows[0] = [strength, SUNBEAM_REACH.get().max(1.0), SUNBEAM_G.get().clamp(0.0, 0.95), SUNBEAM_EVEN.get().clamp(0.0, 1.0)];
+    let mut n = 0;
+    for z in zones.iter().filter(|z| z.radius > 0.0).take(MAX_DUST_ZONES) {
+        // (view space: game z negated)
+        rows[2 + n] = [z.at[0], z.at[1], -z.at[2], z.radius];
+        rows[6][n] = z.factor.max(0.0);
+        n += 1;
+    }
+    rows[1] = [dusty, clear, n as f32, SUNBEAM_ZONE_FADE.get().max(0.1)];
+    let (enc_dusty, enc_clear) = sunbeam_enclosed();
+    rows[7] = [enc_dusty, enc_clear, 0.0, 0.0];
+    // #856: the beams' colour gain, hue only (a non-positive tint = white)
+    let t = tint.map(|c| c.max(0.0));
+    let l = 0.3 * t[0] + 0.59 * t[1] + 0.11 * t[2];
+    let t = if l > 1e-4 { t.map(|c| c / l) } else { [1.0; 3] };
+    rows[8] = [t[0], t[1], t[2], 0.0];
+    Some(rows)
+}
+
 /// REMASTER shelter (#641): how far the scene's probe volume is shown (0 = off or not baked yet, fades in to 1); `Globals::local.w`,
 /// and the velocity blur's car-shadow factor follows it (#650).
 fn local_fade(v: &View, s: &GpuScene) -> f32 {
@@ -8747,6 +10505,15 @@ fn local_fade(v: &View, s: &GpuScene) -> f32 {
 /// dry race and in Classic, so neither changes.
 fn rain_look(v: &View, s: &GpuScene) -> Option<crate::weather::WeatherLook> {
     s.look.weather.filter(|_| v.mode == RenderMode::Remaster).map(|w| v.remaster.weather_tune.unwrap_or(w))
+}
+
+/// REMASTER rain (#778) [design choice]: how brightly the cars' headlights and tail lights burn: the night's amount, or in a
+/// wet race the rain's `WeatherLook::car_lights` if that is more (a day track's lights come on in the rain, light and heavy
+/// alike; a night track keeps its own). Only the cars' (and scene objects') lights ask for it: street lamps, lamp posts,
+/// lighthouse beams, the fog's glow and the shadow modes keep `Night::amount`. Not for the tron cheat.
+fn car_lit(v: &View, s: &GpuScene) -> f32 {
+    let rain = rain_look(v, s).filter(|_| !s.tron).map_or(0.0, |w| w.car_lights.clamp(0.0, 1.0));
+    s.night.amount.max(rain)
 }
 
 /// REMASTER rain (#639) [design choice]: the share of the sun shadows a wet race takes (`RAIN_SUN_SHADOW`, `Globals::storm`
@@ -8954,6 +10721,49 @@ fn day_world(v: &View, s: &GpuScene) -> Option<([f32; 4], [f32; 4])> {
         [d.sun[0].max(0.0) * k, d.sun[1].max(0.0) * k, d.sun[2].max(0.0) * k, w],
         [DAY_WORLD_SKY.get().max(0.0) * w, DAY_LIT_GLASS.get().clamp(0.0, 1.0), (s.look.time_tune.day_neutral * DAY_NEUTRAL_K.get()).clamp(0.0, 1.0) * w, DAY_LIT_LAMP.get().clamp(0.0, 1.0)],
     ))
+}
+
+/// REMASTER RT emissive lights (#842 phase 4, emissive.wgsl `EmU::k` / `t`, 09-remaster 9.53.13) [design choice]: what the
+/// emitters' colours (`emitters::Patch::gpu_colours`) are weighed by at the view's time, per kind (A self-lit corners, B
+/// painted lit, C glow maps), as the main pass draws those surfaces, so they light the scene only while they glow: a night
+/// track's own night lights A and B (`base` 1), dimmed by day as the lit windows (`day_glass`: `DAY_LIT_GLASS` by the day
+/// side's `lift`); a day track has none (`base` 0); a night darker than the track's own (`excess`, `night_light`) brings A
+/// up to full, turns B from its own colour to its texel's (`NIGHT_LIT`, shader.wgsl `mix(c, NIGHT_LIT, g.night.w)`) and
+/// lights C (the glow maps, `NIGHT_EMIT`). Returns the own-colour and texel-colour weights.
+fn emit_weights(v: &View, s: &GpuScene) -> ([f32; 3], [f32; 3]) {
+    // (as `day_glass(1, 0)`: `Globals::day_sun.w` is the lift, `day_sky.y` the glass)
+    let lift = day_world(v, s).map_or(0.0, |d| d.0[3]);
+    emit_weights_at(s.look.darkness > 0.0, lift, DAY_LIT_GLASS.get(), night_light(v, s).map_or(0.0, |n| n.1[3]))
+}
+
+/// REMASTER night glow maps (#852, `Globals::glow`) [design choice]: how much of a pack texture's night glow map shows, the
+/// weight of the RT emitters of kind C (`emit_weights`): in Remaster only.
+fn glow_weight(v: &View, s: &GpuScene) -> f32 {
+    if v.mode != RenderMode::Remaster || s.tron {
+        return 0.0;
+    }
+    emit_weights(v, s).0[2]
+}
+
+impl GpuScene {
+    /// REMASTER RT emissive lights (#842 phase 5): the view `v` will run the emissive pass on this scene (`draw`'s
+    /// `emissive_want` without the view's kind): the option on under ray tracing, a scene with emitters and any kind lit at
+    /// the view's time. What the loading screen warms (`warm_race_targets`, `rt_warm_in`).
+    fn emissive_wanted(&self, v: &View) -> bool {
+        self.emit_n > 0 && v.remaster.traced_emissive() && {
+            let w = emit_weights(v, self);
+            w.0.iter().chain(&w.1).any(|&x| x > 0.0)
+        }
+    }
+}
+
+/// `emit_weights` for a night track or not, the day side's `lift`, the lit windows' `glass` by day and the night's `excess`.
+fn emit_weights_at(night_track: bool, lift: f32, glass: f32, excess: f32) -> ([f32; 3], [f32; 3]) {
+    let base = if night_track { 1.0 + (glass.clamp(0.0, 1.0) - 1.0) * lift.clamp(0.0, 1.0) } else { 0.0 };
+    let e = excess.clamp(0.0, 1.0);
+    // (#852) the glow maps (C) shine as the self-lit corners (A) do: a night track's own night has them on
+    let a = base + (1.0 - base) * e;
+    ([a, base * (1.0 - e), a], [0.0, e, 0.0])
 }
 
 /// The world's share gains under the view's time and night (the Globals' `split`, the exposure, the probes' bounce):
@@ -9308,8 +11118,9 @@ struct WorldVerts {
     fix: Vec<(u32, [u8; 8])>,
 }
 
-/// `WorldVerts` on the GPU: the buffer, `off`, `on`, the light split's stream in the same order (`split_buffer`)
-type GpuWorld = (wgpu::Buffer, std::ops::Range<u32>, std::ops::Range<u32>, Option<wgpu::Buffer>);
+/// `WorldVerts` on the GPU: the buffer, `off`, `on`, the light split's stream in the same order (`split_buffer`), (#802) its
+/// runs' bounds (`run_bounds`)
+type GpuWorld = (wgpu::Buffer, std::ops::Range<u32>, std::ops::Range<u32>, Option<wgpu::Buffer>, Runs);
 
 /// REMASTER light split (#444 phase 2): the world's second vertex stream, `Scene::world_shares` in the order of a
 /// world buffer (`src`: its `Scene::tris` index per vertex, `WorldVerts::src`; None = `Scene::tris` itself). #444 phase 3:
@@ -9733,12 +11544,86 @@ struct PipeCtx<'a> {
     grass: Option<&'a wgpu::ShaderModule>,
     alpha_out: bool,
     shade: bool,
+    /// REMASTER rain (#773): the fragment shader with the running drops (shader.wgsl `CAR_RUNNERS`); `Gpu::runner_pipe` only
+    runners: bool,
+    /// REMASTER glass glare (#798 phase 2): the fragment shader with the sun mirrored by the glass (shader.wgsl `GLARE`);
+    /// `Gpu::rt_glare_pipes` only. (#801) The mode: 0 none, 1 traced in the fragment, 2 read from the glare pass
+    glare: u32,
+    /// REMASTER RT emissive lights (#842 phase 2): the fragment shader reads the emissive pass (shader.wgsl `EMISSIVE`);
+    /// `Gpu::rt_glare_pipes` only
+    emissive: bool,
+}
+
+/// The main view's opaque world (#761 phase 1: the draw list of the main pass and of the sun mask's prepass; #805: also
+/// of the sun shadow cascades and the env cube's faces): the world minus the triangles the water surface replaces, then
+/// the world fill, each with its light split stream through `split` where it has one (back to `tri` after). The caller
+/// tests `hide_world` / `cars_only`. (#802, #805) With `cull`, of each only the runs it keeps (`kept_ranges`), in their order.
+fn draw_world_meshes(pass: &mut wgpu::RenderPass<'_>, s: &GpuScene, v: &View, tri: &wgpu::RenderPipeline, split: Option<&wgpu::RenderPipeline>, cull: Option<&RunCull>) {
+    let world = s.world(v);
+    // REMASTER world fill: same pipeline, so fog, SSAO, shadows and lights apply (#444 phase 3: with its light split
+    // stream through the world's split pipeline)
+    let fill = s.fill.as_ref().filter(|_| v.world_fill()).map(|(b, n)| (b, 0..*n, s.fill_split.as_ref(), &s.fill_runs));
+    for (b, r, sb, runs) in std::iter::once(world).chain(fill) {
+        let ranges = world_ranges(runs, r, cull);
+        if ranges.is_empty() {
+            continue;
+        }
+        pass.set_vertex_buffer(0, b.slice(..));
+        // REMASTER light split (#444 phase 2): with its second stream, through the same pipeline state
+        let piped = if let (Some(sb), Some(sp)) = (sb, split) {
+            pass.set_pipeline(sp);
+            pass.set_vertex_buffer(1, sb.slice(..));
+            true
+        } else {
+            false
+        };
+        for r in ranges {
+            pass.draw(r, 0..1);
+        }
+        if piped {
+            pass.set_pipeline(tri);
+        }
+    }
+}
+
+/// (#805) The vertex ranges of `range` of a world buffer (runs `runs`) to draw: those `cull` keeps, or all of it without one.
+fn world_ranges(runs: &Runs, range: std::ops::Range<u32>, cull: Option<&RunCull>) -> Vec<std::ops::Range<u32>> {
+    match cull {
+        Some(c) => kept_ranges(runs, range, c),
+        None => vec![range],
+    }
+}
+
+/// The main view's scene objects (#761 phase 1, shared as `draw_world_meshes`): their world-space buffer and its count.
+fn draw_prop_meshes(pass: &mut wgpu::RenderPass<'_>, s: &GpuScene, props: Option<(&wgpu::Buffer, u32)>) {
+    if let Some((b, n)) = props {
+        pass.set_bind_group(0, &s.prop_bind, &[]);
+        pass.set_vertex_buffer(0, b.slice(..));
+        pass.draw(0..n, 0..1);
+    }
+}
+
+/// The main view's cars (#761 phase 1, shared as `draw_world_meshes`): per slot the model `model` picks, with its uniform;
+/// `alt` a pipeline of its own for a slot (the running drops' in the main pass), back to `pipe` after.
+fn draw_car_meshes<'s, 'p>(pass: &mut wgpu::RenderPass<'_>, s: &'s GpuScene, cars: &[(usize, Mat4)], model: &dyn Fn(usize, usize) -> Option<&'s (wgpu::Buffer, u32)>, pipe: &wgpu::RenderPipeline, alt: impl Fn(usize) -> Option<&'p wgpu::RenderPipeline>) {
+    for (slot, &(mesh, _)) in cars.iter().enumerate().take(MAX_CARS) {
+        let Some((vb, n)) = model(slot, mesh) else { continue };
+        pass.set_bind_group(0, &s.car_binds[slot], &[]);
+        pass.set_vertex_buffer(0, vb.slice(..));
+        if let Some(p) = alt(slot) {
+            pass.set_pipeline(p);
+            pass.draw(0..*n, 0..1);
+            pass.set_pipeline(pipe);
+        } else {
+            pass.draw(0..*n, 0..1);
+        }
+    }
 }
 
 /// One pipeline of a `scene_pipes` set. (REMASTER ray tracing, #625: `Gpu::rt_pipes` builds its mesh pipelines here too,
 /// the same state from the RT shader module and layout.)
 fn scene_pipe(c: &PipeCtx, topology: wgpu::PrimitiveTopology, label: &str, kind: Pass, split: bool) -> wgpu::RenderPipeline {
-    let PipeCtx { device, src, color_format, samples, remaster, water, grass, alpha_out, shade } = *c;
+    let PipeCtx { device, src, color_format, samples, remaster, water, grass, alpha_out, shade, runners, glare, emissive } = *c;
     let (shader, pl) = (&src.shader, if remaster { &src.remaster_layout } else { &src.layout });
     let vbuf = wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<Vertex>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &SCENE_ATTRS };
     // REMASTER menu car preview (`alpha_out`): its offscreen frame's alpha is the premultiplied composite's coverage, so
@@ -9750,13 +11635,13 @@ fn scene_pipe(c: &PipeCtx, topology: wgpu::PrimitiveTopology, label: &str, kind:
     let both = [Some(vbuf.clone()), Some(if kind == Pass::Grass { grass_split_buf.clone() } else { split_buf.clone() })];
     let buffers = &both[..1 + split as usize];
     let sky = matches!(kind, Pass::Sky | Pass::SkyCube | Pass::SkyDome | Pass::SkyCubeDome | Pass::SkyDynamic | Pass::HellSky);
-    let overlay = matches!(kind, Pass::Glenz(_) | Pass::Shadow | Pass::WheelDisc | Pass::Skid | Pass::SkidFlat | Pass::Halo | Pass::Smoke | Pass::Spark | Pass::LightWall | Pass::Xray | Pass::WireXray | Pass::Holo | Pass::HoloFill | Pass::Ghost | Pass::Water | Pass::Wet | Pass::GlassSsr | Pass::GlassSee);
+    let overlay = matches!(kind, Pass::Glenz(_) | Pass::Shadow | Pass::WheelDisc | Pass::Skid | Pass::SkidFlat | Pass::Halo | Pass::Smoke | Pass::Spark | Pass::LightWall | Pass::Gizmo(true) | Pass::WireXray | Pass::Holo | Pass::HoloFill | Pass::Ghost | Pass::Water | Pass::Wet | Pass::GlassSsr | Pass::GlassSee);
     // (the menu car preview's set keeps the plain colour key: its alpha is the premultiplied composite's, not a coverage)
     let a2c = remaster && samples > 1 && !alpha_out && matches!(kind, Pass::Mesh(_) | Pass::Grass);
-    let wire = matches!(kind, Pass::Wire | Pass::WireFill | Pass::WireXray);
-    let modern = remaster && !sky && !wire && !matches!(kind, Pass::Halo | Pass::Smoke | Pass::Spark | Pass::LightWall | Pass::Holo | Pass::HoloFill | Pass::Water | Pass::Wet | Pass::GlassSsr | Pass::GlassSee | Pass::GlassDepth);
+    let wire = matches!(kind, Pass::Wire | Pass::WireFill | Pass::WireXray | Pass::Gizmo(_));
+    let modern = remaster && !sky && !wire && !matches!(kind, Pass::Halo | Pass::Smoke | Pass::Spark | Pass::LightWall | Pass::Holo | Pass::HoloFill | Pass::Water | Pass::Wet | Pass::GlassSsr | Pass::GlassSee | Pass::GlassDepth | Pass::SunPre);
     let disc = kind == Pass::WheelDisc;
-    let constants = [("ALPHA_TO_COVERAGE", a2c as u32 as f64), ("WHEEL_DISC", disc as u32 as f64)];
+    let constants = [("ALPHA_TO_COVERAGE", a2c as u32 as f64), ("WHEEL_DISC", disc as u32 as f64), ("CAR_RUNNERS", runners as u32 as f64), ("GLARE", glare as f64), ("EMISSIVE", emissive as u32 as f64)];
     // CLASSIC world fog (#461, shader.wgsl `D3D_WORLD`): the world pass 0x438f34 -> 0x43911c (draw mode 1) shares the
     // objects' D3D converter, so the pipelines that draw the world (and their silhouettes) mark it; shadows, lines
     // and skid marks have pipelines of their own
@@ -9824,7 +11709,8 @@ fn scene_pipe(c: &PipeCtx, topology: wgpu::PrimitiveTopology, label: &str, kind:
             // REMASTER glass reflections (#626 phase 3): culled as the world's `Mesh(false)`, so a face the world pass
             // culled is not drawn over what lies behind it
             // (#694 phase 2: the see-through pass and its depth too)
-            Pass::GlassSsr | Pass::GlassSee | Pass::GlassDepth => wgpu::PrimitiveState { topology, front_face: wgpu::FrontFace::Ccw, cull_mode: Some(wgpu::Face::Back), ..Default::default() },
+            // (#761: the sun mask's prepass as the main pass's `Mesh(false)`)
+            Pass::GlassSsr | Pass::GlassSee | Pass::GlassDepth | Pass::SunPre => wgpu::PrimitiveState { topology, front_face: wgpu::FrontFace::Ccw, cull_mode: Some(wgpu::Face::Back), ..Default::default() },
             Pass::Mesh(mirror) | Pass::Far(mirror) | Pass::Glenz(mirror) => wgpu::PrimitiveState {
                 topology,
                 front_face: if mirror { wgpu::FrontFace::Cw } else { wgpu::FrontFace::Ccw },
@@ -9836,7 +11722,7 @@ fn scene_pipe(c: &PipeCtx, topology: wgpu::PrimitiveTopology, label: &str, kind:
         depth_stencil: Some(wgpu::DepthStencilState {
             format: DEPTH,
             depth_write_enabled: Some(!sky && !overlay),
-            depth_compare: Some(if sky || matches!(kind, Pass::Xray | Pass::WireXray | Pass::Holo | Pass::HoloFill) { wgpu::CompareFunction::Always } else { wgpu::CompareFunction::LessEqual }),
+            depth_compare: Some(if sky || matches!(kind, Pass::Gizmo(true) | Pass::WireXray | Pass::Holo | Pass::HoloFill) { wgpu::CompareFunction::Always } else { wgpu::CompareFunction::LessEqual }),
             stencil: Default::default(),
             // shadows are drawn with a z bias (0x438308 swaps in 0x4ec080/84)
             bias: if matches!(kind, Pass::Shadow | Pass::Skid | Pass::SkidFlat | Pass::Wet) { wgpu::DepthBiasState { constant: -8, slope_scale: -1.0, clamp: 0.0 } } else if kind == Pass::WireFill { wgpu::DepthBiasState { constant: 2, slope_scale: 1.0, clamp: 0.0 } } else { Default::default() },
@@ -9863,12 +11749,15 @@ fn scene_pipe(c: &PipeCtx, topology: wgpu::PrimitiveTopology, label: &str, kind:
                 Pass::GlassSsr => "fs_glass_ssr",
                 Pass::GlassSee => "fs_glass_see",
                 Pass::GlassDepth => "fs_glass_depth",
+                Pass::SunPre => "fs_sun_pre",
                 Pass::Grass if takes_shade => "fs_grass_shade",
                 Pass::Grass => "fs_grass",
                 Pass::Skid => "fs_skid",
                 Pass::SkidFlat => "fs_skid_flat",
                 Pass::HoloFill => "fs_holo_fill",
                 Pass::Wire | Pass::WireFill | Pass::WireXray => "fs_flat",
+                // DEBUG (#792): the vertex colour as is
+                Pass::Gizmo(_) => "fs_gizmo",
                 Pass::Far(_) => "fs_far",
                 Pass::Glenz(_) => "fs_glenz",
                 Pass::Ghost => "fs_ghost",
@@ -9885,11 +11774,75 @@ fn scene_pipe(c: &PipeCtx, topology: wgpu::PrimitiveTopology, label: &str, kind:
     })
 }
 
+/// REMASTER ray tracing (#625): the RT flavour of the scene shader (`Rt::shader`) from `shaders::scene_rt`'s text.
+fn rt_shader_build(device: &wgpu::Device, text: String) -> wgpu::ShaderModule {
+    device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("shader with ray tracing"), source: wgpu::ShaderSource::Wgsl(text.into()) })
+}
+
+/// REMASTER ray tracing (#739): the water module's traced flavour (`Rt::see_shader`) from `water_rt_text`.
+fn rt_see_shader_build(device: &wgpu::Device, text: String) -> wgpu::ShaderModule {
+    device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("water shader with ray tracing"), source: wgpu::ShaderSource::Wgsl(text.into()) })
+}
+
+/// REMASTER RT emissive lights (#842 phase 2): the packed emitters (`emitters::pack`) as a storage buffer, and how many of
+/// them give light (shown, a reach over 0).
+fn emit_buffer(device: &wgpu::Device, e: &crate::emitters::Emitters) -> (wgpu::Buffer, u32) {
+    let words = crate::emitters::pack(e);
+    let n = e.patches.iter().filter(|p| !p.hidden && p.reach > 0.0).count() as u32;
+    (device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("emitters"), contents: bytemuck::cast_slice(&words), usage: wgpu::BufferUsages::STORAGE }), n)
+}
+
+/// REMASTER ray tracing (#625): `Gpu::rt_pipes`' pipelines, from the traced module `shader` and `Rt::layout` (`layout`).
+/// With `glare` (#798 phase 2) the glare twin (`Gpu::rt_glare_pipes`, shader.wgsl `GLARE`; #801: 1 traced, 2 the pass read),
+/// (#842 phase 2) with `emissive` the emissive one (shader.wgsl `EMISSIVE`).
+#[allow(clippy::too_many_arguments)]
+fn rt_pipes_build(device: &wgpu::Device, src: &PipeSrc, shader: &wgpu::ShaderModule, layout: &wgpu::PipelineLayout, color_format: wgpu::TextureFormat, samples: u32, shade: bool, glare: u32, emissive: bool) -> crate::rt::RtPipes {
+    let src = PipeSrc { shader: shader.clone(), remaster_layout: layout.clone(), ..src.clone() };
+    let c = PipeCtx { device, src: &src, color_format, samples, remaster: true, water: None, grass: None, alpha_out: false, shade, runners: false, glare, emissive };
+    let list = wgpu::PrimitiveTopology::TriangleList;
+    let (tri, split) = match glare {
+        0 => ("tris traced", "world with light split traced"),
+        1 => ("tris traced with glare", "world with light split traced with glare"),
+        _ => ("tris traced with the glare pass", "world with light split traced with the glare pass"),
+    };
+    // (#842 phase 2) with the emissive pass's read
+    let (tri, split) = if emissive { (format!("{tri}, emissive"), format!("{split}, emissive")) } else { (tri.to_string(), split.to_string()) };
+    crate::rt::RtPipes { tri: scene_pipe(&c, list, &tri, Pass::Mesh(false), false), tri_split: scene_pipe(&c, list, &split, Pass::Mesh(false), true) }
+}
+
+/// REMASTER rain (#773): `Gpu::runner_pipe`'s traced pipeline, as `rt_pipes_build` with the running drops.
+/// (#842 phase 4) `emissive`: with the emissive pass's read (shader.wgsl `EMISSIVE`).
+#[allow(clippy::too_many_arguments)]
+fn rt_run_build(device: &wgpu::Device, src: &PipeSrc, shader: &wgpu::ShaderModule, layout: &wgpu::PipelineLayout, color_format: wgpu::TextureFormat, samples: u32, shade: bool, emissive: bool) -> wgpu::RenderPipeline {
+    let src = PipeSrc { shader: shader.clone(), remaster_layout: layout.clone(), ..src.clone() };
+    let c = PipeCtx { device, src: &src, color_format, samples, remaster: true, water: None, grass: None, alpha_out: false, shade, runners: true, glare: 0, emissive };
+    let label = if emissive { "car with running drops traced, emissive" } else { "car with running drops traced" };
+    scene_pipe(&c, wgpu::PrimitiveTopology::TriangleList, label, Pass::Mesh(false), false)
+}
+
+/// REMASTER ray tracing (#739): `Gpu::rt_see_pipes`' pipelines, from the traced water module and its `Rt::see_layouts` entry.
+fn rt_see_build(device: &wgpu::Device, src: &PipeSrc, module: &wgpu::ShaderModule, layout: &wgpu::PipelineLayout, color_format: wgpu::TextureFormat, samples: u32) -> [wgpu::RenderPipeline; 2] {
+    let c = PipeCtx { device, src, color_format, samples, remaster: true, water: Some((module, layout)), grass: None, alpha_out: false, shade: false, runners: false, glare: 0, emissive: false };
+    [false, true].map(|split| scene_pipe(&c, wgpu::PrimitiveTopology::TriangleList, "see-through glass traced", Pass::GlassSee, split))
+}
+
+/// REMASTER ray tracing (#741): `Gpu::rt_water_pipes`' pipelines [`Pass::Wet`, `Pass::Water`], as `rt_see_build`.
+fn rt_water_build(device: &wgpu::Device, src: &PipeSrc, module: &wgpu::ShaderModule, layout: &wgpu::PipelineLayout, color_format: wgpu::TextureFormat, samples: u32) -> [wgpu::RenderPipeline; 2] {
+    let c = PipeCtx { device, src, color_format, samples, remaster: true, water: Some((module, layout)), grass: None, alpha_out: false, shade: false, runners: false, glare: 0, emissive: false };
+    [Pass::Wet, Pass::Water].map(|pass| scene_pipe(&c, wgpu::PrimitiveTopology::TriangleList, "water traced", pass, false))
+}
+
+/// REMASTER rain (#773): `Gpu::runner_pipe`'s raster pipeline (`Pipes::tri` of the set with `CAR_RUNNERS` on)
+fn run_pipe_build(device: &wgpu::Device, src: &PipeSrc, color_format: wgpu::TextureFormat, samples: u32, shade: bool) -> wgpu::RenderPipeline {
+    let c = PipeCtx { device, src, color_format, samples, remaster: true, water: None, grass: None, alpha_out: false, shade, runners: true, glare: 0, emissive: false };
+    scene_pipe(&c, wgpu::PrimitiveTopology::TriangleList, "car with running drops", Pass::Mesh(false), false)
+}
+
 /// `water`: REMASTER the water shader and layout for this sample count (the water pipeline's own).
 /// `grass`: REMASTER the grass shader (the Remaster layout plus the edge map group).
 #[allow(clippy::too_many_arguments)]
 fn scene_pipes(device: &wgpu::Device, src: &PipeSrc, color_format: wgpu::TextureFormat, samples: u32, remaster: bool, water: Option<(&wgpu::ShaderModule, &wgpu::PipelineLayout)>, grass: Option<&wgpu::ShaderModule>, alpha_out: bool, shade: bool) -> Pipes {
-    let c = PipeCtx { device, src, color_format, samples, remaster, water, grass, alpha_out, shade };
+    let c = PipeCtx { device, src, color_format, samples, remaster, water, grass, alpha_out, shade, runners: false, glare: 0, emissive: false };
     let pipe_with = |topology, label, kind: Pass, split: bool| scene_pipe(&c, topology, label, kind, split);
     let pipe = |topology, label, kind: Pass| pipe_with(topology, label, kind, false);
     Pipes {
@@ -9918,8 +11871,9 @@ fn scene_pipes(device: &wgpu::Device, src: &PipeSrc, color_format: wgpu::Texture
         halo: pipe(wgpu::PrimitiveTopology::TriangleList, "halos", Pass::Halo),
         smoke: pipe(wgpu::PrimitiveTopology::TriangleList, "smoke", Pass::Smoke),
         spark: pipe(wgpu::PrimitiveTopology::TriangleList, "sparks", Pass::Spark),
-        xray: pipe(wgpu::PrimitiveTopology::LineList, "debug x-ray lines", Pass::Xray),
-        xray_solid: pipe(wgpu::PrimitiveTopology::TriangleList, "debug x-ray solids", Pass::Xray),
+        gizmo: pipe(wgpu::PrimitiveTopology::LineList, "debug gizmo lines", Pass::Gizmo(false)),
+        xray: pipe(wgpu::PrimitiveTopology::LineList, "debug x-ray lines", Pass::Gizmo(true)),
+        xray_solid: pipe(wgpu::PrimitiveTopology::TriangleList, "debug x-ray solids", Pass::Gizmo(true)),
         wire: pipe(wgpu::PrimitiveTopology::LineList, "wire edges", Pass::Wire),
         wire_fill: pipe(wgpu::PrimitiveTopology::TriangleList, "wire fill", Pass::WireFill),
         wire_xray: pipe(wgpu::PrimitiveTopology::LineList, "wire x-ray edges", Pass::WireXray),
@@ -9954,7 +11908,13 @@ struct SpotShadows {
     /// per layer: depth target, its `ShadowU` buffer and bind group (group 2 of the caster pass)
     casters: Vec<(wgpu::TextureView, wgpu::Buffer, wgpu::BindGroup)>,
     pipe: wgpu::RenderPipeline,
+    /// REMASTER (#814): the world's caster of the headlight layers, alpha-tested (`alpha_caster_pipe`) with `HEAD_WORLD_BIAS`
+    world_pipe: wgpu::RenderPipeline,
 }
+
+/// REMASTER (#814) [design choice]: the depth bias of the world in the headlight layers. A headlight 0.6 m over the road
+/// sees it at a grazing angle, so the road needs a steep slope bias not to shadow itself (tuned by `lampshadow` shots).
+const HEAD_WORLD_BIAS: wgpu::DepthBiasState = wgpu::DepthBiasState { constant: 2, slope_scale: 4.0, clamp: 0.0 };
 
 /// shader.wgsl `SpotU`: per layer the world -> clip matrix, (lamp position, range) and
 /// (fade, bias in metres, 1 / map size, cosine of the shadow cone's half angle) and (tan per texel, PCF radius);
@@ -10174,7 +12134,7 @@ fn shadow_matrix(cars: &[(usize, Mat4)], cam: Vec3, sun: Vec3) -> Option<(Mat4, 
 impl Gpu {
     /// REMASTER car shadows: the map, built on first use.
     fn shadow_map(&self) -> &ShadowMap {
-        self.shadow.get_or_init(|| {
+        self.shadow.built("car shadow map", || {
             let d = &self.device;
             let tex = d.create_texture(&wgpu::TextureDescriptor {
                 label: Some("car shadow map"),
@@ -10215,7 +12175,7 @@ impl Gpu {
 
     /// REMASTER world sun shadows (#444 phase 6): the cascades, built with the first group 2 that reads them.
     fn cascades(&self) -> &Cascades {
-        self.cascades.get_or_init(|| {
+        self.cascades.built("sun shadow cascades", || {
             let d = &self.device;
             let (tex, view) = self.depth_array("world sun shadow cascades", CASCADE_SIZE, (CASCADES + CAR_CASCADES) as u32);
             let uniform = d.create_buffer(&wgpu::BufferDescriptor {
@@ -10249,7 +12209,7 @@ impl Gpu {
     /// REMASTER world sun shadows: the world (the Remaster buffer of this view: tree models, no faces under the water), its
     /// fill, the casting cover boxes (#649) and the scene objects into each cascade of this frame's main view, then the cars
     /// into their layers (stage B, `CASCADE_CARS`; `cars` is empty while the sun is traced, #625 phase 6). False without a sun
-    /// high enough.
+    /// high enough. (#805) Of the world and the fill only the runs in each cascade's box.
     #[allow(clippy::too_many_arguments)]
     fn draw_cascades(&self, enc: &mut wgpu::CommandEncoder, s: &GpuScene, v: &View, (cars, generated): (&[(usize, Mat4)], bool), props: Option<(&wgpu::Buffer, u32)>, inv_vp: Mat4, fwd: Vec3, cam: Vec3, far: f32, sun: Vec3) -> bool {
         let fade = cascade_sun_fade(sun);
@@ -10283,7 +12243,6 @@ impl Gpu {
         u.r = [WORLD_UNSHADE.get().clamp(0.0, 1.0), 0.0, 0.0, 0.0];
         let c = self.cascades();
         self.queue.write_buffer(&c.uniform, 0, bytemuck::bytes_of(&u));
-        let (world, range, _) = s.world(v);
         for (n, vp) in fits.iter().enumerate() {
             let (view, buf, bind) = &c.casters[n];
             let mut cu = [0.0f32; 20];
@@ -10305,12 +12264,10 @@ impl Gpu {
             pass.set_bind_group(1, self.aniso_bind(1), &[]);
             pass.set_bind_group(2, bind, &[]);
             pass.set_bind_group(0, &s.bind, &[]);
-            pass.set_vertex_buffer(0, world.slice(..));
-            pass.draw(range.clone(), 0..1);
-            if let Some((b, n)) = s.fill.as_ref().filter(|_| v.world_fill()) {
-                pass.set_vertex_buffer(0, b.slice(..));
-                pass.draw(0..*n, 0..1);
-            }
+            // (#805) of the world and the fill only the runs in the cascade's box (`RunCull::view` of its matrix, the one
+            // `vs_shadow_uv` puts them through, the world's model being the identity). [D] Exact: its near plane stands at
+            // the caster box's corner nearest the sun (`cascade_fit`), so no caster between the sun and the slice is lost
+            draw_world_meshes(&mut pass, s, v, &c.pipe, None, Some(&RunCull::view(*vp)));
             // untextured, so the alpha test keeps every texel (the world's group 0: no model matrix)
             if let Some(c) = casters {
                 pass.set_vertex_buffer(0, c.buf.slice(..));
@@ -10351,7 +12308,7 @@ impl Gpu {
 
     /// REMASTER volumetric fog sun shafts: the map, built on first use.
     fn shaft_map(&self) -> &ShaftMap {
-        self.shaft.get_or_init(|| {
+        self.shaft.built("sun shaft map", || {
             let d = &self.device;
             let tex = d.create_texture(&wgpu::TextureDescriptor {
                 label: Some("fog shadow map"),
@@ -10546,7 +12503,7 @@ impl Gpu {
 
     /// REMASTER lamp shadows: the atlas, built on first use.
     fn spot_shadows(&self, size: usize) -> &SpotShadows {
-        self.spot[size].get_or_init(|| {
+        self.spot[size].built("lamp shadows", || {
             let d = &self.device;
             let (tex, atlas) = self.depth_array("lamp shadow atlas", SPOT_SIZES[size], SPOT_LAYERS as u32);
             let uniform = self.spot_uniform();
@@ -10566,7 +12523,8 @@ impl Gpu {
                 .collect();
             // perspective depth is steep near the lamp: the bias is applied in metres by the receiver
             let pipe = self.caster_pipe("lamp shadow caster", wgpu::DepthBiasState { constant: 1, slope_scale: 1.5, clamp: 0.0 });
-            SpotShadows { uniform, read, casters, pipe }
+            let world_pipe = self.alpha_caster_pipe("headlight shadow world caster", HEAD_WORLD_BIAS);
+            SpotShadows { uniform, read, casters, pipe, world_pipe }
         })
     }
 
@@ -10584,6 +12542,12 @@ impl Gpu {
         f.cars.iter().take(MAX_CARS).chain(f.light_cars).filter_map(|(mesh, m)| headlight_source(s, *mesh, m, generated)).collect()
     }
 
+    /// REMASTER (#814): the headlight layers take the world, its fill and the scene objects as casters, unless the lights'
+    /// shadows are traced (the RT path keeps its cars-only atlas and its choice of cars)
+    fn head_world(&self, v: &View) -> bool {
+        !(self.rt.is_some() && v.remaster.traced_lamp_shadows())
+    }
+
     /// REMASTER light shadows: pick this frame's lamps (see `spot_select`) and cars (`head_select`)
     /// and fade the layers.
     fn spot_update(&self, s: &GpuScene, f: &Frame, cam: Vec3, v: &View) {
@@ -10591,10 +12555,12 @@ impl Gpu {
         let bodies: Vec<(usize, Vec3)> = f.cars.iter().take(MAX_CARS).filter(|(m, _)| m.is_multiple_of(CAR_MESHES)).map(|(m, x)| (m / CAR_MESHES, x.w_axis.truncate())).collect();
         let centres: Vec<Vec3> = bodies.iter().map(|b| b.1).collect();
         let on = s.night.amount > 0.0 && mode != LightShadows::Off;
+        // #778: a wet day race has headlights (and their shadows) but no street lamps
+        let heads_on = car_lit(v, s) > 0.0 && mode != LightShadows::Off;
         let mut a = self.spot_alloc.borrow_mut();
         let mut h = self.head_alloc.borrow_mut();
         let wanted = if on && mode == LightShadows::All { spot_select(s.lamps(fill), s.lamp_off(fill), &a, &centres, cam, t) } else { Vec::new() };
-        let heads = if on { head_select(&self.head_sources(s, f, generated), &bodies, &h, cam, t) } else { Vec::new() };
+        let heads = if heads_on { head_select(&self.head_sources(s, f, generated), &bodies, &h, cam, t, self.head_world(v)) } else { Vec::new() };
         // a pinned clock (headless shots and cine renders) steps the fades by sim time, so a render repeats exactly
         let dt = match self.clock_pin.get() {
             Some(t) => {
@@ -10615,7 +12581,10 @@ impl Gpu {
 
     /// REMASTER light shadows: render the cars into each held layer (the lamps', then the
     /// headlights', which leave out their own car). False without any layer.
-    fn draw_spot_shadows(&self, enc: &mut wgpu::CommandEncoder, s: &GpuScene, f: &Frame, generated: bool, t: &LampLightTune, quality: ShadowQuality) -> bool {
+    /// (#814) With `head_world`, the headlight layers take the world, its fill and the scene objects `props` too.
+    fn draw_spot_shadows(&self, enc: &mut wgpu::CommandEncoder, s: &GpuScene, f: &Frame, v: &View, props: Option<(&wgpu::Buffer, u32)>) -> bool {
+        let (generated, t, quality) = (v.generated_cars(), &v.remaster.lamp_lights, v.remaster.shadow_quality);
+        let world = self.head_world(v);
         let (alloc, head) = (self.spot_alloc.borrow(), self.head_alloc.borrow());
         // (atlas layer, fade, view and widest window, (position, range), car slot left out)
         type ShadowJob = (usize, f32, (Mat4, [f32; 4]), Vec4, Option<usize>);
@@ -10641,6 +12610,9 @@ impl Gpu {
         let sp = self.spot_shadows(size);
         let mut u = <SpotU as bytemuck::Zeroable>::zeroed();
         for (n, fade, (view, max), light, skip) in jobs {
+            // REMASTER (#814) [design choice]: a headlight layer that takes the world covers the whole cone (the world can cast
+            // anywhere in it)
+            let head_world = world && skip.is_some();
             // REMASTER: the window follows the cars that can cast into this light
             let casters: Vec<Vec3> = f
                 .cars
@@ -10649,7 +12621,10 @@ impl Gpu {
                 .filter(|(mesh, m)| mesh.is_multiple_of(CAR_MESHES) && !self.faded(*mesh) && skip != Some(mesh / CAR_MESHES) && m.w_axis.truncate().distance(light.truncate()) <= light.w + 6.0)
                 .map(|(_, m)| m.w_axis.truncate())
                 .collect();
-            let (vp, texel) = fit_shadow(view, max, &casters, light.w, edge, quality.pcf());
+            let (vp, texel) = fit_shadow(view, max, if head_world { &[] } else { &casters }, light.w, edge, quality.pcf());
+            // REMASTER (#814): of the world and its fill only the runs in the beam's reach ([D] exact: a surface is lit only
+            // within `HEADLIGHT_RANGE` of the light, and what shades it lies between them)
+            let cull = head_world.then(|| RunCull::view(perspective_bounds(view, max, HEADLIGHT_RANGE.get().min(light.w))));
             u.vp[n] = vp.to_cols_array();
             u.light[n] = light.into();
             u.p[n] = [fade, t.bias, 1.0 / edge as f32, t.shadow_cone.to_radians().cos()];
@@ -10681,6 +12656,14 @@ impl Gpu {
                 pass.set_bind_group(0, &s.car_binds[slot], &[]);
                 pass.set_vertex_buffer(0, vb.slice(..));
                 pass.draw(0..*n, 0..1);
+            }
+            // REMASTER (#814): the world and its fill (culled to the beam's reach), then the scene objects. The cover boxes
+            // (#649) stay the sun's.
+            if let Some(cull) = &cull {
+                pass.set_pipeline(&sp.world_pipe);
+                pass.set_bind_group(0, &s.bind, &[]);
+                draw_world_meshes(&mut pass, s, v, &sp.world_pipe, None, Some(cull));
+                draw_prop_meshes(&mut pass, s, props);
             }
         }
         self.queue.write_buffer(&sp.uniform, 0, bytemuck::bytes_of(&u));
@@ -10990,7 +12973,7 @@ impl Gpu {
         let array = |t: &wgpu::Texture| t.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
         let sky_view = l.sky.take().expect("the sky step runs before the last").create_view(&Default::default());
         let views = [array(&l.tex), sky_view, l.hdri.create_view(&Default::default()), array(&l.pack_tex), array(&l.glow_tex)];
-        let pack_map = self.pack_map(&s.pack, l.pack_layers, l.glow_layers, &s.layer_clamp);
+        let pack_map = self.pack_map(&s.pack, l.pack_layers, l.glow_layers, &s.layer_clamp, &l.up.solid[..(l.layers as usize).min(l.up.solid.len())]);
         let local = self.local_textures(None);
         let GlobalBinds { bind, car_binds, prop_bind, probe_bind, probe_car_binds, probe_prop_bind } = self.global_binds(&views, &pack_map, &local);
         let (grass_bind, grass_trail) = self.grass_bind(s.grass_edge.as_ref());
@@ -11003,12 +12986,26 @@ impl Gpu {
         if let Some(rt) = &self.rt {
             rt.drop_scene();
         }
+        // REMASTER glass glare (#798 phase 2): the flat mirrors of the glass
+        let (mirrors, fill_mirrors) = (crate::procgen::glass::mirrors(&s.tris), crate::procgen::glass::mirrors(&s.fill));
+        if !(mirrors.is_empty() && fill_mirrors.is_empty()) {
+            log::info!(target: "render", "glass glare: {} mirrors in the world, {} in the fill", mirrors.len(), fill_mirrors.len());
+        }
+        // REMASTER car window glare (#800 phase 2): the window mirrors of each generated body, in car space
+        let car_mirrors: Vec<Vec<crate::procgen::glass::Mirror>> = s.remaster_cars.iter().enumerate().map(|(m, c)| if m.is_multiple_of(CAR_MESHES) { crate::procgen::glass::car_mirrors(c) } else { Vec::new() }).collect();
+        let (emit_buf, emit_n) = self.emit_upload(s);
+        if car_mirrors.iter().any(|m| !m.is_empty()) {
+            log::info!(target: "render", "car window glare: {} mirrors on {} bodies", car_mirrors.iter().map(Vec::len).sum::<usize>(), car_mirrors.iter().filter(|m| !m.is_empty()).count());
+        }
         self.scene = Some(GpuScene {
             tris,
             n_tris,
             world_box: l.up.world_box,
+            emit_buf,
+            emit_n,
             fill: take(VSrc::Fill),
             fill_bounds: bounds_of(&s.fill),
+            fill_runs: run_bounds(&s.fill),
             fill_split: fill_split_buffer(&self.device, &s.fill_shares, &s.fill),
             clouds: s.clouds.clone(),
             covers: s.covers.clone(),
@@ -11016,13 +13013,13 @@ impl Gpu {
             water: take(VSrc::Water),
             wet_road: take(VSrc::WetRoad),
             wet_cut: wet_buffer(&self.device, s.wet_cut().as_deref()),
-            wet_lap: s.wet_lap,
-            tris_dry: take(VSrc::Dry).zip(l.up.dry.as_ref()).map(|((b, _), w)| (b, w.off.clone(), w.on.clone(), split_buffer(&self.device, s, Some(&w.src), (&s.water_bed, &s.water_bed_lift)))),
-            tris_trees: take(VSrc::WetTrees).zip(l.up.wet_trees.as_ref()).map(|((b, _), w)| (b, w.off.clone(), w.on.clone(), split_buffer(&self.device, s, Some(&w.src), (&[], &[])))),
-            tris_cut: take(VSrc::Cut).zip(l.up.cut.as_ref()).map(|((b, _), w)| (b, w.off.clone(), w.on.clone(), world_split(&self.device, s, w, (&[], &[])))),
-            tris_dry_cut: take(VSrc::DryCut).zip(l.up.dry_cut.as_ref()).map(|((b, _), w)| (b, w.off.clone(), w.on.clone(), world_split(&self.device, s, w, (&s.water_bed, &s.water_bed_lift)))),
+            tris_dry: take(VSrc::Dry).zip(l.up.dry.as_ref()).map(|((b, _), w)| (b, w.off.clone(), w.on.clone(), split_buffer(&self.device, s, Some(&w.src), (&s.water_bed, &s.water_bed_lift)), run_bounds(&w.verts))),
+            tris_trees: take(VSrc::WetTrees).zip(l.up.wet_trees.as_ref()).map(|((b, _), w)| (b, w.off.clone(), w.on.clone(), split_buffer(&self.device, s, Some(&w.src), (&[], &[])), run_bounds(&w.verts))),
+            tris_cut: take(VSrc::Cut).zip(l.up.cut.as_ref()).map(|((b, _), w)| (b, w.off.clone(), w.on.clone(), world_split(&self.device, s, w, (&[], &[])), run_bounds(&w.verts))),
+            tris_dry_cut: take(VSrc::DryCut).zip(l.up.dry_cut.as_ref()).map(|((b, _), w)| (b, w.off.clone(), w.on.clone(), world_split(&self.device, s, w, (&s.water_bed, &s.water_bed_lift)), run_bounds(&w.verts))),
             water_src: if s.hide_boxes.is_empty() { Default::default() } else { (s.water_hide.clone(), s.water_bed.clone(), s.water_bed_lift.clone()) },
             tris_split: split_buffer(&self.device, s, None, (&[], &[])),
+            tris_runs: run_bounds(&s.tris),
             split_mean: split_mean(&s.world_shares),
             tint_bal: tint_balance(&s.tris, &s.world_shares),
             hide: hide_lights(&s.hide_boxes, &s.world_halos, &s.lamps, &pools.0, &s.point_lights.lights),
@@ -11032,6 +13029,9 @@ impl Gpu {
             glass_layer: s.glass_layer,
             glass_tris: glass_buffer(&self.device, &s.tris, "glass"),
             glass_fill: glass_buffer(&self.device, &s.fill, "fill glass"),
+            mirrors,
+            fill_mirrors,
+            car_mirrors,
             glass_see: glass_see_world(&self.device, s, &s.glass_params),
             glass_see_fill: glass_see_fill(&self.device, &s.fill, &s.fill_shares, &s.glass_params),
             glass_cut,
@@ -11158,29 +13158,40 @@ impl Gpu {
     /// (shader.wgsl `PackMap.world`; 0 = the layer's own UVs).
     /// Then (#528, both modes) one bit per base layer, set when it is sampled clamp-to-edge (`PackMap.clamp`,
     /// `Scene::layer_clamp`).
-    /// Last (#663), the night glow layer of each base layer, four to a `vec4<i32>` (`PackMap.emit`, -1 = none), a layer of the
-    /// glow array (#669, `glow_n` layers).
-    fn pack_map(&self, pack: &crate::texpack::Pack, n: u32, glow_n: u32, clamp: &[bool]) -> wgpu::Buffer {
+    /// Then (#663), the night glow layer of each base layer, four to a `vec4<i32>` (`PackMap.emit`, -1 = none), a layer of the
+    /// glow array (#669, `glow_n` layers), after the `solid` bits (#804) the glow gains (#852, `PackMap.emit_gain`, four to a
+    /// `vec4<f32>`).
+    fn pack_map(&self, pack: &crate::texpack::Pack, n: u32, glow_n: u32, clamp: &[bool], solid: &[bool]) -> wgpu::Buffer {
         let mut ids = vec![-1i32; crate::scene::MAX_LAYERS * 2];
         let mut emit = vec![-1i32; crate::scene::MAX_LAYERS];
+        let mut emit_gain = vec![1f32; crate::scene::MAX_LAYERS];
         for (k, m) in pack.map.iter().enumerate().take(crate::scene::MAX_LAYERS) {
             let ok = |v: i32| if (v as u32) < n { v } else { -1 };
             ids[2 * k] = ok(m[0]);
             ids[2 * k + 1] = ok(m[1]);
             emit[k] = if (m[2] as u32) < glow_n { m[2] } else { -1 };
+            // #852 the recipe's `GlowGain` of that glow layer
+            emit_gain[k] = pack.glow_gain.get(m[2] as usize).copied().unwrap_or(1.0);
         }
         let mut world = vec![0f32; crate::scene::MAX_LAYERS * 2];
         for (k, w) in pack.world.iter().enumerate().take(crate::scene::MAX_LAYERS) {
             world[2 * k..2 * k + 2].copy_from_slice(w);
         }
-        let mut bits = vec![0u32; crate::scene::MAX_LAYERS / 32];
-        for (k, _) in clamp.iter().enumerate().take(crate::scene::MAX_LAYERS).filter(|(_, &c)| c) {
-            bits[k / 32] |= 1 << (k % 32);
-        }
+        let bits_of = |flags: &[bool]| {
+            let mut bits = vec![0u32; crate::scene::MAX_LAYERS / 32];
+            for (k, _) in flags.iter().enumerate().take(crate::scene::MAX_LAYERS).filter(|(_, &c)| c) {
+                bits[k / 32] |= 1 << (k % 32);
+            }
+            bits
+        };
         let mut bytes = bytemuck::cast_slice::<i32, u8>(&ids).to_vec();
         bytes.extend_from_slice(bytemuck::cast_slice(&world));
-        bytes.extend_from_slice(bytemuck::cast_slice(&bits));
+        bytes.extend_from_slice(bytemuck::cast_slice(&bits_of(clamp)));
         bytes.extend_from_slice(bytemuck::cast_slice(&emit));
+        // (#804) the layers the cut-outs need not sample (`SceneUpload::solid`, only those uploaded)
+        bytes.extend_from_slice(bytemuck::cast_slice(&bits_of(solid)));
+        // (#852) the glow gain of each base layer's glow map (`PackMap.emit_gain`)
+        bytes.extend_from_slice(bytemuck::cast_slice(&emit_gain));
         self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("texture pack ids"), contents: &bytes, usage: wgpu::BufferUsages::UNIFORM })
     }
 
@@ -11210,6 +13221,7 @@ impl Gpu {
                 atlas: tex3("local light atlas", p.atlas_size, wgpu::TextureFormat::Rgba16Float, bytemuck::cast_slice(&p.atlas)),
                 sun: tex3("local light sun", [p.atlas_size[0], p.atlas_size[1], p.atlas_size[2] / 4], wgpu::TextureFormat::Rg8Unorm, &p.sun),
                 origin: Some(p.origin),
+                covered: p.covered_bricks(SUNBEAM_COVERED.get(), sunbeam_enclosed().1),
                 shown: None,
             },
             None => LocalLightGpu {
@@ -11217,6 +13229,7 @@ impl Gpu {
                 atlas: tex3("local light atlas", [1; 3], wgpu::TextureFormat::Rgba16Float, &[0; 8]),
                 sun: tex3("local light sun", [1; 3], wgpu::TextureFormat::Rg8Unorm, &[255, 255]),
                 origin: None,
+                covered: Vec::new(),
                 shown: None,
             },
         }
@@ -11403,7 +13416,8 @@ impl Gpu {
             let sky_dyn = dynamic_dome(&r, sun_dir, &b);
             // REMASTER rain (#201): a wet race's clouds (`WeatherLook::sky`: more cover, darker, lower)
             let weather = rain_look(v, g).map_or_else(|| crate::cumulus::SkyWeather::of(&recipe), |w| w.sky(&recipe));
-            let sky_cloud = crate::cumulus::Params::new(&recipe, &weather, sun_dir, &b, v.remaster.cloud_quality).running(running);
+            // REMASTER god rays (#836 phase 2): the player's percent, a gain on what the track's rays change
+            let sky_cloud = crate::cumulus::Params::new(&recipe, &weather, sun_dir, &b, v.remaster.cloud_quality).god_rays(v.remaster.god_rays).running(running);
             let el = |d: [f32; 3]| crate::sky_dyn::sun_place(d)[1];
             // the cars' gain: against the track's own sun (#722: a night track by day too, as without a time)
             let gain = self.sky_ref.as_ref().filter(|_| placed).map(|(o, ob)| placed_gain(ob, el(o.1), &b, el(sun_dir)));
@@ -11469,7 +13483,7 @@ impl Gpu {
     /// REMASTER rain (#201): the scene's weather changed after `load` (motorview's Rain switch, `Scene::set_weather`): take its
     /// look and its wet road. The sky, haze and light read the look every frame.
     pub fn set_weather(&mut self, s: &Scene) {
-        self.set_weather_parts(s.look.weather, &s.wet_road, s.wet_cut().as_deref(), s.wet_lap);
+        self.set_weather_parts(s.look.weather, &s.wet_road, s.wet_cut().as_deref());
         // #639: and its sky photo (`Scene::set_weather` picked it)
         if let Some(h) = &s.hdri {
             self.set_hdri(h);
@@ -11478,10 +13492,9 @@ impl Gpu {
 
     /// `set_weather` from its parts (the game keeps no `Scene`: `Scene::wet_kit`). An empty `road` is a dry race; `cut` the
     /// road without a hide box's hidden objects (`Scene::wet_cut`, None: no cut).
-    pub fn set_weather_parts(&mut self, look: Option<crate::weather::WeatherLook>, road: &[Vertex], cut: Option<&[Vertex]>, lap: f32) {
+    pub fn set_weather_parts(&mut self, look: Option<crate::weather::WeatherLook>, road: &[Vertex], cut: Option<&[Vertex]>) {
         let Some(g) = &mut self.scene else { return };
         g.look.weather = look;
-        g.wet_lap = lap;
         g.wet_road = (!road.is_empty()).then(|| {
             (self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("wet road"), contents: bytemuck::cast_slice(road), usage: wgpu::BufferUsages::VERTEX }), road.len() as u32)
         });
@@ -11495,11 +13508,11 @@ impl Gpu {
         let Some(g) = &mut self.scene else { return };
         let mk = |d: &Vec<Vertex>, label| (self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents: bytemuck::cast_slice(d), usage }), d.len() as u32);
         g.water = (!m.verts.is_empty()).then(|| mk(&m.verts, "water"));
-        g.tris_dry = remaster_world(&s.tris, &m.hide, &m.bed, &s.tree_hide, &s.trees).map(|w| (mk(&w.verts, "world without water").0, w.off, w.on, split_buffer(&self.device, s, Some(&w.src), (&m.bed, &m.bed_lift))));
+        g.tris_dry = remaster_world(&s.tris, &m.hide, &m.bed, &s.tree_hide, &s.trees).map(|w| (mk(&w.verts, "world without water").0, w.off, w.on, split_buffer(&self.device, s, Some(&w.src), (&m.bed, &m.bed_lift)), run_bounds(&w.verts)));
         g.water_params = m.params.clone();
         // REMASTER hide boxes (#687 phase 2): the water variant without the hidden objects too
         g.water_src = (m.hide.clone(), m.bed.clone(), m.bed_lift.clone());
-        g.tris_dry_cut = cut_worlds(s, &m.hide, &m.bed).1.map(|w| (mk(&w.verts, "world without water and hidden objects").0, w.off.clone(), w.on.clone(), world_split(&self.device, s, &w, (&m.bed, &m.bed_lift))));
+        g.tris_dry_cut = cut_worlds(s, &m.hide, &m.bed).1.map(|w| (mk(&w.verts, "world without water and hidden objects").0, w.off.clone(), w.on.clone(), world_split(&self.device, s, &w, (&m.bed, &m.bed_lift)), run_bounds(&w.verts)));
     }
 
     /// REMASTER hide boxes (#687 phase 2): the World Editor changed the shown hide boxes (`Scene::hide_boxes`,
@@ -11508,8 +13521,11 @@ impl Gpu {
     pub fn set_fill_hide(&mut self, s: &Scene) {
         let usage = mesh_usage(self.rt.is_some());
         let Some(g) = &mut self.scene else { return };
-        let up = |w: WorldVerts, label, bed: Bed| (self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents: bytemuck::cast_slice(&w.verts), usage }), w.off.clone(), w.on.clone(), world_split(&self.device, s, &w, bed));
+        let up = |w: WorldVerts, label, bed: Bed| (self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents: bytemuck::cast_slice(&w.verts), usage }), w.off.clone(), w.on.clone(), world_split(&self.device, s, &w, bed), run_bounds(&w.verts));
         let (cut, dry) = cut_worlds(s, &g.water_src.0, &g.water_src.1);
+        // (#842 phase 2: `Scene::set_hide` refreshed the emitters; the emissive pass's group follows the new buffer)
+        let (eb, en) = emit_buffer(&self.device, &s.emitters);
+        (g.emit_buf, g.emit_n) = (eb, en);
         g.tris_cut = cut.map(|w| up(w, "world without hidden objects", (&[], &[])));
         g.tris_dry_cut = dry.map(|w| up(w, "world without water and hidden objects", (&g.water_src.1, &g.water_src.2)));
         g.hide = hide_lights(&s.hide_boxes, &g.world_halos, &g.lamps[..g.fill_from.min(g.lamps.len())], &g.pools.0, &g.point_lights.lights);
@@ -11530,14 +13546,16 @@ impl Gpu {
         let Some(g) = &mut self.scene else { return };
         let mk = |d: &[Vertex], label| self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents: bytemuck::cast_slice(d), usage });
         g.tris = mk(&s.tris, "world");
+        g.tris_runs = run_bounds(&s.tris);
         g.glass_tris = glass_buffer(&self.device, &s.tris, "glass");
+        g.mirrors = crate::procgen::glass::mirrors(&s.tris);
         g.glass_see = glass_see_world(&self.device, s, params);
         (g.glass_cut, g.glass_see_cut) = glass_cuts(&self.device, s, params);
         g.tris_trees = remaster_world(&s.tris, &[], &[], &s.tree_hide, &s.trees)
             .filter(|_| !s.tree_hide.is_empty())
-            .map(|w| (mk(&w.verts, "world with trees"), w.off, w.on, split_buffer(&self.device, s, Some(&w.src), (&[], &[]))));
+            .map(|w| (mk(&w.verts, "world with trees"), w.off, w.on, split_buffer(&self.device, s, Some(&w.src), (&[], &[])), run_bounds(&w.verts)));
         // REMASTER hide boxes (#687 phase 2): the variant without the hidden objects (its water twin is `set_water`'s)
-        g.tris_cut = cut_worlds(s, &[], &[]).0.map(|w| (mk(&w.verts, "world without hidden objects"), w.off.clone(), w.on.clone(), world_split(&self.device, s, &w, (&[], &[]))));
+        g.tris_cut = cut_worlds(s, &[], &[]).0.map(|w| (mk(&w.verts, "world without hidden objects"), w.off.clone(), w.on.clone(), world_split(&self.device, s, &w, (&[], &[])), run_bounds(&w.verts)));
     }
 
     /// REMASTER glass curtain walls (#626 phase 2): the styles' rows (`procgen::glass::tag`), read into the globals
@@ -11645,8 +13663,10 @@ impl Gpu {
         let b = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("world fill"), contents: bytemuck::cast_slice(v), usage });
         g.fill = (!v.is_empty()).then_some((b, v.len() as u32));
         g.fill_bounds = bounds_of(v);
+        g.fill_runs = run_bounds(v);
         g.fill_split = fill_split_buffer(&self.device, shares, v);
         g.glass_fill = glass_buffer(&self.device, v, "fill glass");
+        g.fill_mirrors = crate::procgen::glass::mirrors(v);
         g.glass_see_fill = glass_see_fill(&self.device, v, shares, &g.glass_params);
         self.ensure_fill_material(v);
     }
@@ -11681,8 +13701,12 @@ impl Gpu {
                 self.write_layer(&tex, lvl as u32, layer as u32, (SIZE >> lvl).max(1), data);
             }
         }
-        let view = tex.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
-        self.aniso = aniso_groups(&self.device, &self.aniso_layout, &self.aniso_samplers, &view);
+        self.mat_view = tex.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
+        self.aniso = aniso_groups(&self.device, &self.aniso_layout, &self.aniso_samplers, &self.mat_view, &self.water_dummy);
+        // (#770 phase 4: and the groups that hold the cars' running drops, once they exist)
+        if let Some(w) = self.car_water.get_mut() {
+            w.groups = aniso_groups(&self.device, &self.aniso_layout, &self.aniso_samplers, &self.mat_view, &w.view);
+        }
     }
 
     /// REMASTER planted lamp posts (#673): the World Editor's live edits (after `load`).
@@ -11871,7 +13895,7 @@ impl Gpu {
     /// REMASTER: the sharp HUD's pipeline and bind group (UI atlas + field atlas)
     fn ui_sharp(&self, sdf: &SdfAtlas) -> Option<&UiSharp> {
         let (view, sampler) = self.ui_atlas.as_ref()?;
-        Some(self.ui_sharp.get_or_init(|| {
+        Some(self.ui_sharp.built("sharp UI pipeline", || {
             let tex = self.device.create_texture_with_data(
                 &self.queue,
                 &wgpu::TextureDescriptor {
@@ -12295,7 +14319,7 @@ impl Gpu {
     /// REMASTER the smooth glow's pipelines and sampler (glow.wgsl), made on first use; the frosted
     /// hologram (`draw_hologram_frosted`) blurs with the same gaussian.
     fn glow(&self) -> &Glow {
-        self.glow.get_or_init(|| {
+        self.glow.built("glow", || {
             let shader = self.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("glow"), source: wgpu::ShaderSource::Wgsl(crate::shaders::src("glow.wgsl")) });
             let layout = self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("glow"),
@@ -12488,7 +14512,7 @@ impl Gpu {
             let glow = f.prop_glow.get(i).copied().unwrap_or(Vec3::ONE).max_element().min(1.0);
             out.extend(h.iter().map(|h| FlareSource { p: mid(h, m), tint: tint(h), strength: glow * range(mid(h, m)) }));
         }
-        let night = if v.dynamic_lights() { s.night.amount } else { 0.0 };
+        let night = if v.dynamic_lights() { car_lit(v, s) } else { 0.0 };
         for &(mesh, m) in f.cars.iter().take(MAX_CARS) {
             // #718 phase 2: no flares from a car mostly dithered away
             let Some(h) = s.halos(mesh, v.generated_cars()).filter(|_| !self.faded(mesh)) else { continue };
@@ -12646,7 +14670,30 @@ impl Gpu {
         let fx = self.view_fx(v, s, FxIn { main: true, wire: false, hologram: false, dof: false, lens: false, taa }, size, self.color_format);
         let samples = self.msaa_samples(v.remaster.msaa());
         if samples > 1 || fx.post {
-            drop(self.targets(size, fx.render, samples, fx.post, fx.hdr, fx.motion, fx.ssao, fx.fogvol, fx.post_aa, fx.water_fx || fx.wet_fx || fx.glass_fx, fx.dof));
+            let t = self.targets(size, fx.render, samples, fx.post, fx.hdr, fx.motion, fx.ssao, fx.fogvol, fx.post_aa, fx.water_fx || fx.wet_fx || fx.glass_fx, fx.dof);
+            // (#761: the sun mask's prepass, where `draw` will run it: the sun traced, no TAA or `SUN_MASK_TAA`)
+            let sun_mask = v.remaster.traced_sun_shadows() && v.car_shadows() && (!taa || SUN_MASK_TAA.get()) && v.remaster.rt_softness > 0;
+            // (#801: and for the glass glare pass, on a track with glass mirrors)
+            let glare = s.glare_possible(v);
+            // (#842 phase 5: and for the sign and window light's pass, its targets and compute pipelines)
+            let emissive = s.emissive_wanted(v);
+            if self.rt_available() && (sun_mask || glare || emissive) {
+                let st = self.sun_pre_targets(&t);
+                self.sun_pre_pipes();
+                if let Some(rt) = self.rt.as_ref() {
+                    if sun_mask {
+                        rt.sun_pipes(&self.device);
+                    }
+                    if glare {
+                        self.glare_targets(st);
+                        rt.glare_pipe(&self.device);
+                    }
+                    if emissive {
+                        self.emissive_targets(st, &s.emit_buf);
+                        rt.emissive_pipe(&self.device);
+                    }
+                }
+            }
         }
         // and the ambient occlusion's apply pipeline for these samples and output (built in the first frame otherwise)
         if fx.ssao {
@@ -12694,9 +14741,11 @@ impl Gpu {
     /// behind the loading screen: the main view's set, then the 1-sample HDR set that Enhanced paint's env probe draws its
     /// cube faces with (`draw_probe`; each set is 50 to 80 ms), and the water and grass modules first if they are not
     /// built yet. #597 also the Dynamic sky's clouds (moon and star textures, the noise volumes, the cloud shader) and the
-    /// post and ambient occlusion pipelines when `v` uses them. Nothing in Classic, nothing while a worker runs or when
-    /// everything is built. `race_warm_pending` adopts the result; a first use before that waits for it (`adopt_race_warm`).
-    pub fn warm_race(&self, v: &View) {
+    /// post and ambient occlusion pipelines when `v` uses them. #788 phase 3: with ray tracing the traced pipelines
+    /// too (`rt_warm_in`); `scene_up`: the race's scene is loaded, so its scene-dependent ones are decided (call again
+    /// then, once the first worker is done). Nothing in Classic, nothing while a worker runs or when everything is
+    /// built. `race_warm_pending` adopts the result; a first use before that waits for it (`adopt_race_warm`).
+    pub fn warm_race(&self, v: &View, scene_up: bool) {
         let Some((msaa, hdr)) = v.main_pipes() else { return };
         if self.race_warm.borrow().is_some() {
             return;
@@ -12709,6 +14758,9 @@ impl Gpu {
         if v.enhanced() && !sets.contains(&(true, 1, false)) {
             sets.push((true, 1, false));
         }
+        // REMASTER rain (#773): with Car water Full the car bodies' running-drop pipeline of each set too (traced views'
+        // in `rt_warm_in`, #788)
+        let runs: Vec<(bool, u32, bool)> = sets.iter().copied().filter(|&(hdr, samples, shade)| v.remaster.car_water && self.run_pipes[shade as usize][hdr as usize][samples.ilog2() as usize].get().is_none()).collect();
         sets.retain(|&(hdr, samples, shade)| if shade { &self.remaster_shade } else { &self.remaster }[hdr as usize][samples.ilog2() as usize].get().is_none());
         // #597 the clouds (about 50 ms) when the view draws the Dynamic sky: the atmosphere is made here (its views go along)
         let clouds = (v.remaster.sky == SkySource::Dynamic && self.cumulus.get().is_none()).then(|| {
@@ -12719,11 +14771,12 @@ impl Gpu {
         let ssao = v.ssao() && self.ssao.get().is_none();
         let flare_ms = self.msaa_samples(msaa) > 1;
         let flare = self.flare_vis[flare_ms as usize].get().is_none().then_some(flare_ms);
+        let rt = self.rt_warm_in(v, hdr, self.msaa_samples(msaa), scene_up);
         // #597 the lamp shadow atlas and its caster pipeline (a few ms; they read the renderer's shadow state, so here)
         if v.dynamic_lights() {
             self.spot_shadows(v.remaster.shadow_quality.atlas());
         }
-        if sets.is_empty() && self.water.get().is_some() && self.grass.get().is_some() && clouds.is_none() && !post && !ssao && flare.is_none() {
+        if sets.is_empty() && runs.is_empty() && self.water.get().is_some() && self.grass.get().is_some() && clouds.is_none() && !post && !ssao && flare.is_none() && rt.is_none() {
             return;
         }
         let (device, queue, src, color_format) = (self.device.clone(), self.queue.clone(), self.src.clone(), self.color_format);
@@ -12755,16 +14808,71 @@ impl Gpu {
                     (hdr, samples, shade, scene_pipes(&device, &src, format, samples, true, Some((&water_modules[ms], &src.water_layouts[ms])), Some(&grass_module), false, shade))
                 })
                 .collect();
+            let runs = runs.into_iter().map(|(hdr, samples, shade)| (hdr, samples, shade, run_pipe_build(&device, &src, if hdr { HDR } else { color_format }, samples, shade))).collect();
             let cumulus = clouds.map(|(clear, target, shade)| cumulus_build(&device, &queue, clear, target, &src.sky_group, &shade));
             let post = post.then(|| post_pipeline(&device, color_format));
             let ssao = ssao.then(|| ssao_pipeline(&device));
             let flare = flare.map(|ms| (ms, flare_vis_build(&device, ms)));
-            RaceWarmed { water, grass, cumulus, post, ssao, flare, sets, ms: t0.elapsed().as_secs_f32() * 1000.0 }
+            let rt = rt.map(|r| r.build(&device, &src, color_format));
+            RaceWarmed { water, grass, cumulus, post, ssao, flare, sets, runs, rt, ms: t0.elapsed().as_secs_f32() * 1000.0 }
         });
         match spawned {
             Ok(h) => *self.race_warm.borrow_mut() = Some(h),
             Err(e) => log::warn!(target: "render", "race pipelines: no worker ({e}), built on first use"),
         }
+    }
+
+    /// #788 phase 3 REMASTER ray tracing: the traced builds `warm_race` hands its worker for the race's main view (seconds
+    /// on a cold shader cache: in the rehearsal frames they held the loading screen still), None without ray tracing,
+    /// when nothing traces or all is built. The mesh pass's pipelines from the options alone; once the race's scene is
+    /// up (`scene_up`) the rest as `draw` will decide them (`view_fx`): the see-through glass's, the wet road's and the
+    /// water's, and the car bodies' running drops in a wet race.
+    fn rt_warm_in(&self, v: &View, hdr: bool, samples: u32, scene_up: bool) -> Option<RtWarmIn> {
+        let rt = self.rt.as_ref().filter(|_| v.mode == RenderMode::Remaster)?;
+        // `draw`'s `rt_mesh` from the options. [I] a dark track whose only traced effect is the sun shadows draws its sun
+        // map in the overhead mode and does not trace: its set is built for nothing (worker time only)
+        let lamps = v.remaster.traced_lamp_shadows() && v.dynamic_lights() && v.remaster.light_shadows != LightShadows::Off;
+        if !(v.debug.shade.is_rt() || v.remaster.traced_reflections() || (v.remaster.traced_sun_shadows() && v.car_shadows()) || lamps || v.remaster.traced_glare() || v.remaster.traced_emissive()) {
+            return None;
+        }
+        // the main pass's: with the car shadows' factor target under the velocity blur (`draw`'s `shade_on`)
+        let (mut hdr, mut shade) = (hdr, v.velocity_blur() && v.car_shadows());
+        let (mut see, mut water, mut run, mut glare, mut emissive) = (None, None, None, None, None);
+        if let Some(s) = self.scene.as_ref().filter(|_| scene_up) {
+            let taa = v.remaster.post_aa.kind == PostAaKind::Taa;
+            let size = wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 };
+            let fx = self.view_fx(v, s, FxIn { main: true, wire: false, hologram: false, dof: false, lens: false, taa }, size, self.color_format);
+            (hdr, shade) = (fx.hdr, fx.vblur && v.car_shadows());
+            see = (fx.glass_see && rt.see_layouts.is_some()).then_some((hdr, samples));
+            water = ((fx.water_fx || fx.wet_fx) && v.remaster.traced_reflections() && rt.see_layouts.is_some()).then_some((hdr, samples));
+            // (a body has running drops when it is wet: in the rain, or splashed)
+            // (#842 phase 5: where the emissive pass will run, with its read: `draw`'s `emissive_pass`, which needs the main
+            // view's targets, from the weights at the view's time)
+            let emit_twin = s.emissive_wanted(v) && (samples > 1 || fx.post);
+            run = (v.remaster.car_water && (fx.wet_fx || fx.water_fx)).then_some((hdr, samples, shade, emit_twin));
+            // (#798 phase 2: a track with glass mirrors; [I] by night none is kept and the set waits unused. #801: the mode
+            // `draw` takes, the glare pass's read where the main view has its targets)
+            let mode = if samples > 1 || fx.post { 2 } else { 1 };
+            let glare_on = s.glare_possible(v);
+            // (the emissive twin takes the glare's place: its mode where the glare may run, else none. [I] a frame where the
+            // glare is off on a glare track builds the other one on first use)
+            emissive = emit_twin.then_some((hdr, samples, shade, if glare_on { mode } else { 0 }));
+            glare = glare_on.then_some((hdr, samples, shade, mode)).filter(|_| !emit_twin);
+        }
+        let k = samples.ilog2() as usize;
+        let see = see.filter(|_| rt.see_pipes[hdr as usize][k].get().is_none());
+        let water = water.filter(|_| rt.water_pipes[hdr as usize][k].get().is_none());
+        let run = run.filter(|r| rt.run_pipes[r.3 as usize][shade as usize][hdr as usize][k].get().is_none());
+        let glare = glare.filter(|g| rt.glare_pipes[0][g.3 as usize][shade as usize][hdr as usize][k].get().is_none());
+        let emissive = emissive.filter(|e| rt.glare_pipes[1][e.3 as usize][shade as usize][hdr as usize][k].get().is_none());
+        let pipes = rt.pipes[shade as usize][hdr as usize][k].get().is_none().then_some((hdr, samples, shade));
+        if pipes.is_none() && run.is_none() && glare.is_none() && emissive.is_none() && see.is_none() && water.is_none() {
+            return None;
+        }
+        let ms = (samples > 1) as usize;
+        let see_shader = rt.see_layouts.as_ref().filter(|_| see.is_some() || water.is_some()).map(|l| (ms, rt.see_shader[ms].get().cloned().ok_or_else(|| water_rt_text(ms == 1)), l[ms].clone()));
+        let shader = rt.shader.get().cloned().ok_or_else(|| if pipes.is_some() || run.is_some() || glare.is_some() || emissive.is_some() { crate::shaders::scene_rt() } else { String::new() });
+        Some(RtWarmIn { layout: rt.layout.clone(), shader, pipes, run, glare, emissive, see_shader, see, water })
     }
 
     /// #596 REMASTER: a `warm_race` worker is still running; a finished one is adopted here (never waits).
@@ -12810,8 +14918,46 @@ impl Gpu {
                 for (hdr, samples, shade, p) in r.sets {
                     let _ = if shade { &self.remaster_shade } else { &self.remaster }[hdr as usize][samples.ilog2() as usize].set(p);
                 }
+                for (hdr, samples, shade, p) in r.runs {
+                    let _ = self.run_pipes[shade as usize][hdr as usize][samples.ilog2() as usize].set(p);
+                }
+                // (#788 phase 3) the traced ones, named in the log line
+                let mut traced = Vec::new();
+                if let (Some(w), Some(rt)) = (r.rt, self.rt.as_ref()) {
+                    if let Some(m) = w.shader {
+                        let _ = rt.shader.set(m);
+                    }
+                    if let Some((ms, m)) = w.see_shader {
+                        let _ = rt.see_shader[ms].set(m);
+                    }
+                    if let Some((hdr, samples, shade, p)) = w.pipes {
+                        let _ = rt.pipes[shade as usize][hdr as usize][samples.ilog2() as usize].set(p);
+                        traced.push("scene");
+                    }
+                    if let Some((hdr, samples, shade, emissive, p)) = w.run {
+                        let _ = rt.run_pipes[emissive as usize][shade as usize][hdr as usize][samples.ilog2() as usize].set(p);
+                        traced.push("running drops");
+                    }
+                    if let Some((hdr, samples, shade, mode, p)) = w.glare {
+                        let _ = rt.glare_pipes[0][mode as usize][shade as usize][hdr as usize][samples.ilog2() as usize].set(p);
+                        traced.push("glare");
+                    }
+                    if let Some((hdr, samples, shade, mode, p)) = w.emissive {
+                        let _ = rt.glare_pipes[1][mode as usize][shade as usize][hdr as usize][samples.ilog2() as usize].set(p);
+                        traced.push("sign light");
+                    }
+                    if let Some((hdr, samples, p)) = w.see {
+                        let _ = rt.see_pipes[hdr as usize][samples.ilog2() as usize].set(p);
+                        traced.push("see-through");
+                    }
+                    if let Some((hdr, samples, p)) = w.water {
+                        let _ = rt.water_pipes[hdr as usize][samples.ilog2() as usize].set(p);
+                        traced.push("water");
+                    }
+                }
+                let traced = if traced.is_empty() { String::new() } else { format!(" + traced {}", traced.join(", ")) };
                 let waited = t0.elapsed().as_secs_f32() * 1000.0;
-                log::debug!(target: "render", "race pipelines: {n} sets on a worker in {:.0} ms{}", r.ms, if waited >= 1.0 { format!(" (waited {waited:.0} ms for it)") } else { String::new() });
+                log::info!(target: "render", "race pipelines: {n} sets{traced} on a worker in {:.0} ms{}", r.ms, if waited >= 1.0 { format!(" (waited {waited:.0} ms for it)") } else { String::new() });
             }
             Err(_) => log::warn!(target: "render", "race pipelines: the worker failed, built on first use"),
         }
@@ -13207,12 +15353,16 @@ impl Gpu {
             sky_moon: [[0.0; 4]; 4],
             sky_star: [[0.0; 4]; 5],
             weather: [0.0; 4],
-            rain: [[0.0; 4]; 2],
+            rain: [[0.0; 4]; 4],
             film: [0.0; 4],
+            road_water: [0.0; 4],
             car_fx: [0.0; 4],
             car_frame: [0.0; 4],
             wet_look: [0.0; 4],
             car_bead: [0.0; 4],
+            car_air: [0.0; 4],
+            car_dose: [[0.0; 4]; 2],
+            car_chart: [[0.0; 4]; 5],
             split: [WORLD_GAIN_SKY.get(), WORLD_GAIN_SUN.get(), WORLD_GAIN_LAMP.get(), 0.0],
             storm: [0.0; 4],
             // (on only for a world with shares: the Ultra blades cannot tell, `fs_blade`)
@@ -13231,10 +15381,18 @@ impl Gpu {
             glass_probe: [0.0; 4],
             covers: [[0.0; 4]; COVER_ROWS * MAX_COVERS],
             cover_n: [0.0; 4],
+            mirrors: [[0.0; 4]; MIRROR_ROWS * MAX_MIRRORS],
+            mirror_n: [0.0; 4],
+            glare_rect: [0.0; 4],
+            bounces: [[0.0; 4]; BOUNCE_ROWS * MAX_BOUNCES],
             fade: [0.0; 4],
             rt_cars: [[0.0; 4]; RT_CARS],
             rt_car_n: [0.0; 4],
             rt_tune: [v.remaster.rt_softness as f32 / 100.0, v.remaster.rt_refl_distance as f32 / 400.0, 0.0, 0.0],
+            head_beam: head_beam(),
+            storm_glow: [0.0; 4],
+            sunbeam: [[0.0; 4]; 9],
+            glow: [0.0; 4],
         };
         // REMASTER cover boxes (#649): fill pieces, so only with the world fill; none = the automatic shelter test as before
         if v.world_fill() && !s.covers.is_empty() {
@@ -13318,7 +15476,7 @@ impl Gpu {
             if !f.overlay && !f.mirror && f.viewport.is_none() {
                 self.spot_update(s, f, cam.pos, v);
             }
-            dynamic_lights(&mut g, s, f, cam.pos, far, v.generated_cars(), &v.remaster.car_lights, &self.head_alloc.borrow());
+            dynamic_lights(&mut g, s, f, cam.pos, far, v.generated_cars(), &v.remaster.car_lights, &self.head_alloc.borrow(), car_lit(v, s));
             street_lamps(&mut g, s, v.world_fill(), cam.pos, far, &v.remaster.lamp_lights, &self.spot_alloc.borrow());
         }
         // REMASTER street-lamp pools (#444 phase 4 stage C): the world's baked lamp pools per pixel near this view's camera
@@ -13465,7 +15623,36 @@ impl Gpu {
         let rt_lamps = rt_lights && v.remaster.light_shadows == LightShadows::All && g.lamp_n[0] > 0.5;
         // (#742: the traced ambient occlusion, the SSAO's first pass; it needs the scene but not the meshes' traced
         // pipelines, `rt_mesh`, so the main pass draws as without it)
-        let rt_mesh = v.debug.shade.is_rt() || v.remaster.traced_reflections() || rt_shadows || rt_spots || rt_lamps;
+        // (#798 phase 2: the sun mirrored by the glass, by day, where the view has glass and a mirror faces the sun near it;
+        // the world fill's mirrors with the fill)
+        let glare_wanted = v.remaster.traced_glare() || (v.debug.shade == DebugShade::RtGlare && v.remaster.glass != GlassLevel::Off);
+        // (phase 3: only the mirrors whose light can reach the view; the car headlights mirrored by the glass, whenever the
+        // cars' lights burn, the dark tracks' night included)
+        let glare_view = main && remaster && glare_wanted && g.glass_n[0] > 0.5 && !f.overlay;
+        let glare_mirrors = || s.mirrors.iter().chain(if v.world_fill() { &s.fill_mirrors[..] } else { &[] });
+        // (#800 phase 2: the generated cars' windows, whose bodies the traced scene holds as drawn: `rt_frame`'s `car_lod`)
+        let car_glare = main && remaster && (v.remaster.traced_car_glare() || v.debug.shade == DebugShade::RtGlare) && v.generated_cars() && !f.overlay;
+        let planes = view_planes(Mat4::from_cols_array_2d(&g.view_proj));
+        let sun_up = !overhead && g.night == [0.0; 4] && l.sun_dir[1] > 0.0;
+        let car_mirrors: Vec<crate::procgen::glass::Mirror> = if car_glare && sun_up {
+            cars.iter()
+                .take(MAX_CARS)
+                .filter(|(m, _)| m.is_multiple_of(CAR_MESHES) && s.gen_for(*m, true) && !self.is_far(*m))
+                .flat_map(|&(m, x)| s.car_mirrors.get(m).into_iter().flatten().map(move |c| c.placed(x, (m / CAR_MESHES) as u32)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let glare = ((glare_view || !car_mirrors.is_empty()) && sun_up)
+            .then(|| pack_mirrors(glare_mirrors().filter(|_| glare_view), &car_mirrors, cam.pos, Vec3::from(l.sun_dir), GLARE_REACH.get(), Some(&planes)))
+            .filter(|(_, n)| *n > 0);
+        let bounce = (glare_view && g.spot_n[0] > 0.5).then(|| pack_bounces(&g.spots, g.spot_n[0] as usize, g.head_beam, glare_mirrors(), cam.pos, far, Some(&planes))).filter(|(_, n)| *n > 0);
+        // (#842 phase 2: the signs' and lit windows' light, on a track with emitters; phase 4: while any kind is lit at the
+        // view's time, so a day track by day runs no pass and keeps the plain pipelines)
+        let emit_w = emit_weights(v, s);
+        let emit_lit = emit_w.0.iter().chain(&emit_w.1).any(|&w| w > 0.0);
+        let emissive_want = main && remaster && ((v.remaster.traced_emissive() && emit_lit) || v.debug.shade == DebugShade::RtEmissive) && s.emit_n > 0 && !f.overlay;
+        let rt_mesh = v.debug.shade.is_rt() || v.remaster.traced_reflections() || rt_shadows || rt_spots || rt_lamps || glare.is_some() || bounce.is_some() || emissive_want;
         let rt_ao = ssao && v.remaster.traced_ao();
         let rt_bind = (main && remaster && (rt_mesh || rt_ao) && !wire && !f.hologram && !f.studio).then(|| self.rt_frame(enc, s, v, f, cars, cam.pos, clip_far)).flatten();
         if rt_bind.is_some() && v.remaster.traced_reflections() {
@@ -13473,6 +15660,30 @@ impl Gpu {
         }
         if rt_bind.is_some() && rt_shadows {
             g.env[3] = (g.env[3] as u32 | RT_SHADOW_FLAG) as f32;
+        }
+        let rt_glare = rt_bind.is_some() && (glare.is_some() || bounce.is_some());
+        let rt_emissive = rt_bind.is_some() && emissive_want;
+        if rt_emissive {
+            g.env[3] = (g.env[3] as u32 | RT_EMISSIVE_FLAG) as f32;
+            // (the pass's scale, for the main pass's read)
+            g.rt_tune[3] = EMIT_PASS_SCALE.get().clamp(1, 4) as f32;
+        }
+        if let (true, Some((rows, n))) = (rt_bind.is_some(), glare) {
+            (g.mirrors, g.mirror_n[0], g.mirror_n[2]) = (rows, n as f32, GLARE_THROW.get());
+            // (#800 phase 3: the car windows' fade, shader.wgsl `glare_throw`)
+            g.rt_tune[2] = CAR_GLARE_FADE.get();
+        }
+        if let (true, Some((rows, n))) = (rt_bind.is_some(), bounce) {
+            (g.bounces, g.mirror_n[1]) = (rows, n as f32);
+        }
+        if rt_glare {
+            g.env[3] = (g.env[3] as u32 | RT_GLARE_FLAG) as f32;
+            // (#801: the glare pass's scale, for the main pass's read; unused where the glare is traced in the fragment.
+            // Phase 2: negative with the edge refinement's full-size image; the screen rectangle the pass runs over)
+            let scale = GLARE_PASS_SCALE.get().clamp(1, 4);
+            g.mirror_n[3] = if scale > 1 && GLARE_REFINE.get() { -(scale as f32) } else { scale as f32 };
+            let rect = glare_rect(Mat4::from_cols_array_2d(&g.view_proj), Vec3::from(l.sun_dir), &g.mirrors, g.mirror_n[0] as usize, &g.bounces, g.mirror_n[1] as usize, (render.width, render.height));
+            g.glare_rect = rect.map(|x| x as f32);
         }
         if rt_bind.is_some() && rt_spots {
             g.env[3] = (g.env[3] as u32 | RT_LIGHT_FLAG) as f32;
@@ -13508,10 +15719,18 @@ impl Gpu {
             // REMASTER unshade (#691 phase B): the blades' weight, as `CascadeU::r.x` × `CascadeU::p.x`
             g.split[3] = WORLD_UNSHADE.get().clamp(0.0, 1.0) * cascade_sun_fade(Vec3::from(l.sun_dir));
         }
+        // REMASTER sun beams (#839, sunbeam.wgsl): the main view near a covered place, with this frame's cascades and the probes
+        // shown; else `g.sunbeam` stays 0 and the soft pass skips the draw
+        if main && remaster && real_shadows && self.cascade_ready.get() && !v.debug.hide_sunbeams && !f.hologram && !f.studio && !f.tron && g.local[3] > 0.0 && sunbeam_near(&s.local.covered, cam.pos, SUNBEAM_REACH.get()) {
+            if let Some(rows) = sunbeam_rows(v.remaster.sun_beams, fog_tune.dust, cascade_sun_fade(Vec3::from(l.sun_dir)), &fog_tune.dust_zones, fog_tune.beam_tint) {
+                g.sunbeam = rows;
+            }
+        }
+        let sunbeam_on = g.sunbeam[0][0] > 0.0;
         // REMASTER lamp shadows: this frame's maps of the street lamps (the mirror reuses them)
         if main {
             self.spot_size.set(v.remaster.shadow_quality.atlas());
-            self.spot_ready.set(v.dynamic_lights() && !wire && !f.overlay && self.draw_spot_shadows(enc, s, f, v.generated_cars(), &v.remaster.lamp_lights, v.remaster.shadow_quality));
+            self.spot_ready.set(v.dynamic_lights() && !wire && !f.overlay && self.draw_spot_shadows(enc, s, f, v, props.as_ref().map(|b| (b, prop_v.len() as u32))));
         }
         if remaster && (main || f.mirror) && self.spot_ready.get() {
             g.env[3] = (g.env[3] as u32 | SPOT_FLAG) as f32;
@@ -13567,11 +15786,13 @@ impl Gpu {
         }
         // REMASTER rain (#201 phase 2): the wet road's look (every view of a wet race: the mirror draws it too)
         if let Some(w) = rain {
-            // (w: the lap the wet road's road coordinates span, #201 phase 4e; 0 = none)
-            g.weather = [w.wet.clamp(0.0, 1.0), w.puddles.clamp(0.0, 1.0), w.intensity.clamp(0.0, 1.0), s.wet_lap];
+            // (w: the rain falling on the water map, mm/h: its streams, #744 phase 2; 0 without map water)
+            g.weather = [w.wet.clamp(0.0, 1.0), 0.0, w.intensity.clamp(0.0, 1.0), f.road_water.map_or(0.0, |r| r.rain_mm_h)];
             g.wet_look = [WET_ROUGH.get(), WET_PUDDLE_ROUGH.get(), WET_SPEC.get(), WET_F0.get()];
             // REMASTER rain (#201 phase 4): the tyre film, brought up to date by the main view; the mirror reads it as it is
             g.film = if wet_fx { self.film_pass(enc, f, cam) } else { self.film_map() };
+            // REMASTER rain (#744 phase 2): the water map's puddles and streams, as the film (a race without map water: 0)
+            g.road_water = if wet_fx { self.road_water_pass(f, cam) } else { self.road_water_map() };
         }
         // REMASTER rain lightning (#201 phase 7, `lightning.rs`): the flash of this moment in a wet race's storm (the rate is the
         // weather look's: 0 in light rain). `g.gain.w` carries it to the shaders (the sky, the ambient, the world, the rain), the
@@ -13579,6 +15800,8 @@ impl Gpu {
         let flash = f.storm.zip(rain_look(v, s)).filter(|_| remaster && !wire && !f.hologram && !s.tron).and_then(|(c, w)| c.storm(w.lightning).flash_at(c.t));
         if let Some(fl) = flash {
             g.gain[3] = fl.light;
+            // #810 phase 2: the glow in the clouds round the bolt's top (sheet lightning's wanders)
+            g.storm_glow = storm_glow(&fl, cam, far);
             let k = 1.0 + crate::lightning::LIGHTNING_HAZE.get() * fl.light;
             g.fog4[..3].iter_mut().for_each(|c| *c *= k);
         }
@@ -13612,7 +15835,18 @@ impl Gpu {
             if let Some((_, d)) = day {
                 g.day = d;
             }
+            // REMASTER Dynamic sky, the sunlight's colour (#856): the world's baked sun share takes the recipe's `sun_tint`
+            // too, over a placed sun's (`day_light`), as far as the daylight goes (not on a night track's day side)
+            if let Some(t) = sun_tint(v, s).filter(|_| s.tris_split.is_some() && s.night.lift <= 0.0) {
+                let w = (1.0 - s.night.amount).clamp(0.0, 1.0);
+                let base = if g.day[0] > 0.0 { [g.day[0], g.day[1], g.day[2]] } else { [1.0; 3] };
+                for i in 0..3 {
+                    g.day[i] = base[i] * (1.0 + (t[i] - 1.0) * w);
+                }
+            }
             g.day[3] = 1.0 - overhead_fade(s.night);
+            g.glow[0] = glow_weight(v, s);
+            g.glow[1] = sun_hue_weight(v, s);
             // REMASTER time of day, night tracks by day (#444 phase 7 stage D, `day_world`): the scenery's sun and sky
             if let Some((sun, sky)) = day_world(v, s) {
                 (g.day_sun, g.day_sky) = (sun, sky);
@@ -13624,26 +15858,49 @@ impl Gpu {
         // REMASTER rain (#201 phases 3, 4b): the main view's camera velocity, which the rain and spray streaks are drawn
         // relative to: from its move since the last frame (none on a cut or a repeated frame), or with the clock pinned (a
         // headless shot has no frame before it) the frame's own `cam_vel`
+        // (#811) with the drops' slide: the rain sees at most RAIN_SINK_MAX of the camera's fall (`rain_motion`)
         let wet_main = main && remaster && !wire && !f.hologram && !s.tron && rain_look(v, s).is_some();
         let mut cam_vel = Vec3::ZERO;
+        let mut rain_vel = Vec3::ZERO;
+        let mut rain_sink = 0.0;
         if wet_main {
-            let t = g.water_t[0];
-            cam_vel = match self.rain_cam.get() {
-                _ if self.clock_pin.get().is_some() => f.cam_vel.unwrap_or(Vec3::ZERO),
-                Some((p, t0, v0)) if t > t0 && t - t0 < 0.25 => v0.lerp((cam.pos - p) / (t - t0), 0.5).clamp_length_max(150.0),
-                Some((_, t0, v0)) if t == t0 => v0,
-                _ => Vec3::ZERO,
-            };
-            self.rain_cam.set(Some((cam.pos, t, cam_vel)));
+            let mut m = self.rain_cam.get();
+            let pinned = self.clock_pin.get().map(|_| f.cam_vel);
+            let rf = m.step(cam.pos, g.water_t[0], pinned, RAIN_SINK_MAX.get());
+            self.rain_cam.set(m);
+            (cam_vel, rain_vel, rain_sink) = (rf.cam_vel, rf.vel, rf.sink);
+            if std::env::var_os("MOTOR_RAIN_LOG").is_some() {
+                eprintln!("rain t {:.3} cam y {:.2} vel {:.1} {:.1} {:.1} sink {:.2}", g.water_t[0], cam.pos.y, cam_vel.x, cam_vel.y, cam_vel.z, rain_sink);
+            }
         }
-        // REMASTER rain streaks (#201 phase 3): the drops' fall (down, and sideways with the clouds' wind), the exposure and
-        // the camera's velocity
+        // REMASTER rain drops (#201 phase 3, #774): the largest drops' fall (down, and sideways with the clouds' wind), the
+        // exposure, the share of the camera's velocity the streaks follow, and the drops of the near box (the rest fill the
+        // far box)
         let mut rain_n = 0;
+        let mut veil_on = false;
         if let Some(w) = rain_fx {
             let wind = w.sky(&v.remaster.sky_recipe.unwrap_or(l.sky)).wind;
             let drift = RAIN_DRIFT.get().max(0.0);
-            g.rain = [[wind[0] * drift, -RAIN_FALL.get().max(0.1), wind[1] * drift, RAIN_SHUTTER.get().max(0.0)], [cam_vel.x, cam_vel.y, cam_vel.z, 0.0]];
-            rain_n = (RAIN_COUNT.get().max(0.0) * w.intensity.clamp(0.0, 1.0)).round() as u32;
+            let k = w.intensity.clamp(0.0, 1.0);
+            let near = (RAIN_COUNT.get().max(0.0) * k).round() as u32;
+            rain_n = near + (RAIN_COUNT_FAR.get().max(0.0) * k).round() as u32;
+            // (#774 phase 2) the distant rain's strength and its gusts (rainveil.wgsl)
+            // (#774 phase 4) Rain "Simple": the near drops only, no distant rain, wet air or splashes (no veil pass)
+            let full = if v.remaster.rain_full { 1.0 } else { 0.0 };
+            let veil = RAIN_VEIL.get().max(0.0) * k * full;
+            // (#774 phase 3) the wet air: the wash by the visibility, the mist over the ground under the camera
+            let wash = if w.visibility > 0.0 { VISIBILITY_TAU / w.visibility * full } else { 0.0 };
+            let mist = RAIN_MIST_DENSITY.get().max(0.0) * w.mist.clamp(0.0, 1.0) * full;
+            let ground = f.cam_ground.unwrap_or(cam.pos.y - RAIN_MIST_CAM.get());
+            // (#774 phase 4) the splashes on the ground near the camera
+            let splash = RAIN_SPLASH.get().max(0.0) * k * full;
+            veil_on = veil > 0.0 || wash > 0.0 || mist > 0.0 || splash > 0.0;
+            g.rain = [
+                [wind[0] * drift, -RAIN_FALL.get().max(0.1), wind[1] * drift, RAIN_SHUTTER.get().max(0.0)],
+                [rain_vel.x, rain_vel.y, rain_vel.z, near as f32],
+                [veil, RAIN_VEIL_GUST.get().clamp(0.0, 1.0), wash, mist],
+                [ground, 1.0 / RAIN_MIST_HEIGHT.get().max(0.05), splash, rain_sink],
+            ];
         }
         // REMASTER volumetric fog: the volume's far distance, for the surface's lookup (the volume's depth
         // range is `far`, not the clip plane, in motorview's unlimited mode)
@@ -13669,6 +15926,10 @@ impl Gpu {
         }
         self.queue.write_buffer(&self.prop_uniform, 0, bytemuck::bytes_of(&g));
         let (amb0, sun0) = (g.ambient, g.sun);
+        // REMASTER rain (#770 phase 4): the cars' running drops into their texture
+        let car_water = remaster && v.remaster.car_water && self.upload_car_water(f);
+        // (#773) the car slots whose body draws them (`runner_pipe`)
+        let mut runs = [false; MAX_CARS];
         for (slot, &(mesh, m)) in cars.iter().enumerate().take(MAX_CARS) {
             g.model = m.to_cols_array_2d();
             g.spot_n[2] = wheel_spin(f, mesh);
@@ -13697,26 +15958,39 @@ impl Gpu {
                 (Some(p), Some(&own)) => paint_rows(&p, own, s.object_scale),
                 _ => [[0.0; 4]; 6],
             };
-            // REMASTER rain (#201 phase 5): the part's wet paint and mud (paint.wgsl `car_weather`); Classic none
+            // REMASTER rain (#201 phase 5): the part's wet paint and mud (shader.wgsl `car_weather`); Classic none
             (g.car_fx, g.car_frame) = match (remaster, f.car_grime.get(mesh / CAR_MESHES), s.car_hubs.get(mesh / CAR_MESHES)) {
-                (true, Some(&[wet, dirt, ..]), Some(&(frame, radius))) if wet > 0.0 || dirt > 0.0 => {
-                    ([wet, dirt, if mesh.is_multiple_of(CAR_MESHES) { 1.0 } else { 2.0 }, radius], frame)
+                (true, Some(c), Some(&(frame, radius))) if c.wet > 0.0 || c.dirt > 0.0 => {
+                    ([c.wet, c.dirt, if mesh.is_multiple_of(CAR_MESHES) { 1.0 } else { 2.0 }, radius], frame)
                 }
                 // (a clean, dry car keeps the part alone: the RT sun's rays for car parts, shader.wgsl `RT_SUN_RAYS`, #758)
                 (true, ..) => ([0.0, 0.0, if mesh.is_multiple_of(CAR_MESHES) { 1.0 } else { 2.0 }, 0.0], [0.0; 4]),
                 _ => ([0.0; 4], [0.0; 4]),
             };
-            // REMASTER rain (#201 phase 5b): the beads' size, amount and run (live: the tunables are read every frame)
+            // REMASTER rain (#201 phase 5b, #770): the beads' size and amount (live: the tunables are read every frame), the
+            // rain as the car meets it and what its faces have taken of it (game z forward -> the shader's car frame)
             if g.car_fx[0] > 0.0 {
-                let [.., flow, run] = f.car_grime[mesh / CAR_MESHES];
-                g.car_bead = [crate::grime::CAR_BEAD_SIZE.get().max(1e-3), crate::grime::CAR_BEAD_AMOUNT.get().clamp(0.0, 1.0), flow, run];
+                let c = f.car_grime[mesh / CAR_MESHES];
+                let [right, left, top, front, rear] = c.dose;
+                g.car_bead = [crate::grime::CAR_BEAD_SIZE.get().max(1e-3), crate::grime::CAR_BEAD_AMOUNT.get().clamp(0.0, 1.0), c.rain, 0.0];
+                g.car_air = [c.air.x, c.air.y, -c.air.z, 0.0];
+                g.car_dose = [[right, left, top, rear], [front, 0.0, 0.0, 0.0]];
+                // (#770 phase 4) the body's running drops: its layers of `tex_carwater` and where its charts lie in them
+                if let Some(w) = f.car_water.iter().find(|w| w.car == mesh / CAR_MESHES).filter(|w| car_water && mesh.is_multiple_of(CAR_MESHES) && (w.layer as usize) < crate::carwater::ATLAS_SLOTS) {
+                    (g.car_bead[3], g.car_chart) = (w.layer as f32 + 1.0, w.chart);
+                    runs[slot] = true;
+                }
             }
             // #718 phase 2: a weekly run's other player near the followed car dithers away (the wheels with their body)
             g.fade[0] = f.car_fade.get(mesh / CAR_MESHES).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+            // REMASTER (#800 phase 3): the car's slot + 1 (the traced car's id), the prepass's receiver class carries it so
+            // the glare pass leaves out the car's own windows (shader.wgsl `fs_sun_pre`)
+            g.car_dose[1][1] = if remaster { (mesh / CAR_MESHES + 1) as f32 } else { 0.0 };
             self.queue.write_buffer(&self.car_uniforms[slot], 0, bytemuck::bytes_of(&g));
         }
         (g.ambient, g.sun) = (amb0, sun0);
         (g.car_fx, g.car_frame) = ([0.0; 4], [0.0; 4]);
+        g.car_dose[1][1] = 0.0;
         // (y, the RT shadow's jitter frame, stays for the view)
         g.fade[0] = 0.0;
         // the ghost's uniforms follow the cars'
@@ -13782,7 +16056,7 @@ impl Gpu {
                 // #718 phase 2: a car dithered away keeps that much less of its glow (1 for every solid car)
                 let keep = 1.0 - f.car_fade.get(mesh / CAR_MESHES).copied().unwrap_or(0.0).clamp(0.0, 1.0);
                 let brake = v.remaster.car_lights.brake(f, mesh);
-                let night = if v.dynamic_lights() { s.night.amount } else { 0.0 };
+                let night = if v.dynamic_lights() { car_lit(v, s) } else { 0.0 };
                 if remaster && !h.is_empty() {
                     // REMASTER car lights (`CarLightTune`): the front halos (view z < 0) glare
                     // inside the beam, the rear ones (view z > 0) brighten and burst when
@@ -13830,7 +16104,7 @@ impl Gpu {
                 }
                 // REMASTER headlamps (`PROP_HEADLAMPS`): glare inside the beam like a car's headlights
                 if let Some(pl) = s.prop_lamps.get(mesh).filter(|p| remaster && !p.lamps.is_empty()) {
-                    let night = if v.dynamic_lights() { s.night.amount } else { 0.0 };
+                    let night = if v.dynamic_lights() { car_lit(v, s) } else { 0.0 };
                     let lamp = pl.lamps.iter().map(|h| (h.p0 + h.p1) * 0.5).sum::<Vec3>() / pl.lamps.len() as f32;
                     let to_eye = (cam.pos - m.transform_point3(lamp)).normalize_or_zero();
                     let facing = m.transform_vector3(pl.forward).normalize_or_zero().dot(to_eye).max(0.0).powi(4);
@@ -13856,11 +16130,15 @@ impl Gpu {
         let (add_v, smoke_v, spark_v) = sprite_quads(f.sprites, cam, remaster, (fov_x / 2.0).tan());
         // REMASTER rain (#201 phase 4b): the wheels' spray drops as streaks, the main view of a wet race only
         // (#735: the rain look's drop opacity and brightness, the F11 override's when set)
-        let drop_v = if wet_main {
+        // (#767 phase 3: the tyres' water sheets first in the same buffer, `sheet_n` vertices, drawn before the drops)
+        let (drop_v, sheet_n) = if wet_main {
             let (alpha, bright) = rain_look(v, s).map_or((1.0, 1.0), |w| (w.spray_alpha.max(0.0), w.spray_bright.max(0.0)));
-            drop_quads(f.sprites, cam, cam_vel, g.grass_n[3], alpha, bright)
+            let mut q = sheet_quads(f.sprites, cam, alpha, bright);
+            let n = q.len() as u32;
+            q.extend(drop_quads(f.sprites, cam, cam_vel, g.grass_n[3], alpha, bright));
+            (q, n)
         } else {
-            Vec::new()
+            (Vec::new(), 0)
         };
         halo_v.extend(add_v);
         // REMASTER rain lightning (#201 phase 7): the bolt of this strike in the sky, depth tested so the scenery hides it
@@ -14031,8 +16309,9 @@ impl Gpu {
         // the main pass is split after the opaque meshes for the passes that read its depth
         // (lens flares: `flare_vis_pass`)
         // REMASTER soft particles (#201 phase 4): the main view's smoke fades by the depth behind it, read in a pass of its
-        // own with the depth attached read-only; only where the depth can be read (MSAA, or the targets' own depth)
-        let soft_depth = tg.as_ref().filter(|_| remaster && main && !wire && !f.hologram && (smoke.is_some() || beams.is_some())).and_then(|t| t.msaa.as_ref().map(|m| &m.1).or(t.depth.as_ref()));
+        // own with the depth attached read-only; only where the depth can be read (MSAA, or the targets' own depth). #774:
+        // the rain drops too
+        let soft_depth = tg.as_ref().filter(|_| remaster && main && !wire && !f.hologram && (smoke.is_some() || beams.is_some() || rain_n > 0 || veil_on || sunbeam_on)).and_then(|t| t.msaa.as_ref().map(|m| &m.1).or(t.depth.as_ref()));
         let soft_bind = soft_depth.zip(tg.as_ref()).map(|(z, t)| {
             t.soft.get_or_init(|| {
                 self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -14053,6 +16332,15 @@ impl Gpu {
         // REMASTER ray tracing (#625): while something traces, the main view's meshes (world, fill, scene objects, cars)
         // draw with the pipelines that do, group 3 = the traced scene (`rt_bind`)
         let rt_pipes = rt_bind.as_ref().filter(|_| rt_mesh).and_then(|_| self.rt_pipes(samples, hdr, shade_on));
+        // (#798 phase 2: the world and the scene objects with the glass glare through its own pipelines, the cars without.
+        // #801: traced by the glare pass after the sun mask's prepass where the main view has its targets, and read here;
+        // else traced in the fragment as before)
+        let glare_pass = rt_glare && rt_pipes.is_some() && tg.is_some();
+        // (#842 phase 2: the emissive pass needs the main view's targets too; its twin pipelines read it for the world, the
+        // scene objects and the cars, with the glare's mode or without)
+        let emissive_pass = rt_emissive && rt_pipes.is_some() && tg.is_some();
+        let glare_mode = if !rt_glare { 0 } else if glare_pass { 2 } else { 1 };
+        let glare_pipes = rt_pipes.filter(|_| rt_glare || emissive_pass).and_then(|_| self.rt_glare_pipes(samples, hdr, shade_on, glare_mode, emissive_pass));
         let shade_att = shade_vt.map(|vt| wgpu::RenderPassColorAttachment {
             view: vt.shade_ms.as_ref().unwrap_or(&vt.shade),
             depth_slice: None,
@@ -14071,6 +16359,68 @@ impl Gpu {
             }
             None => None,
         };
+        let generated = v.generated_cars() && !wire;
+        // the model a car slot draws: CLASSIC the body level by distance, wheels left out where the level has them built
+        // in; REMASTER a far generated car takes its original model (`far_cars`)
+        let car_model = |slot: usize, mesh: usize| {
+            let level = match car_lv.as_ref() {
+                Some(lv) => lv[slot]?,
+                None => 0,
+            };
+            if level == 0 { s.car_lod(mesh, generated, self.is_far(mesh)) } else { s.car_level(mesh, level, generated) }
+        };
+        // REMASTER sun mask (#761 phases 1-2, 09-remaster 9.53.11): the main view's opaque meshes into the prepass's image,
+        // then the sun traced and filtered from it (`sun_mask_passes`), while the sun is traced without TAA at a softness
+        // over 0 % (at 0 the fragment's own single ray is the same hard edge) or a sun-mask debug view asks; the main pass
+        // then reads both through the traced scene's group (`rt_main`, bindings 19 and 20), every other traced pass the
+        // dummies (`rt_bind`). Needs the main view's targets (MSAA or a post pass), else the pass traces its own ray.
+        // (#801) The prepass also runs for the glass glare pass (`glare_pass`), which traces from it; the main pass then reads
+        // its image at binding 21 (the sun mask's 19 and 20 stay dummies when only the glare runs).
+        let sun_mask = main && remaster && !wire && !f.hologram && !f.studio && rt_pipes.is_some() && ((rt_shadows && (!taa || SUN_MASK_TAA.get()) && v.remaster.rt_softness > 0) || v.debug.shade.is_sun_mask());
+        let sun_pre = tg.as_ref().filter(|_| sun_mask || glare_pass || emissive_pass);
+        // (#801 phase 2: run for the glare alone, the prepass draws only within the rectangle the glare pass runs over.
+        // #800 phase 3: with the cars as receivers (`glare_cars`) the cars near the glare's boxes too, else none: their
+        // parts then receive no glare, and the trace sees them in the traced scene)
+        let glare_rect = g.glare_rect.map(|x| x as u32);
+        let glare_cars = glare_pass && GLARE_CARS.get();
+        // (#805) The world's and the fill's runs in this view (main, mirror, viewport, overlay: each with its own `g`), the
+        // only ones the main pass, the far silhouettes and the sun mask's prepass draw
+        let world_cull = RunCull::view(Mat4::from_cols_array_2d(&g.view_proj));
+        let mask_bind = sun_pre.and_then(|t| {
+            let st = self.sun_pre_targets(t);
+            // (#842 phase 2: the emissive pass lights the whole view, so with it the prepass covers it all, every car too)
+            let only_glare = !sun_mask && !emissive_pass;
+            let scissor = only_glare.then_some(glare_rect);
+            let pre_cars = if only_glare && !glare_cars { &[][..] } else { cars };
+            // (#802: and of the world and the fill only the runs that can show the glare's light or hide it, `RunCull::glare`;
+            // #805: for the sun mask the runs in view)
+            let glare_cull = only_glare.then(|| RunCull::glare(Mat4::from_cols_array_2d(&g.view_proj), Vec3::from_slice(&g.cam_pos[..3]), Vec3::from_slice(&g.sun_dir[..3]), &g.mirrors, g.mirror_n[0] as usize, &g.bounces, g.mirror_n[1] as usize, glare_rect, (st.size.width, st.size.height)));
+            let cull = glare_cull.as_ref().unwrap_or(&world_cull);
+            // (#800 phase 3: for the glare alone, only the cars whose box `RunCull::glare` keeps; a car slot's model None
+            // skips it, its bind group stays its slot's)
+            let pre_model = |slot: usize, mesh: usize| {
+                let at = cars.get(slot).map_or(Vec3::ZERO, |c| c.1.w_axis.truncate());
+                let r = Vec3::splat(GLARE_CAR_RADIUS);
+                if glare_cull.as_ref().is_some_and(|c| !c.keeps((at - r, at + r))) { None } else { car_model(slot, mesh) }
+            };
+            self.sun_pre_pass(enc, st, s, v, f, pre_cars, props.as_ref().map(|b| (b, prop_v.len() as u32)), &pre_model, scissor, cull);
+            let scene = rt_bind.as_ref()?;
+            let groups = [&s.bind, self.aniso_bind(v.remaster.anisotropy), scene];
+            let vp = (proj * view * Mat4::from_translation(cam.pos), proj.y_axis.y);
+            if sun_mask {
+                self.sun_mask_passes(enc, st, groups, vp, v.debug.shade);
+            }
+            let gt = self.glare_targets(st).filter(|_| glare_pass);
+            if let Some(gt) = gt.as_ref() {
+                self.glare_pass(enc, st, gt, groups, vp, glare_rect);
+            }
+            let et = self.emissive_targets(st, &s.emit_buf).filter(|_| emissive_pass);
+            if let Some(et) = et.as_ref() {
+                self.emissive_pass(enc, st, et, groups, vp, emit_w);
+            }
+            self.rt.as_ref()?.mask_bind(&self.device, sun_mask.then_some((&st.image, &st.vis)), gt.as_ref().map(|g| (&g.image, g.full.as_ref().map(|f| &f.0))), et.as_ref().map(|e| &e.image))
+        });
+        let rt_main = mask_bind.as_ref().or(rt_bind.as_ref());
         let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("main"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -14159,16 +16509,6 @@ impl Gpu {
             pass.draw(0..3, 0..1);
             pass.set_bind_group(0, &s.bind, &[]);
         }
-        let generated = v.generated_cars() && !wire;
-        // the model a car slot draws: CLASSIC the body level by distance, wheels left out where the level has them built
-        // in; REMASTER a far generated car takes its original model (`far_cars`)
-        let car_model = |slot: usize, mesh: usize| {
-            let level = match car_lv.as_ref() {
-                Some(lv) => lv[slot]?,
-                None => 0,
-            };
-            if level == 0 { s.car_lod(mesh, generated, self.is_far(mesh)) } else { s.car_level(mesh, level, generated) }
-        };
         // CLASSIC far silhouettes (#460, `fs_far`): the flush 0x442028 draws the far list 0x4ebe10 first, after the sky
         // (0x444a18 -> 0x443a68) and before the opaque lists that hold the world (draw mode 1) and the objects, so a
         // silhouette blends onto the sky and its depth hides what is drawn behind it later. Every object goes through;
@@ -14179,9 +16519,12 @@ impl Gpu {
         if let Some(fp) = mp.far.as_ref().filter(|_| !wire && v.fog) {
             pass.set_pipeline(&fp[f.mirror as usize]);
             if !(v.debug.hide_world || f.cars_only) {
-                let (b, r, _) = s.world(v);
+                // (#805: the runs in view)
+                let (b, r, _, runs) = s.world(v);
                 pass.set_vertex_buffer(0, b.slice(..));
-                pass.draw(r, 0..1);
+                for r in kept_ranges(runs, r, &world_cull) {
+                    pass.draw(r, 0..1);
+                }
             }
             if let Some(b) = &props {
                 pass.set_bind_group(0, &s.prop_bind, &[]);
@@ -14219,45 +16562,21 @@ impl Gpu {
                 &mp.wire
             }
             _ => {
-                let tri_pipe = match rt_pipes {
+                let tri_pipe = match glare_pipes.or(rt_pipes) {
                     Some(p) => &p.tri,
                     None if f.mirror => &mp.tri_mirror,
                     None => &mp.tri,
                 };
-                let split_pipe = match rt_pipes {
+                let split_pipe = match glare_pipes.or(rt_pipes) {
                     Some(p) => Some(&p.tri_split),
                     None => mp.tri_split.as_ref().map(|sp| &sp[f.mirror as usize]),
                 };
                 pass.set_pipeline(tri_pipe);
-                if let (Some(b), Some(_)) = (&rt_bind, rt_pipes) {
+                if let (Some(b), Some(_)) = (rt_main, rt_pipes) {
                     pass.set_bind_group(3, b, &[]);
                 }
                 if !(v.debug.hide_world || f.cars_only) {
-                    // REMASTER: the world minus the triangles that the water surface replaces
-                    let (b, r, split) = s.world(v);
-                    pass.set_vertex_buffer(0, b.slice(..));
-                    // REMASTER light split (#444 phase 2): with its second stream, through the same pipeline state
-                    if let (Some(sb), Some(sp)) = (split, split_pipe) {
-                        pass.set_pipeline(sp);
-                        pass.set_vertex_buffer(1, sb.slice(..));
-                        pass.draw(r, 0..1);
-                        pass.set_pipeline(tri_pipe);
-                    } else {
-                        pass.draw(r, 0..1);
-                    }
-                    // REMASTER world fill: same pipeline, so fog, SSAO, shadows and lights apply (#444 phase 3: with its
-                    // light split stream through the world's split pipeline)
-                    if let Some((b, n)) = s.fill.as_ref().filter(|_| v.world_fill()) {
-                        pass.set_vertex_buffer(0, b.slice(..));
-                        if let (Some(sb), Some(sp)) = (s.fill_split.as_ref(), split_pipe) {
-                            pass.set_pipeline(sp);
-                            pass.set_vertex_buffer(1, sb.slice(..));
-                            pass.draw(0..*n, 0..1);
-                            pass.set_pipeline(tri_pipe);
-                        } else {
-                            pass.draw(0..*n, 0..1);
-                        }
-                    }
+                    draw_world_meshes(&mut pass, s, v, tri_pipe, split_pipe, Some(&world_cull));
                     // REMASTER grass shells over the grass polygons, one instance per shell (the
                     // most of the bodies; `vs_grass` drops the rest): the main view only, not the
                     // mirror, the viewports or the env probe
@@ -14319,16 +16638,12 @@ impl Gpu {
         }
         // REMASTER ray tracing (#625): the traced scene in group 3 again, for the scene objects and the cars (the grass,
         // its blades and the water set their own there)
-        if let (Some(b), Some(_)) = (&rt_bind, rt_pipes) {
+        if let (Some(b), Some(_)) = (rt_main, rt_pipes) {
             pass.set_bind_group(3, b, &[]);
         }
-        if let Some(b) = &props {
-            pass.set_bind_group(0, &s.prop_bind, &[]);
-            pass.set_vertex_buffer(0, b.slice(..));
-            pass.draw(0..prop_v.len() as u32, 0..1);
-        }
-        for (slot, &(mesh, _)) in cars.iter().enumerate().take(MAX_CARS) {
-            if wire {
+        draw_prop_meshes(&mut pass, s, props.as_ref().map(|b| (b, prop_v.len() as u32)));
+        if wire {
+            for (slot, &(mesh, _)) in cars.iter().enumerate().take(MAX_CARS) {
                 // the wireframe shows the model the view draws (generated bodies too)
                 let Some(w) = s.car_wire(mesh, v.generated_cars()) else { continue };
                 let b = w.bufs(f.wire);
@@ -14341,12 +16656,28 @@ impl Gpu {
                 pass.set_pipeline(&mp.wire);
                 pass.set_vertex_buffer(0, b.lines.0.slice(..));
                 pass.draw(0..b.lines.1, 0..1);
-                continue;
             }
-            let Some((vb, n)) = car_model(slot, mesh) else { continue };
-            pass.set_bind_group(0, &s.car_binds[slot], &[]);
-            pass.set_vertex_buffer(0, vb.slice(..));
-            pass.draw(0..*n, 0..1);
+        } else {
+            // REMASTER rain (#773): a body with running drops through the pipeline that has them. [design choice] Not in
+            // the rear-view mirror: its cars are too small for them, and it keeps a pipeline axis and a build hitch away
+            // (#842 phase 4: with the emissive pass, the one with its read)
+            let runner = |slot: usize| (runs[slot] && !f.mirror).then(|| self.runner_pipe(samples, hdr, shade_on, rt_pipes.is_some(), emissive_pass));
+            // (#798 phase 2: no glare on the cars, so not its pipeline; #800 phase 3: where the glare pass ran over them,
+            // `glare_cars`, the cars read it as the world does)
+            // (#842 phase 2: with the emissive pass, the twin with its read, the glare's mode 2 where `glare_cars`, else none)
+            let car_twin = rt_pipes.filter(|_| glare_cars || emissive_pass).and_then(|_| self.rt_glare_pipes(samples, hdr, shade_on, if glare_cars { 2 } else { 0 }, emissive_pass));
+            let car_pipe = match (car_twin, glare_pipes, rt_pipes) {
+                (Some(cp), ..) => {
+                    pass.set_pipeline(&cp.tri);
+                    &cp.tri
+                }
+                (None, Some(_), Some(p)) => {
+                    pass.set_pipeline(&p.tri);
+                    &p.tri
+                }
+                _ => mesh_pipe,
+            };
+            draw_car_meshes(&mut pass, s, cars, &car_model, car_pipe, runner);
         }
         // CLASSIC Glenz's second pass (#549, 3.1 list 0x530f20, drawn at 0x45ad4a after the env and Reflection map lists):
         // the same objects and cars again, `fs_glenz` keeps their env polygons and adds colour x Phong map, unfogged
@@ -14482,6 +16813,7 @@ impl Gpu {
                         clouds: g.clouds,
                         cloud_n: g.cloud_n,
                         sky_shade: g.sky_shade,
+                        head_beam: g.head_beam,
                     },
                 );
                 let traced = traced.filter(|_| trace_heads || trace_lamps).map(|(b, rt)| (rt.fog_pipe(&self.device), vf.traced_bind(&self.device, &rt.fog_group), [&s.bind, self.aniso_bind(v.remaster.anisotropy), b]));
@@ -14566,6 +16898,16 @@ impl Gpu {
             // `fs_smoke_soft` reads it (group 3); then the rest of the overlays, which resolves. REMASTER (#676) the
             // lighthouse beams there too, first (added)
             drop(pass);
+            // REMASTER sun beams (#839 phase 2): marched at half size and blurred in passes of their own, then upsampled in the
+            // soft pass's first draw
+            let sun_up = match (soft_depth, tg.as_ref()) {
+                (Some(z), Some(t)) if sunbeam_on && SUNBEAM_HALF.get() => {
+                    let st = self.sunbeam_targets(t, z);
+                    self.sunbeam_half_passes(enc, st, (&s.bind, self.aniso_bind(v.remaster.anisotropy), self.shadow_read(), sb), samples > 1, rect);
+                    Some(&st.up)
+                }
+                _ => None,
+            };
             let mut sp = soft_pass(enc, color_view, depth);
             if let Some((x, y, w, h)) = rect {
                 sp.set_viewport(x, y, w, h, 0.0, 1.0);
@@ -14575,6 +16917,23 @@ impl Gpu {
             sp.set_bind_group(1, self.aniso_bind(v.remaster.anisotropy), &[]);
             sp.set_bind_group(2, self.shadow_read(), &[]);
             sp.set_bind_group(3, sb, &[]);
+            // REMASTER distant rain (#774 phase 2, rainveil.wgsl): the rain beyond the near drops, behind everything else
+            // of this pass, sorted against the scene by the depth it reads; (phase 3) with the wet air's wash and mist
+            let veil_debug = matches!(v.debug.shade, DebugShade::RainVeil | DebugShade::RainOpen);
+            // REMASTER sun beams (#839, sunbeam.wgsl): the sun in the dusty air under cover, added before the rest of the pass
+            if let Some(up) = sun_up {
+                sp.set_pipeline(self.sunbeam_up_pipe(samples, hdr));
+                sp.set_bind_group(3, up, &[]);
+                sp.draw(0..3, 0..1);
+                sp.set_bind_group(3, sb, &[]);
+            } else if sunbeam_on {
+                sp.set_pipeline(self.sunbeam_pipe(samples, hdr));
+                sp.draw(0..3, 0..1);
+            }
+            if veil_on {
+                sp.set_pipeline(self.soft_veil_pipe(samples, hdr));
+                sp.draw(0..3, 0..1);
+            }
             if let Some(b) = &beams {
                 sp.set_pipeline(self.beam_pipe(samples, hdr));
                 sp.set_vertex_buffer(0, b.slice(..));
@@ -14585,14 +16944,22 @@ impl Gpu {
                 sp.set_vertex_buffer(0, b.slice(..));
                 sp.draw(0..smoke_v.len() as u32, 0..1);
             }
-            // REMASTER rain (#201 phase 4b): the spray drops over the mist, before the rain
+            // REMASTER rain (#201 phase 4b): the spray drops over the mist, before the rain (#767 phase 3: the tyres' water
+            // sheets under them)
             if let Some(d) = &drops {
-                sp.set_pipeline(self.spray_pipe(samples, hdr));
                 sp.set_vertex_buffer(0, d.slice(..));
-                sp.draw(0..drop_v.len() as u32, 0..1);
+                if sheet_n > 0 {
+                    sp.set_pipeline(self.spray_pipe(true, samples, hdr));
+                    sp.draw(0..sheet_n, 0..1);
+                }
+                if drop_v.len() as u32 > sheet_n {
+                    sp.set_pipeline(self.spray_pipe(false, samples, hdr));
+                    sp.draw(sheet_n..drop_v.len() as u32, 0..1);
+                }
             }
-            if rain_n > 0 {
-                sp.set_pipeline(self.rain_pipe(samples, hdr));
+            // REMASTER rain drops (#774 phase 1): faded into the depth behind them
+            if rain_n > 0 && !veil_debug {
+                sp.set_pipeline(self.soft_rain_pipe(samples, hdr));
                 sp.draw(0..4, 0..rain_n);
             }
             drop(sp);
@@ -14610,11 +16977,17 @@ impl Gpu {
                 pass.set_vertex_buffer(0, b.slice(..));
                 pass.draw(0..smoke_v.len() as u32, 0..1);
             }
-            // REMASTER rain (#201 phase 4b): the spray drops, after the smoke
+            // REMASTER rain (#201 phase 4b): the spray drops, after the smoke (#767 phase 3: the water sheets under them)
             if let Some(d) = &drops {
-                pass.set_pipeline(self.spray_pipe(samples, hdr));
                 pass.set_vertex_buffer(0, d.slice(..));
-                pass.draw(0..drop_v.len() as u32, 0..1);
+                if sheet_n > 0 {
+                    pass.set_pipeline(self.spray_pipe(true, samples, hdr));
+                    pass.draw(0..sheet_n, 0..1);
+                }
+                if drop_v.len() as u32 > sheet_n {
+                    pass.set_pipeline(self.spray_pipe(false, samples, hdr));
+                    pass.draw(sheet_n..drop_v.len() as u32, 0..1);
+                }
             }
             // REMASTER rain streaks (#201 phase 3): the drops of a wet race, after the smoke
             if rain_n > 0 {
@@ -14655,7 +17028,7 @@ impl Gpu {
             pass.draw(0..s.n_lines, 0..1);
         }
         // DEBUG: motorview gizmos (empty in the game)
-        for (pipe, b, n) in [(&pipes.line, &debug_lines, f.debug_lines.len()), (&pipes.xray, &debug_xray, f.debug_xray.len()), (&pipes.xray_solid, &debug_tris, f.debug_xray_tris.len())] {
+        for (pipe, b, n) in [(&pipes.gizmo, &debug_lines, f.debug_lines.len()), (&pipes.xray, &debug_xray, f.debug_xray.len()), (&pipes.xray_solid, &debug_tris, f.debug_xray_tris.len())] {
             if let Some(b) = b {
                 pass.set_pipeline(pipe);
                 pass.set_vertex_buffer(0, b.slice(..));
@@ -14895,6 +17268,37 @@ impl Gpu {
         }
     }
 
+    /// REMASTER sun beams (#839 phase 2): the march into the half-size `st.a` (`groups` 0-3 of the soft pass), then the
+    /// depth-aware blur across into `b` and down back into `a`; within the view's `rect` (render pixels) halved.
+    fn sunbeam_half_passes(&self, enc: &mut wgpu::CommandEncoder, st: &SunbeamTargets, groups: (&wgpu::BindGroup, &wgpu::BindGroup, &wgpu::BindGroup, &wgpu::BindGroup), msaa: bool, rect: Option<(f32, f32, f32, f32)>) {
+        let (x, y, w, h) = rect.map_or((0.0, 0.0, st.size.width as f32, st.size.height as f32), |(x, y, w, h)| ((x * 0.5).floor(), (y * 0.5).floor(), (w * 0.5).ceil(), (h * 0.5).ceil()));
+        let (w, h) = (w.min(st.size.width as f32 - x), h.min(st.size.height as f32 - y));
+        let runs: [(&str, Option<bool>, &wgpu::TextureView); 3] = [("sun beams half", None, &st.a), ("sun beams blur across", Some(false), &st.b), ("sun beams blur down", Some(true), &st.a)];
+        for (label, blur, out) in runs {
+            let mut p = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some(label),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: out, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store } })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            p.set_viewport(x, y, w, h, 0.0, 1.0);
+            p.set_scissor_rect(x as u32, y as u32, w as u32, h as u32);
+            p.set_pipeline(self.sunbeam_half_pipe(msaa, blur));
+            match blur {
+                None => {
+                    p.set_bind_group(0, groups.0, &[]);
+                    p.set_bind_group(1, groups.1, &[]);
+                    p.set_bind_group(2, groups.2, &[]);
+                    p.set_bind_group(3, groups.3, &[]);
+                }
+                Some(down) => p.set_bind_group(3, if down { &st.blur_v } else { &st.blur_h }, &[]),
+            }
+            p.draw(0..3, 0..1);
+        }
+    }
+
     /// REMASTER ambient occlusion: GTAO into A, then the horizontal blur into B and the vertical
     /// one back into A (the multiply reads A).
     /// `shift` = the lens shift of `proj` (`Camera::shift`). `traced` (#742): the scene's groups 0 and 1 and the frame's
@@ -15064,28 +17468,9 @@ impl Gpu {
                 pass.draw(0..3, 0..1);
             }
             pass.set_pipeline(&pipes.tri_mirror);
-            // REMASTER: the probe's sky shows where the water texture was (a sky reflection is what the water gives)
-            let (b, r, split) = s.world(v);
-            pass.set_vertex_buffer(0, b.slice(..));
-            if let (Some(sb), Some(sp)) = (split, pipes.tri_split.as_ref()) {
-                pass.set_pipeline(&sp[1]);
-                pass.set_vertex_buffer(1, sb.slice(..));
-                pass.draw(r, 0..1);
-                pass.set_pipeline(&pipes.tri_mirror);
-            } else {
-                pass.draw(r, 0..1);
-            }
-            if let Some((b, n)) = s.fill.as_ref().filter(|_| v.world_fill()) {
-                pass.set_vertex_buffer(0, b.slice(..));
-                if let (Some(sb), Some(sp)) = (s.fill_split.as_ref(), pipes.tri_split.as_ref()) {
-                    pass.set_pipeline(&sp[1]);
-                    pass.set_vertex_buffer(1, sb.slice(..));
-                    pass.draw(0..*n, 0..1);
-                    pass.set_pipeline(&pipes.tri_mirror);
-                } else {
-                    pass.draw(0..*n, 0..1);
-                }
-            }
+            // REMASTER: the probe's sky shows where the water texture was (a sky reflection is what the water gives).
+            // (#805) Of the world and the fill only the runs in this face's view (`vp` is its `Globals::view_proj`)
+            draw_world_meshes(&mut pass, s, v, &pipes.tri_mirror, pipes.tri_split.as_ref().map(|sp| &sp[1]), Some(&RunCull::view(vp)));
             if let Some((b, n)) = props {
                 pass.set_bind_group(0, &s.probe_prop_bind, &[]);
                 pass.set_vertex_buffer(0, b.slice(..));
@@ -15303,7 +17688,7 @@ impl Gpu {
         }
         drop(pass);
         // every pixel's blur vector once, for the taps of the blur pass to read
-        let motion = b.motion_pipes[msaa as usize].get_or_init(|| {
+        let motion = b.motion_pipes[msaa as usize].built("motion pipeline", || {
             fullscreen_pipeline(&self.device, "velocity motion", &b.shaders[msaa as usize], &b.layouts[msaa as usize], "vs_blur", "fs_motion", HDR, None)
         });
         let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -15358,6 +17743,154 @@ impl Gpu {
         }
     }
 
+    /// REMASTER sun mask (#761 phase 1, 09-remaster 9.53.11): the main view's opaque meshes (world, fill, scene objects, cars:
+    /// the main pass's draw list, `draw_world_meshes` / `draw_prop_meshes` / `draw_car_meshes`, with its bind groups 0-2)
+    /// into the prepass's image, single sample at the render size, with its own depth (shader.wgsl `fs_sun_pre`). Grass,
+    /// water, the wet road, decals, wheel discs and the see-through panes stay out: the main pass's fragments there find
+    /// no texel and fall back to the single ray (phase 2). (#801 phase 2) `scissor`: only this rectangle (render pixels
+    /// [x0, y0, x1, y1)) is drawn, the rest stays cleared (sky); an empty one draws nothing. (#802, #805) `cull`: of the world
+    /// and the fill only the runs it keeps (`draw_world_meshes`).
+    #[allow(clippy::too_many_arguments)]
+    fn sun_pre_pass<'s>(&self, enc: &mut wgpu::CommandEncoder, st: &SunPreTargets, s: &'s GpuScene, v: &View, f: &Frame, cars: &[(usize, Mat4)], props: Option<(&wgpu::Buffer, u32)>, car_model: &dyn Fn(usize, usize) -> Option<&'s (wgpu::Buffer, u32)>, scissor: Option<[u32; 4]>, cull: &RunCull) {
+        let pipes = self.sun_pre_pipes();
+        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("sun mask prepass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &st.image, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store } })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &st.depth, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }), stencil_ops: None }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_bind_group(0, &s.bind, &[]);
+        pass.set_bind_group(1, self.aniso_bind(v.remaster.anisotropy), &[]);
+        pass.set_bind_group(2, self.shadow_read(), &[]);
+        if let Some([x0, y0, x1, y1]) = scissor {
+            if x1 <= x0 || y1 <= y0 {
+                return;
+            }
+            pass.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
+        }
+        pass.set_pipeline(&pipes[0]);
+        if !(v.debug.hide_world || f.cars_only) {
+            draw_world_meshes(&mut pass, s, v, &pipes[0], Some(&pipes[1]), Some(cull));
+        }
+        draw_prop_meshes(&mut pass, s, props);
+        draw_car_meshes(&mut pass, s, cars, car_model, &pipes[0], |_| None);
+    }
+
+    /// REMASTER sun mask (#761 phases 2-3, sunmask.wgsl, 09-remaster 9.53.11): after the prepass, the sun traced into
+    /// `traced` (one ray per pixel to its point of the sun's disk) with its 8x8 tiles summed into `tiles`, the tiles widened
+    /// into `wide`, then filtered across into `half` and down into `vis`, which the main pass reads. `groups`: the scene's
+    /// groups 0 and 1 and the frame's traced scene with the dummies (`rt_bind`); `vp_eye`: the main view's proj x view times
+    /// the eye's translation (its inverse takes a clip position to the world relative to the eye), `proj_y` its projection's
+    /// vertical scale; `shade`: the debug view (`sun-vis-raw`: the filter passes copy; `sun-blur`: the filter's radius).
+    fn sun_mask_passes(&self, enc: &mut wgpu::CommandEncoder, st: &SunPreTargets, groups: [&wgpu::BindGroup; 3], (vp_eye, proj_y): (Mat4, f32), shade: DebugShade) {
+        let Some(rt) = self.rt.as_ref() else { return };
+        let pipes = rt.sun_pipes(&self.device);
+        let binds = st.binds.get_or_init(|| rt.sun_binds(&self.device, &st.uniform, &st.image, [&st.traced, &st.half, &st.vis], [&st.tiles, &st.wide]));
+        let (w, h) = (st.size.width, st.size.height);
+        // a pixel's width in m per m of distance: the projection's vertical scale over the height, times √2 for the length
+        // of `fwidth(wpos)` on a face square to the view (APPROX: the colour key's level at the caster, as the main pass's
+        // `rt_cone.x`)
+        let pixel_m = 2.0 / (proj_y.abs().max(1e-6) * h as f32) * std::f32::consts::SQRT_2;
+        let mut u = [0.0f32; 20];
+        u[..16].copy_from_slice(&vp_eye.inverse().to_cols_array());
+        let mode = match shade {
+            DebugShade::SunVisRaw => 1.0,
+            DebugShade::SunBlur => 2.0,
+            _ => 0.0,
+        };
+        u[16..].copy_from_slice(&[w as f32, h as f32, pixel_m, mode]);
+        self.queue.write_buffer(&st.uniform, 0, bytemuck::cast_slice(&u));
+        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("sun mask"), timestamp_writes: None });
+        pass.set_bind_group(0, groups[0], &[]);
+        pass.set_bind_group(1, groups[1], &[]);
+        pass.set_bind_group(3, groups[2], &[]);
+        // (the trace's workgroup is a tile, so its grid is the tiles'; the tile pass runs one invocation per tile)
+        let tile = crate::rt::SUN_TILE;
+        let (tw, th) = (w.div_ceil(tile), h.div_ceil(tile));
+        for (k, (pipe, bind)) in pipes.iter().zip(binds).enumerate() {
+            pass.set_pipeline(pipe);
+            pass.set_bind_group(2, bind, &[]);
+            let (gx, gy) = if k == 1 { (tw.div_ceil(8), th.div_ceil(8)) } else { (tw, th) };
+            pass.dispatch_workgroups(gx, gy, 1);
+        }
+    }
+
+    /// REMASTER glass glare pass (#801, glare.wgsl, 09-remaster 9.53.12): after the prepass, the glass glare and the headlight
+    /// bounce traced into `gt`'s image at the render size over its scale, (phase 2) then the edge refinement into its
+    /// full-size image, which the main pass reads (rt.wgsl `rt_glare_read`); both only over `rect` (`glare_rect`, render
+    /// pixels), the trace over the texels the rectangle's pixels read. `groups`, `vp_eye`, `proj_y` as `sun_mask_passes`'.
+    fn glare_pass(&self, enc: &mut wgpu::CommandEncoder, st: &SunPreTargets, gt: &GlareTargets, groups: [&wgpu::BindGroup; 3], (vp_eye, proj_y): (Mat4, f32), rect: [u32; 4]) {
+        let Some(rt) = self.rt.as_ref() else { return };
+        if rect[2] <= rect[0] || rect[3] <= rect[1] {
+            return;
+        }
+        let pipes = rt.glare_pipe(&self.device);
+        let (w, h) = (st.size.width, st.size.height);
+        // (a render pixel's width in m per m of distance, as `sun_mask_passes`')
+        let pixel_m = 2.0 / (proj_y.abs().max(1e-6) * h as f32) * std::f32::consts::SQRT_2;
+        // (the texels the rectangle's pixels read: each pixel's own and the next, `rt_glare_read`)
+        let sc = gt.scale;
+        // (#809: from a tile's corner, so each workgroup is one tile of the flags; the texels before the rectangle's are
+        // traced too, and nothing reads them)
+        let tile = 1 << crate::rt::GLARE_FLAG_MIP;
+        let (h0, h1) = ([rect[0] / sc / tile * tile, rect[1] / sc / tile * tile], [((rect[2] - 1) / sc + 2).min(gt.size.0), ((rect[3] - 1) / sc + 2).min(gt.size.1)]);
+        let mut u = [0.0f32; 28];
+        u[..16].copy_from_slice(&vp_eye.inverse().to_cols_array());
+        u[16..20].copy_from_slice(&[w as f32, h as f32, pixel_m, sc as f32]);
+        u[20..24].copy_from_slice(&rect.map(|x| x as f32));
+        u[24..].copy_from_slice(&[h0[0] as f32, h0[1] as f32, GLARE_REFINE_RATIO.get().clamp(0.0, 1.0), gt.flags as u8 as f32]);
+        self.queue.write_buffer(&gt.uniform, 0, bytemuck::cast_slice(&u));
+        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("glass glare"), timestamp_writes: None });
+        pass.set_pipeline(&pipes[0]);
+        pass.set_bind_group(0, groups[0], &[]);
+        pass.set_bind_group(1, groups[1], &[]);
+        pass.set_bind_group(2, &gt.bind, &[]);
+        pass.set_bind_group(3, groups[2], &[]);
+        pass.dispatch_workgroups((h1[0] - h0[0]).div_ceil(8), (h1[1] - h0[1]).div_ceil(8), 1);
+        if let Some((_, bind)) = gt.full.as_ref() {
+            pass.set_pipeline(&pipes[1]);
+            pass.set_bind_group(2, bind, &[]);
+            pass.dispatch_workgroups((rect[2] - rect[0]).div_ceil(8), (rect[3] - rect[1]).div_ceil(8), 1);
+        }
+    }
+
+    /// REMASTER RT emissive lights (#842 phases 2-3, 09-remaster 9.53.13): the signs' and lit windows' light summed at the
+    /// prepass's texels with one shadow ray each (emissive.wgsl `cs_emissive`), the ray's ratio filtered across and down
+    /// (`cs_emissive_blur_h` / `_v`) and the product written into `et`'s image over the whole view, which the main pass
+    /// reads (rt.wgsl `rt_emissive_read`). (Phase 4) `weights`: the kinds' colour weights by the time (`emit_weights`).
+    fn emissive_pass(&self, enc: &mut wgpu::CommandEncoder, st: &SunPreTargets, et: &EmissiveTargets, groups: [&wgpu::BindGroup; 3], (vp_eye, proj_y): (Mat4, f32), weights: ([f32; 3], [f32; 3])) {
+        let Some(rt) = self.rt.as_ref() else { return };
+        let pipes = rt.emissive_pipe(&self.device);
+        let (w, h) = (st.size.width, st.size.height);
+        let pixel_m = 2.0 / (proj_y.abs().max(1e-6) * h as f32) * std::f32::consts::SQRT_2;
+        let mut u = [0.0f32; 28];
+        u[..16].copy_from_slice(&vp_eye.inverse().to_cols_array());
+        u[16..20].copy_from_slice(&[w as f32, h as f32, pixel_m, et.scale as f32]);
+        u[20..24].copy_from_slice(&[0.0, 0.0, w as f32, h as f32]);
+        self.queue.write_buffer(&et.uniform, 0, bytemuck::cast_slice(&u));
+        // (`EmU`: the kinds' own-colour weights and the gain, phase 3's shadow-ray switches, phase 4's texel-colour weights)
+        let on = |b: bool| b as u8 as f32;
+        let (k, t) = weights;
+        #[rustfmt::skip]
+        let eu = [
+            k[0], k[1], k[2], EMIT_GAIN.get().max(0.0),
+            if EMIT_SHADOWS.get() { EMIT_RAYS.get().clamp(1, 4) as f32 } else { 0.0 }, on(EMIT_FILTER.get()), EMIT_RAY_MIN.get().max(0.0), on(EMIT_SHARE_ONLY.get()),
+            t[0], t[1], t[2], 0.0,
+        ];
+        self.queue.write_buffer(&et.eu, 0, bytemuck::cast_slice(&eu));
+        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("emissive lights"), timestamp_writes: None });
+        pass.set_bind_group(0, groups[0], &[]);
+        pass.set_bind_group(1, groups[1], &[]);
+        pass.set_bind_group(3, groups[2], &[]);
+        for (pipe, bind) in pipes.iter().zip(&et.binds) {
+            pass.set_pipeline(pipe);
+            pass.set_bind_group(2, bind, &[]);
+            pass.dispatch_workgroups(et.size.0.div_ceil(8), et.size.1.div_ceil(8), 1);
+        }
+    }
+
     /// REMASTER see-through glass (#694 phase 2, shader.wgsl `fs_glass_depth`): the depth of the pane texels the opaque
     /// pass left out, in a pass without a colour target, before the glass pass (which binds the depth to read it).
     fn glass_depth_pass(&self, enc: &mut wgpu::CommandEncoder, pipe: &wgpu::RenderPipeline, depth: &wgpu::TextureView, see: &[&GlassSee], s: &GpuScene, v: &View) {
@@ -15385,7 +17918,7 @@ impl Gpu {
         let Some(vt) = &t.vblur else { return };
         let b = self.vel_blur();
         enc.copy_texture_to_texture(scene.0.as_image_copy(), vt.src.as_image_copy(), scene.0.size());
-        let pipe = b.pipes[msaa as usize][hdr as usize].get_or_init(|| {
+        let pipe = b.pipes[msaa as usize][hdr as usize].built("velocity blur pipeline", || {
             let format = if hdr { HDR } else { self.color_format };
             fullscreen_pipeline(&self.device, "velocity blur", &b.shaders[msaa as usize], &b.layouts[msaa as usize], "vs_blur", "fs_blur", format, None)
         });
@@ -15404,7 +17937,7 @@ impl Gpu {
         // REMASTER sparks over the blurred scene (09-remaster 9.16): light, so not smeared; hidden
         // by the world's depth (vblur.wgsl `fs_spark`)
         if let Some((buf, n)) = sparks {
-            let pipe = b.spark_pipes[msaa as usize][hdr as usize].get_or_init(|| {
+            let pipe = b.spark_pipes[msaa as usize][hdr as usize].built("velocity blur spark pipeline", || {
                 let format = if hdr { HDR } else { self.color_format };
                 spark_pipeline(&self.device, &b.shaders[msaa as usize], &b.layouts[msaa as usize], format)
             });
@@ -15432,7 +17965,7 @@ impl Gpu {
         }
         let verts: Vec<Vertex> = e.scrim.iter().chain(&e.glow).copied().collect();
         let buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("podium emblem"), contents: bytemuck::cast_slice(&verts), usage: wgpu::BufferUsages::VERTEX });
-        let [add, dark] = self.emblem_pipes[(format == HDR) as usize].get_or_init(|| {
+        let [add, dark] = self.emblem_pipes[(format == HDR) as usize].built("emblem pipelines", || {
             let tri = wgpu::PrimitiveTopology::TriangleList;
             [
                 late_holo_pipeline(&self.device, &self.src, format, tri, "vs_emblem", "fs_emblem", "podium emblem", ADD_BLEND),
@@ -15464,7 +17997,7 @@ impl Gpu {
         if ghosts.is_empty() || first >= MAX_CARS {
             return;
         }
-        let [fill, edges] = self.vel_blur().holo_pipes[hdr as usize].get_or_init(|| {
+        let [fill, edges] = self.vel_blur().holo_pipes[hdr as usize].built("late hologram pipelines", || {
             let format = if hdr { HDR } else { self.color_format };
             [(wgpu::PrimitiveTopology::TriangleList, "fs_holo_fill"), (wgpu::PrimitiveTopology::LineList, "fs_holo")].map(|(t, e)| late_holo_pipeline(&self.device, &self.src, format, t, "vs_remaster", e, "late hologram", ADD_BLEND))
         });
@@ -15736,16 +18269,18 @@ pub struct Readback {
 /// DEBUG (#398, `Gpu::rebuild_shaders`): compile every shader source the renderer builds (each
 /// depth kind of the `DEPTH_TEX` ones) under a validation error scope. Ok(number of sources), or
 /// the first compile error.
-fn check_shaders(device: &wgpu::Device) -> Result<usize, String> {
+pub(crate) fn check_shaders(device: &wgpu::Device) -> Result<usize, String> {
     use crate::shaders::{scene, src};
     let depth = ["texture_depth_2d", "texture_depth_multisampled_2d"];
     let mut all: Vec<(&str, String)> = vec![("shader.wgsl", scene())];
     for f in ["grass.wgsl", "holofrost.wgsl", "rain.wgsl"] {
         all.push((f, format!("{}\n{}", scene(), src(f))));
     }
+    for t in soft_texts() {
+        all.push(("soft.wgsl", t));
+    }
     for ty in depth {
         all.push(("water.wgsl", format!("{}\n{}\n{}\n{}", scene(), src("water.wgsl").replace("DEPTH_TEX", ty), src("wet.wgsl"), src("glass_ssr.wgsl"))));
-        all.push(("soft.wgsl", format!("{}\n{}\n{}", scene(), src("soft.wgsl").replace("DEPTH_TEX", ty), src("beam.wgsl"))));
         for f in ["flarevis.wgsl", "ssao.wgsl", "volfog.wgsl", "dof.wgsl"] {
             all.push((f, src(f).replace("DEPTH_TEX", ty)));
         }
@@ -15947,7 +18482,19 @@ fn water_bind(d: &wgpu::Device, layout: &wgpu::BindGroupLayout, scene: &wgpu::Te
     d.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("water"),
         layout,
-        entries: &[view(0, scene), view(1, depth), view(2, &w.normal), view(3, &w.foam), sampler(4, &w.sampler), view(5, fog), view(6, &w.film), view(13, &w.ocean.view), sampler(14, &w.repeat)],
+        entries: &[
+            view(0, scene),
+            view(1, depth),
+            view(2, &w.normal),
+            view(3, &w.foam),
+            sampler(4, &w.sampler),
+            view(5, fog),
+            view(6, &w.film),
+            wgpu::BindGroupEntry { binding: 7, resource: w.road_cells.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 8, resource: w.road_levels.as_entire_binding() },
+            view(13, &w.ocean.view),
+            sampler(14, &w.repeat),
+        ],
     })
 }
 
@@ -16566,6 +19113,182 @@ mod lamp_shadow_tests {
         assert_eq!(pack_covers(&[casts, at(5.0), Cover { casts: true, ..at(10.0) }], Vec3::ZERO, 1000.0).1, 2);
     }
 
+    /// A 4 x 3 m mirror in the plane z = 10 facing -z (towards the origin), style 2
+    fn mirror() -> crate::procgen::glass::Mirror {
+        crate::procgen::glass::Mirror { centre: Vec3::new(0.0, 1.5, 10.0), normal: Vec3::NEG_Z, u: Vec3::X, v: Vec3::Y, half: [2.0, 1.5], style: 2, car: None, curve: 0.0 }
+    }
+
+    /// A camera at `eye` looking along `dir`, about 60 x 40 degrees, world -> clip
+    fn cam(eye: Vec3, dir: Vec3) -> Mat4 {
+        perspective_shadow(glam::camera::rh::view::look_to_mat4(eye, dir, Vec3::Y), 0.6, 0.4, 1000.0)
+    }
+
+    /// One headlight spot as `dynamic_lights` packs it: at `pos` along `axis`, range 35, owner grid slot 3
+    fn head(pos: Vec3, axis: Vec3) -> [[f32; 4]; 4] {
+        [pos.extend(35.0).into(), [1.0, 0.9, 0.8, 0.0], axis.extend(4.0).into(), [0.0, 1.0, 0.0, -1.0]]
+    }
+
+    /// #798 phase 3: a headlight aimed at the glass becomes its mirror image (position, axis, owner, the mirror's rows); one
+    /// behind the glass, out of range, aimed away, a tail light, or a mirror whose lit space is off screen gives none.
+    #[test]
+    fn pack_bounces_mirrors_the_headlights_that_reach_the_glass() {
+        let beam = head_beam();
+        let m = mirror();
+        let pack = |s: &[[f32; 4]], planes: Option<&[Vec4; 5]>| pack_bounces(s, s.len() / 4, beam, std::iter::once(&m), Vec3::ZERO, 500.0, planes);
+        let s = head(Vec3::new(0.5, 0.7, 2.0), Vec3::Z);
+        let (rows, n) = pack(&s, None);
+        assert_eq!(n, 1);
+        assert!((Vec3::from_slice(&rows[0][..3]) - Vec3::new(0.5, 0.7, 18.0)).length() < 1e-4, "{:?}", rows[0]);
+        assert_eq!(rows[0][3], 35.0);
+        assert_eq!(rows[1], [1.0, 0.9, 0.8, 4.0], "rgb and owner");
+        assert!((Vec3::from_slice(&rows[2][..3]) - Vec3::NEG_Z).length() < 1e-5 && (Vec3::from_slice(&rows[3][..3]) - Vec3::Y).length() < 1e-5);
+        assert_eq!(rows[4..BOUNCE_ROWS], m.packed());
+        assert_eq!(pack(&head(Vec3::new(0.0, 1.0, 12.0), Vec3::NEG_Z), None).1, 0, "behind the glass");
+        assert_eq!(pack(&head(Vec3::new(0.0, 1.0, -40.0), Vec3::Z), None).1, 0, "out of range");
+        assert_eq!(pack(&head(Vec3::new(0.0, 1.0, 2.0), Vec3::NEG_Z), None).1, 0, "aimed away");
+        let mut tail = head(Vec3::new(0.0, 1.0, 2.0), Vec3::Z);
+        tail[1][3] = 1.0;
+        assert_eq!(pack(&tail, None).1, 0, "a tail light");
+        // a view looking away (along -z from z = -5, the lit space within 35 m + the mirror of z = 10 lies behind it)
+        let view = cam(Vec3::new(0.0, 1.0, -50.0), Vec3::NEG_Z);
+        assert_eq!(pack(&s, Some(&view_planes(view))).1, 0, "off screen");
+        let view = cam(Vec3::new(0.0, 1.0, -50.0), Vec3::Z);
+        assert_eq!(pack(&s, Some(&view_planes(view))).1, 1, "in view");
+    }
+
+    /// #798 phase 3: a sun mirror whose swept light lies outside the view is left out, one in view kept.
+    #[test]
+    fn pack_mirrors_drops_mirrors_whose_light_misses_the_view() {
+        let m = mirror();
+        // the sun low behind the eye: the glass throws its light back towards -z
+        let sun = Vec3::new(0.0, 0.3, -1.0).normalize();
+        let pack = |eye: Vec3, dir: Vec3| pack_mirrors(std::iter::once(&m), &[], eye, sun, 300.0, Some(&view_planes(cam(eye, dir)))).1;
+        assert_eq!(pack(Vec3::new(0.0, 1.0, -5.0), Vec3::Z), 1, "looking at the glass");
+        assert_eq!(pack(Vec3::new(0.0, 1.0, -5.0), Vec3::NEG_Z), 1, "looking along the light");
+        assert_eq!(pack(Vec3::new(200.0, 1.0, 0.0), Vec3::X), 0, "looking away from both");
+        assert_eq!(pack_mirrors(std::iter::once(&m), &[], Vec3::new(200.0, 1.0, 0.0), sun, 300.0, None).1, 1, "without planes");
+    }
+
+    /// #800 phase 2: car window mirrors take at most `CAR_GLARE_SHARE` rows after the world's, the world keeps all 16
+    /// without them, and a car row carries its slot
+    #[test]
+    fn pack_mirrors_gives_cars_their_share() {
+        let sun = Vec3::new(0.0, 0.3, -1.0).normalize();
+        let world: Vec<_> = (0..20).map(|k| crate::procgen::glass::Mirror { centre: Vec3::new(k as f32 * 5.0, 1.5, 10.0), ..mirror() }).collect();
+        let cars: Vec<_> = (0..10).map(|k| crate::procgen::glass::Mirror { centre: Vec3::new(k as f32, 1.0, 3.0), car: Some(2), curve: 0.5, ..mirror() }).collect();
+        let (_, n) = pack_mirrors(world.iter(), &[], Vec3::ZERO, sun, 1000.0, None);
+        assert_eq!(n, MAX_MIRRORS);
+        let share = CAR_GLARE_SHARE.get();
+        let (rows, n) = pack_mirrors(world.iter(), &cars, Vec3::ZERO, sun, 1000.0, None);
+        assert_eq!(n, MAX_MIRRORS);
+        let ws: Vec<f32> = (0..n).map(|k| rows[k * MIRROR_ROWS][3]).collect();
+        assert!(ws[..MAX_MIRRORS - share].iter().all(|&w| w == 2.0) && ws[MAX_MIRRORS - share..].iter().all(|&w| w == -3.0), "{ws:?}");
+        assert_eq!(rows[(MAX_MIRRORS - 1) * MIRROR_ROWS + 1][3], 0.5);
+        // a car mirror past `CAR_GLARE_REACH` is left out
+        let far = [crate::procgen::glass::Mirror { centre: Vec3::new(0.0, 1.0, CAR_GLARE_REACH.get() + 10.0), ..cars[0] }];
+        assert_eq!(pack_mirrors(std::iter::empty(), &far, Vec3::ZERO, sun, 1000.0, None).1, 0);
+    }
+
+    /// #800 phase 3: a bent car window's throw ends where the shader's car-branch brightness 1 / det(I + 2 t curve A) has
+    /// fallen to the fade; a world mirror, a flat window or a fade of 0 keep `GLARE_THROW`; its glare box shrinks with it.
+    #[test]
+    fn car_window_throw_ends_where_its_patch_fades() {
+        let det = |t: f32, curve: f32, ln: f32| (1.0 + 2.0 * t * curve * ln) * (1.0 + 2.0 * t * curve / ln);
+        for (curve, ln, fade) in [(0.5, 0.8, 0.01), (2.0, 0.3, 0.02), (0.1, 1.0, 0.05)] {
+            let t = mirror_throw(1e6, true, curve, ln, fade);
+            assert!((1.0 / det(t, curve, ln) - fade).abs() < 1e-3 * fade, "{curve} {ln} {fade}: {t}");
+        }
+        assert_eq!(mirror_throw(120.0, false, 0.5, 0.8, 0.01), 120.0);
+        assert_eq!(mirror_throw(120.0, true, 0.0, 0.8, 0.01), 120.0);
+        assert_eq!(mirror_throw(120.0, true, 0.5, 0.8, 0.0), 120.0);
+        assert_eq!(mirror_throw(5.0, true, 0.01, 0.8, 0.01), 5.0);
+        // the box of a bent car row is smaller than a flat one's
+        let sun = Vec3::new(0.0, 0.5, -1.0).normalize();
+        let none = [[0.0; 4]; BOUNCE_ROWS * MAX_BOUNCES];
+        let size = |curve: f32| {
+            let m = crate::procgen::glass::Mirror { car: Some(0), curve, ..mirror() };
+            let (rows, n) = pack_mirrors(std::iter::empty(), &[m], Vec3::ZERO, sun, 1000.0, None);
+            let (lo, hi) = glare_boxes(sun, &rows, n, &none, 0)[0];
+            (hi - lo).length()
+        };
+        assert!(size(1.0) < 0.5 * size(0.0), "{} {}", size(1.0), size(0.0));
+    }
+
+    /// #801 phase 2: the glare pass's rectangle covers part of the screen for a sun mirror seen from afar, the whole screen
+    /// when the eye stands in its lit space, nothing without mirrors; #804: a lit space reaching behind the eye only its side.
+    #[test]
+    fn glare_rect_bounds_the_lit_space_on_screen() {
+        let m = mirror();
+        let sun = Vec3::new(0.0, 0.5, -1.0).normalize();
+        let (rows, n) = pack_mirrors(std::iter::once(&m), &[], Vec3::ZERO, sun, 1000.0, None);
+        let none = [[0.0; 4]; BOUNCE_ROWS * MAX_BOUNCES];
+        let size = (1280, 720);
+        let far = glare_rect(cam(Vec3::new(0.0, 60.0, 1000.0), Vec3::NEG_Z), sun, &rows, n, &none, 0, size);
+        assert!(far[0] > 0 && far[2] < size.0 && far[2] > far[0] && far[3] > far[1], "{far:?}");
+        let inside = glare_rect(cam(Vec3::new(0.0, 1.0, -5.0), Vec3::Z), sun, &rows, n, &none, 0, size);
+        assert_eq!(inside, [0, 0, size.0, size.1]);
+        assert_eq!(glare_rect(cam(Vec3::new(0.0, 60.0, 1000.0), Vec3::NEG_Z), sun, &rows, 0, &none, 0, size), [0; 4]);
+        // #804: a lit space beside the eye that reaches behind it takes only its side of the screen, not the whole of it
+        let mut beside = none;
+        beside[0] = [12.0, 1.0, 0.0, 9.0];
+        let side = glare_rect(cam(Vec3::new(0.0, 1.0, 0.0), Vec3::NEG_Z), sun, &rows, 0, &beside, 1, size);
+        assert!(side[0] > size.0 / 2 && side[2] == size.0 && side[1] == 0 && side[3] == size.1, "{side:?}");
+        // and nothing when it lies wholly behind the eye
+        beside[0] = [0.0, 1.0, 30.0, 9.0];
+        assert_eq!(glare_rect(cam(Vec3::new(0.0, 1.0, 0.0), Vec3::NEG_Z), sun, &rows, 0, &beside, 1, size), [0; 4]);
+    }
+
+    /// #802: a glare-only prepass keeps the runs that can show the lit space or stand in front of it, and skips those
+    /// behind the eye, beyond the lit space's far corner, or off the rectangle; kept neighbours merge into one draw.
+    #[test]
+    fn glare_cull_keeps_what_can_show_the_lit_space() {
+        let m = mirror();
+        let sun = Vec3::new(0.0, 0.5, -1.0).normalize();
+        let (rows, n) = pack_mirrors(std::iter::once(&m), &[], Vec3::ZERO, sun, 1000.0, None);
+        let none = [[0.0; 4]; BOUNCE_ROWS * MAX_BOUNCES];
+        let size = (1280, 720);
+        let (eye, dir) = (Vec3::new(0.0, 60.0, 1000.0), Vec3::NEG_Z);
+        let rect = glare_rect(cam(eye, dir), sun, &rows, n, &none, 0, size);
+        let cull = RunCull::glare(cam(eye, dir), eye, sun, &rows, n, &none, 0, rect, size);
+        let at = |c: Vec3, r: f32| (c - Vec3::splat(r), c + Vec3::splat(r));
+        assert!(cull.keeps(at(m.centre, 1.0)), "the glass itself");
+        assert!(cull.keeps(at(Vec3::new(0.0, 30.0, 500.0), 1.0)), "between the eye and the glass, on its line");
+        assert!(!cull.keeps(at(eye + Vec3::Z * 50.0, 5.0)), "behind the eye");
+        assert!(!cull.keeps(at(Vec3::new(0.0, -100.0, -2500.0), 5.0)), "beyond the lit space, in view");
+        assert!(!cull.keeps(at(Vec3::new(400.0, 0.0, 0.0), 5.0)), "beside the lit space, off the rectangle");
+        // runs: kept, kept, skipped, kept (short); a drawn range that starts inside the first run
+        let v = |p: Vec3| Vertex { pos: p.into(), uv: [0.0; 2], color: [1.0; 4], layer: -1.0, normal: [0.0, 1.0, 0.0], env: 0.0 };
+        let r = 3 * WORLD_RUN;
+        let verts: Vec<Vertex> = (0..3 * r + 6).map(|i| v(if i / r == 2 { eye + Vec3::Z * 50.0 } else { m.centre + Vec3::X * (i % 7) as f32 * 0.1 })).collect();
+        let runs = run_bounds(&verts);
+        assert_eq!(runs.len(), 4);
+        assert_eq!(runs[1], (m.centre, m.centre + Vec3::X * 0.6));
+        let n_v = verts.len() as u32;
+        let r = r as u32;
+        assert_eq!(kept_ranges(&runs, 0..n_v, &cull), vec![0..2 * r, 3 * r..n_v]);
+        assert_eq!(kept_ranges(&runs, 5..2 * r + 1, &cull), vec![5..2 * r]);
+    }
+
+    /// #805: a view's cull keeps the runs in view or across its edge, and skips those behind the eye, past the far plane or
+    /// wholly beside the view; mirrored (x flipped) it keeps the same.
+    #[test]
+    fn view_cull_keeps_what_is_in_view() {
+        let (eye, far) = (Vec3::new(10.0, 5.0, 20.0), 800.0);
+        let view = glam::camera::rh::view::look_to_mat4(eye, Vec3::NEG_Z, Vec3::Y);
+        let proj = glam::camera::rh::proj::directx::perspective(90f32.to_radians(), 16.0 / 9.0, 0.5, far);
+        let at = |c: Vec3, r: f32| (c - Vec3::splat(r), c + Vec3::splat(r));
+        for flip in [1.0, -1.0] {
+            let cull = RunCull::view(Mat4::from_scale(Vec3::new(flip, 1.0, 1.0)) * proj * view);
+            assert!(cull.keeps(at(eye - Vec3::Z * 100.0, 1.0)), "ahead");
+            assert!(cull.keeps(at(eye + Vec3::new(160.0, 0.0, -100.0), 5.0)), "across the right edge");
+            assert!(cull.keeps(at(eye, 0.1)), "around the eye");
+            assert!(!cull.keeps(at(eye + Vec3::Z * 50.0, 5.0)), "behind the eye");
+            assert!(!cull.keeps(at(eye - Vec3::Z * (far + 20.0), 5.0)), "past the far plane");
+            assert!(!cull.keeps(at(eye + Vec3::new(300.0, 0.0, -100.0), 5.0)), "beside the view");
+            assert!(!cull.keeps(at(eye + Vec3::new(0.0, 200.0, -100.0), 5.0)), "above the view");
+        }
+    }
+
     use super::*;
 
     fn lamp(x: f32) -> LampLight {
@@ -16668,13 +19391,28 @@ mod lamp_shadow_tests {
         let sources = [src(0, 0.0), src(1, 40.0)];
         // car 1 stands 20 m ahead of car 0: only car 0 has a body in its beam
         let bodies = [(0, Vec3::new(0.0, 0.3, 0.0)), (1, Vec3::new(0.5, 0.3, 20.0))];
-        assert_eq!(head_select(&sources, &bodies, &a, Vec3::ZERO, &t), vec![0]);
+        assert_eq!(head_select(&sources, &bodies, &a, Vec3::ZERO, &t, false), vec![0]);
         // beyond the reach, beside the beam or behind: nobody
         for c in [Vec3::new(0.0, 0.3, t.head_reach + 10.0), Vec3::new(40.0, 0.3, 10.0), Vec3::new(0.0, 0.3, -10.0)] {
-            assert!(head_select(&sources[..1], &[(1, c)], &a, Vec3::ZERO, &t).is_empty());
+            assert!(head_select(&sources[..1], &[(1, c)], &a, Vec3::ZERO, &t, false).is_empty());
         }
         // a car too far from the camera gets no map
-        assert!(head_select(&sources[..1], &bodies, &a, Vec3::new(0.0, 0.0, 1000.0), &t).is_empty());
+        assert!(head_select(&sources[..1], &bodies, &a, Vec3::new(0.0, 0.0, 1000.0), &t, false).is_empty());
+    }
+
+    #[test]
+    fn head_select_with_world_takes_the_nearest() {
+        let src = |key, z: f32| HeadSrc { key, pos: Vec3::new(0.0, 0.5, z), fwd: Vec3::Z, up: Vec3::Y };
+        let t = LampLightTune::default();
+        let mut a = SpotAlloc::with_layers(HEAD_LAYERS);
+        // no body in any beam: the world alone makes them qualify, the two nearest the camera win
+        let sources = [src(0, 30.0), src(1, 5.0), src(2, 12.0), src(3, t.distance + 10.0)];
+        assert_eq!(head_select(&sources, &[], &a, Vec3::ZERO, &t, true), vec![1, 2]);
+        assert!(head_select(&sources, &[], &a, Vec3::ZERO, &t, false).is_empty());
+        // a held layer keeps its car against a slightly nearer one
+        a.step(&[0], 0.1);
+        let near = [src(0, 14.0), src(1, 5.0), src(2, 12.0)];
+        assert_eq!(head_select(&near, &[], &a, Vec3::ZERO, &t, true), vec![1, 0]);
     }
 
     #[test]
@@ -17039,7 +19777,7 @@ mod split_mean_tests {
 
 #[cfg(test)]
 mod cascade_tests {
-    use super::{cascade_ends, cascade_fit, cascade_sun_fade, frustum_corners, CASCADE_SIZE};
+    use super::{cascade_ends, cascade_fit, cascade_sun_fade, frustum_corners, RunCull, CASCADE_SIZE};
     use glam::{Mat4, Vec3};
 
     fn view(cam: Vec3, fwd: Vec3) -> Mat4 {
@@ -17074,6 +19812,27 @@ mod cascade_tests {
             assert!(step < 1e-2 || (step - 1.0).abs() < 1e-2, "moved by {step} texels");
             start = end;
         }
+    }
+
+    /// #805: a cascade's run cull keeps a caster between the sun and the slice (the near plane stands at the caster box's
+    /// corner nearest the sun) and drops a run beside the slice or past its far side.
+    #[test]
+    fn cascade_cull_keeps_the_casters_towards_the_sun() {
+        let sun = Vec3::new(0.4, 0.6, -0.3).normalize();
+        let world = (Vec3::new(-800.0, -20.0, -800.0), Vec3::new(800.0, 60.0, 800.0));
+        let (cam, fwd) = (Vec3::new(10.0, 2.0, 5.0), Vec3::new(0.3, -0.1, 1.0).normalize());
+        let corners = frustum_corners(view(cam, fwd).inverse(), fwd, cam, 0.0, cascade_ends(1000.0)[0]);
+        let (vp, _, _) = cascade_fit(&corners, world, sun).unwrap();
+        let cull = RunCull::view(vp);
+        let centre = corners.iter().copied().sum::<Vec3>() / 8.0;
+        let at = |c: Vec3, r: f32| (c - Vec3::splat(r), c + Vec3::splat(r));
+        // up the sun's line to just under the top of the caster box
+        let up = sun * (55.0 - centre.y) / sun.y;
+        assert!(cull.keeps(at(centre + up, 1.0)), "a caster high towards the sun");
+        assert!(cull.keeps(at(centre, 1.0)), "the slice itself");
+        let side = sun.cross(Vec3::Y).normalize();
+        assert!(!cull.keeps(at(centre + side * 300.0, 5.0)), "beside the slice");
+        assert!(!cull.keeps(at(centre - sun * 300.0, 5.0)), "past the far side");
     }
 
     #[test]
@@ -17177,7 +19936,7 @@ mod jet_quad_tests {
     #[test]
     fn jets_ride_with_the_sparks_in_remaster_only() {
         let cam = Camera::new(Vec3::new(10.0, 0.0, 0.0), 0.0, 0.0);
-        let base = Sprite { pos: Vec3::new(0.0, 5.0, -20.0), half: [0.5; 2], layer: 0.0, color: [1.0; 4], additive: true, mirror: false, lit: false, rot: 0.0, streak: None, ground: 0.0, pull: 0.0, side: 0.0, spray: false, drop: None, jet: None };
+        let base = Sprite { pos: Vec3::new(0.0, 5.0, -20.0), half: [0.5; 2], layer: 0.0, color: [1.0; 4], additive: true, mirror: false, lit: false, rot: 0.0, streak: None, ground: 0.0, pull: 0.0, side: 0.0, spray: false, drop: None, jet: None, mist: None, sheet: None };
         let jet = |axis| Some(crate::fx::JetSprite { axis, phase: 0.25, thrust: 1.0 });
         let sprites = [Sprite { jet: jet(None), ..base }, Sprite { jet: jet(Some(Vec3::new(0.0, -4.0, 0.0))), ..base }];
         let (add, smoke, sparks) = sprite_quads(&sprites, &cam, false, 1.0);
@@ -17190,5 +19949,119 @@ mod jet_quad_tests {
         let ys: Vec<f32> = plume.iter().map(|v| v.pos[1]).collect();
         assert!(ys.iter().all(|&y| (y - 5.0).abs() < 1e-4 || (y - 1.0).abs() < 1e-4), "{ys:?}");
         assert!(plume.iter().all(|v| (v.uv[0] == 0.0) == ((v.pos[1] - 5.0).abs() < 1e-4)), "uv.x 0 at the nozzle");
+    }
+}
+
+#[cfg(test)]
+mod drop_quad_tests {
+    use super::*;
+
+    /// REMASTER rain (#767 phase 5): a fast drop's streak is cut at `SPRAY_STREAK_MAX` widths (a short teardrop, not a line),
+    /// its quad leaves `DROP_CLUSTER_HALF` widths either side for the droplets, and `env` carries its cluster pattern and
+    /// spread back to spray.wgsl `fs_spray`.
+    #[test]
+    fn a_fast_drop_is_a_short_teardrop_with_its_cluster() {
+        let cam = Camera::new(Vec3::ZERO, 0.0, 0.0);
+        let drop = crate::fx::DropSprite { age: 1.0, spent: 0.5, seed: 0.25 };
+        let s = Sprite { pos: Vec3::new(0.0, 0.0, -10.0), half: [0.01; 2], layer: 0.0, color: [1.0, 1.0, 1.0, 0.5], additive: false, mirror: false, lit: false, rot: 0.0, streak: Some(Vec3::new(0.0, -50.0, 0.0)), ground: -1.0, pull: 0.0, side: 0.0, spray: true, drop: Some(drop), jet: None, mist: None, sheet: None };
+        // (1000 px a metre at 1 m: the 1 cm drop is 1 px wide at 10 m, its streak 1 m before the cut)
+        let q = drop_quads(&[s], &cam, Vec3::ZERO, 1000.0, 1.0, 1.0);
+        assert_eq!(q.len(), 6);
+        let ys: Vec<f32> = q.iter().map(|v| v.pos[1]).collect();
+        let (lo, hi) = ys.iter().fold((f32::MAX, f32::MIN), |(a, b), &y| (a.min(y), b.max(y)));
+        assert!(hi - lo <= 0.01 * SPRAY_STREAK_MAX.get() * 1.1 + 1e-4, "streak {} m long", hi - lo);
+        let xs: Vec<f32> = q.iter().map(|v| v.pos[0]).collect();
+        let (l, r) = xs.iter().fold((f32::MAX, f32::MIN), |(a, b), &x| (a.min(x), b.max(x)));
+        assert!(((r - l) - 0.01 * DROP_CLUSTER_HALF).abs() < 1e-4, "quad {} m wide", r - l);
+        assert!(q.iter().all(|v| v.uv[0].abs() == DROP_CLUSTER_HALF));
+        let env = q[0].env;
+        assert!(q.iter().all(|v| v.env == env));
+        assert_eq!(env.floor(), (0.25f32 * 1023.0).floor());
+        assert!(((env - env.floor()) / 0.9 - 0.5).abs() < 1e-3, "spread {env}");
+    }
+}
+
+#[cfg(test)]
+mod sunbeam_tests {
+    use super::*;
+
+    /// #839: the pass runs only with the camera within the reach of a covered brick (8 m bricks).
+    #[test]
+    fn sunbeam_near_reach() {
+        let covered = [[2, 0, -3]];
+        // inside the brick, 5 m off its side, 25 m off it
+        assert!(sunbeam_near(&covered, Vec3::new(20.0, 3.0, -20.0), 10.0));
+        assert!(sunbeam_near(&covered, Vec3::new(29.0, 3.0, -20.0), 10.0));
+        assert!(!sunbeam_near(&covered, Vec3::new(49.0, 3.0, -20.0), 10.0));
+        assert!(!sunbeam_near(&[], Vec3::ZERO, 1e6));
+    }
+
+    /// #839: no rows (no pass) at 0 %, without dust or with the sun down; the strength scales with all three.
+    #[test]
+    fn sunbeam_rows_gate_and_scale() {
+        let w = [1.0; 3];
+        assert!(sunbeam_rows(0, 0.05, 1.0, &[], w).is_none());
+        assert!(sunbeam_rows(100, 0.0, 1.0, &[], w).is_none());
+        assert!(sunbeam_rows(100, 0.05, 0.0, &[], w).is_none());
+        let a = sunbeam_rows(100, 0.05, 1.0, &[], w).unwrap();
+        let b = sunbeam_rows(200, 0.05, 0.5, &[], w).unwrap();
+        assert!((a[0][0] - b[0][0]).abs() < 1e-6 && a[0][0] > 0.0);
+        assert!(a[1][0] < a[1][1] && a[1][2] == 0.0);
+        // #848: the closed-in gate's thresholds, ordered
+        assert!(a[7][0] < a[7][1]);
+    }
+
+    /// #839: the used dust zones go to rows 2.. in view space (z negated) with their factors in row 6; unused ones are left out.
+    #[test]
+    fn sunbeam_rows_pack_zones() {
+        let none = DustZone { at: [0.0; 3], radius: 0.0, factor: 1.0 };
+        let grid = DustZone { at: [127.0, -3.0, -621.0], radius: 60.0, factor: 0.35 };
+        let r = sunbeam_rows(100, 0.05, 1.0, &[none, grid, none, none], [1.0; 3]).unwrap();
+        assert_eq!(r[1][2], 1.0);
+        assert_eq!(r[2], [127.0, -3.0, 621.0, 60.0]);
+        assert_eq!(r[6][0], 0.35);
+    }
+
+    /// #856: the sun's hue on the world is the recipe's strength, clamped, faded out by the night
+    #[test]
+    fn sun_hue_fade_clamps_and_fades() {
+        assert_eq!(sun_hue_fade(0.0, 0.0), 0.0);
+        assert_eq!(sun_hue_fade(1.0, 0.0), 1.0);
+        assert_eq!(sun_hue_fade(2.0, 0.0), 1.0);
+        assert_eq!(sun_hue_fade(-1.0, 0.0), 0.0);
+        assert_eq!(sun_hue_fade(1.0, 1.0), 0.0);
+        assert!((sun_hue_fade(0.8, 0.5) - 0.4).abs() < 1e-6);
+    }
+
+    /// #856: the beams' colour gain keeps only the hue (luma 1); white and a black tint leave the sun's colour alone.
+    #[test]
+    fn sunbeam_rows_tint_is_hue_only() {
+        let t = |c| sunbeam_rows(100, 0.05, 1.0, &[], c).unwrap()[8];
+        assert_eq!(t([1.0; 3]), [1.0, 1.0, 1.0, 0.0]);
+        assert_eq!(t([0.0; 3]), [1.0, 1.0, 1.0, 0.0]);
+        let w = t([2.0, 1.0, 0.5]);
+        assert!((0.3 * w[0] + 0.59 * w[1] + 0.11 * w[2] - 1.0).abs() < 1e-5 && w[0] > w[1] && w[1] > w[2]);
+    }
+}
+
+#[cfg(test)]
+mod emit_weight_tests {
+    use super::emit_weights_at;
+
+    // #842 phase 4: the kinds' colour weights by the time (own colour A B C, texel colour A B C)
+    #[test]
+    fn emitters_glow_only_at_night() {
+        // a night track's own night: A and B as drawn, the glow maps on (#852)
+        assert_eq!(emit_weights_at(true, 0.0, 0.35, 0.0), ([1.0, 1.0, 1.0], [0.0; 3]));
+        // a day track at its own time: nothing (the pass does not run)
+        assert_eq!(emit_weights_at(false, 0.0, 0.35, 0.0), ([0.0; 3], [0.0; 3]));
+        // a day track at full forced night: A full, B on its texel, the glow maps on
+        assert_eq!(emit_weights_at(false, 0.0, 0.35, 1.0), ([1.0, 0.0, 1.0], [0.0, 1.0, 0.0]));
+        // a night track at full day: A and B dimmed to the lit windows' glass
+        let (k, t) = emit_weights_at(true, 1.0, 0.35, 0.0);
+        assert!((k[0] - 0.35).abs() < 1e-6 && (k[1] - 0.35).abs() < 1e-6 && (k[2] - 0.35).abs() < 1e-6 && t == [0.0; 3]);
+        // half way to a forced night on a night track: B moves from its own colour to its texel's
+        let (k, t) = emit_weights_at(true, 0.0, 0.35, 0.5);
+        assert_eq!((k, t), ([1.0, 0.5, 1.0], [0.0, 0.5, 0.0]));
     }
 }

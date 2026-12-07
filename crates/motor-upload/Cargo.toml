@@ -1,0 +1,17 @@
+[package]
+name = "motor-upload"
+description = "Motorhead's race reports to the leaderboard site (#835): motorhead-upload sends the files of the server's UploadDir to motorhead.cc."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "motorhead-upload"
+path = "src/main.rs"
+
+[dependencies]
+motor-version = { path = "../motor-version" }
+motor-https = { path = "../motor-https" }
+serde_json = "1"
+# HTTPS to the site (rustls; no gzip: the answers are a few bytes)
+ureq = { version = "3.6", default-features = false, features = ["rustls"] }

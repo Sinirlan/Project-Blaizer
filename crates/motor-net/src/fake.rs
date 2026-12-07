@@ -31,6 +31,9 @@ pub struct FakePlan {
     pub lap_ms: u32,
     /// how long "loading" takes; `None` = never done
     pub load_ms: Option<u64>,
+    /// #788: on `StartLoading` say `Compiling`, then stop for this long (not even polled: a game whose frame builds
+    /// shaders), then load
+    pub compile_ms: Option<u64>,
     /// leave at this race time
     pub quit_at_ms: Option<u32>,
     /// stop talking at this race time, without a word: a dead connection
@@ -44,6 +47,8 @@ pub struct FakePlan {
     pub rejoin: Option<(SessionId, u64)>,
     /// enter the weekly room (#578) instead of a session, and drive a run there
     pub daily: Option<DailyPlan>,
+    /// what the game says about its player (protocol 13, #835), sent before the ready; `None` = a bot's silence
+    pub profile: Option<Profile>,
 }
 
 /// What a fake player does in the weekly room (#578).
@@ -59,7 +64,7 @@ pub struct DailyPlan {
 
 impl Default for FakePlan {
     fn default() -> FakePlan {
-        FakePlan { create: false, session: "fake".into(), password: String::new(), track: 2, laps: 3, min_players: 2, strict: false, extra_cars: true, weather: WeatherPick::Dry, car: 1, lap_ms: 4000, load_ms: Some(200), quit_at_ms: None, vanish_at_ms: None, send_hz: 30, record: None, fetch_tape: false, rejoin: None, daily: None }
+        FakePlan { create: false, session: "fake".into(), password: String::new(), track: 2, laps: 3, min_players: 2, strict: false, extra_cars: true, weather: WeatherPick::Dry, car: 1, lap_ms: 4000, load_ms: Some(200), compile_ms: None, quit_at_ms: None, vanish_at_ms: None, send_hz: 30, record: None, fetch_tape: false, rejoin: None, daily: None, profile: None }
     }
 }
 
@@ -129,6 +134,9 @@ pub struct FakeRacer {
     readied: bool,
     vanished: bool,
     load_at: Option<u64>,
+    /// #788 `compile_ms`: 1 = `Compiling` queued, 2 = sent (the freeze starts), 3 = over; and until when it is frozen
+    compile: u8,
+    frozen_until: u64,
     next_state_ms: u64,
     next_list_ms: u64,
 }
@@ -177,6 +185,8 @@ impl FakeRacer {
             readied: false,
             vanished: false,
             load_at: None,
+            compile: 0,
+            frozen_until: 0,
             next_state_ms: 0,
             next_list_ms: 0,
         }
@@ -191,7 +201,7 @@ impl FakeRacer {
     pub fn start_run(&mut self) {
         (self.stage, self.slot, self.go_ms, self.laps, self.laps_done) = (FakeStage::InRoom, None, None, 0, 0);
         (self.finished, self.quit_sent, self.respawned, self.run_asked) = (false, false, false, true);
-        self.client.send(ClientMsg::StartRun);
+        self.ask_run();
     }
 
     /// The race clock (ms since GO) by this player's estimate of the server clock.
@@ -201,8 +211,19 @@ impl FakeRacer {
 
     /// One frame.
     pub fn step(&mut self, now_ms: u64) {
-        if self.vanished {
+        if self.vanished || now_ms < self.frozen_until {
             return;
+        }
+        // #788: this frame's poll sends `Compiling`; the next frame builds the shaders and holds the game
+        match self.compile {
+            1 => self.compile = 2,
+            2 => {
+                let ms = self.plan.compile_ms.unwrap_or(0);
+                (self.compile, self.frozen_until) = (3, now_ms + ms);
+                self.load_at = self.plan.load_ms.map(|d| now_ms + ms + d);
+                return;
+            }
+            _ => {}
         }
         for ev in self.client.poll(now_ms) {
             self.on_event(now_ms, ev);
@@ -223,10 +244,18 @@ impl FakeRacer {
             FakeStage::Driving => self.drive(now_ms),
             FakeStage::InRoom if self.plan.daily.is_some_and(|d| now_ms >= d.start_at_ms) && !self.run_asked => {
                 self.run_asked = true;
-                self.client.send(ClientMsg::StartRun);
+                self.ask_run();
             }
             _ => {}
         }
+    }
+
+    /// A weekly run, its profile first (#835: as the game, which sends it as the run loads).
+    fn ask_run(&mut self) {
+        if let Some(p) = &self.plan.profile {
+            self.client.send(ClientMsg::Profile(p.clone()));
+        }
+        self.client.send(ClientMsg::StartRun);
     }
 
     fn on_event(&mut self, now_ms: u64, ev: Event) {
@@ -270,6 +299,9 @@ impl FakeRacer {
                     // one race: no second ready after the results
                     if room.phase == Phase::Lobby && !self.readied && self.results.is_none() {
                         self.readied = true;
+                        if let Some(p) = &self.plan.profile {
+                            self.client.send(ClientMsg::Profile(p.clone()));
+                        }
                         self.client.send(ClientMsg::SetReady(true));
                     }
                 }
@@ -286,6 +318,10 @@ impl FakeRacer {
                     self.slot = grid.iter().position(|g| Some(g.player) == self.player).map(|s| s as u8);
                     (self.grid, self.laps) = (grid, laps);
                     (self.stage, self.load_at) = (FakeStage::Loading, self.plan.load_ms.map(|d| now_ms + d));
+                    if self.plan.compile_ms.is_some() {
+                        self.client.send(ClientMsg::Compiling);
+                        (self.compile, self.load_at) = (1, None);
+                    }
                 }
                 ServerMsg::Resync { player, laps, go_ms, ref cars, .. } => {
                     self.player = Some(player);

@@ -4,6 +4,7 @@
 //! a Single race enters a third table (its difficulty's), so three panels of 376 (design choice, the mockup has two).
 
 use super::pause_settings::glass_panel;
+use super::rankings::WET_ICON;
 use super::results::{tag, txt, txt_r};
 use super::*;
 
@@ -92,9 +93,17 @@ impl Game {
             while b.font_width(HudFont::Glass, &name, &name_st) > room && name.chars().count() > 1 {
                 name.pop();
             }
+            let wet_w = if e.wet() { d.d(WET_ICON + 8.0) } else { 0.0 };
+            while wet_w > 0.0 && b.font_width(HudFont::Glass, &name, &name_st) + wet_w > room && name.chars().count() > 1 {
+                name.pop();
+            }
             let nw = txt(b, d, HudFont::Glass, 16.0, 0.5, if fresh { tone(0xffffff) } else { tone(G_TEXT) }, &name, ox + d.d(44.0), oy, lh);
-            if fresh && nw + d.d(10.0) + new_w <= room {
-                tag(b, d, "NEW", (ox + d.d(44.0) + nw + d.d(10.0), oy + d.d(5.0)), G_ORANGE, 0.6);
+            // #701: the rain-cloud of a wet run
+            if e.wet() {
+                Self::wet_icon(b, d, ox + d.d(44.0) + nw + d.d(8.0), oy, 28.0, WET_ICON, built_in);
+            }
+            if fresh && nw + wet_w + d.d(10.0) + new_w <= room {
+                tag(b, d, "NEW", (ox + d.d(44.0) + nw + wet_w + d.d(10.0), oy + d.d(5.0)), G_ORANGE, 0.6);
             }
             txt(b, d, HudFont::GlassMed, 14.0, 1.0, tone(G_DIM), &e.car.to_uppercase(), ox + d.d(car_at), oy, lh);
             let ms = if view.lap { e.lap_ms } else { e.race_ms };

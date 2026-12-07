@@ -25,10 +25,16 @@ const CL_SIZE: usize = 0x24;
 const CR_SIZE: usize = 0x234;
 pub const CR_LAPS: usize = (CR_SIZE - 8) / 20;
 
+/// `Entry::flag` of a run driven (at least partly) in the rain [design choice, #701]: "WET\0". A value of its own, not a
+/// bit, so a built-in row's 0 / 1 and whatever the original wrote there [U] never read as wet. Dry runs keep writing 0,
+/// so a table with only dry runs is byte-identical to before.
+pub const WET_FLAG: u32 = u32::from_le_bytes(*b"WET\0");
+
 /// One row (`0x447618` writes it).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Entry {
-    /// +0: written from config +0x28fdc [U]; the defaults alternate 0/1
+    /// +0: written from config +0x28fdc [U]; the defaults alternate 0/1. Ours: `WET_FLAG` marks a run that saw rain
+    /// [design choice, #701], 0 otherwise.
     pub flag: u32,
     /// +4, 24 bytes (23 chars)
     pub name: String,
@@ -42,6 +48,11 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// The run was driven in the rain (#701).
+    pub fn wet(&self) -> bool {
+        self.flag == WET_FLAG
+    }
+
     /// The built-in row `i` (0-based) of motor.exe's default table: "DI dude N", flag alternating 0 / 1, score 13..4, lap and
     /// race 240 s + 1 s per row. Written here, not read from motor.exe: the table sits at 0xaed90 in the 1998 build but at
     /// 0xcea4c in patch 3.x [O], and a fixed offset read garbage there.
@@ -55,6 +66,38 @@ impl Entry {
     /// fixed offset) hold rows that fail this, with laps of hundreds of hours; `Table::load` ignores them.
     fn plausible(&self) -> bool {
         !self.name.chars().chain(self.car.chars()).any(char::is_control) && self.lap_ms <= LAP_MAX_MS && self.score <= SCORE_MAX
+    }
+}
+
+/// Which of the player's laps and the race saw rain [design choice, #701]. The weather is one value per race except when the
+/// `makeitrain` cheat switches it mid-race, so this matters only then: a lap is wet when rain fell at any moment of it, the
+/// best lap row takes its lap's mark, the race row is wet when any lap was.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WetLaps {
+    /// the lap being driven has seen rain
+    lap: bool,
+    /// any lap of the race has
+    pub race: bool,
+    /// the best lap so far was driven in rain
+    pub best: bool,
+    done: u32,
+    best_ms: Option<u32>,
+}
+
+impl WetLaps {
+    /// One frame: whether it is wet now, the laps completed so far and the best lap time.
+    pub fn frame(&mut self, wet: bool, done: u32, best_ms: Option<u32>) {
+        if done > self.done {
+            // a lap ended: if it set the best lap time, the best lap takes its mark
+            if best_ms != self.best_ms {
+                self.best = self.lap;
+                self.best_ms = best_ms;
+            }
+            self.lap = false;
+            self.done = done;
+        }
+        self.lap |= wet;
+        self.race |= wet;
     }
 }
 
@@ -630,5 +673,60 @@ mod tests {
         assert_eq!(Table::load(Some(&dir), "BRMN03OkkunSpeedway.MHI", 3).entries[0].race_ms, 90_000);
         assert_eq!(Table::load(Some(&dir), "BLMN00OkkunSpeedway.MHI", 1).entries[1].lap_ms, 28_000);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// #701: a wet run's row carries `WET_FLAG` at +0 through the file and back; built-in rows and a dry run never read as wet,
+    /// and a dry run still writes the 0 it always did.
+    #[test]
+    fn wet_rows_round_trip_and_dry_rows_stay_dry() {
+        let dir = scratch("wet");
+        let wet = Entry { flag: WET_FLAG, name: "Rain".into(), car: "Titan".into(), lap_ms: 70_000, ..Entry::default() };
+        let dry = Entry { name: "Dry".into(), car: "Titan".into(), lap_ms: 71_000, ..Entry::default() };
+        enter(Some(&dir), Kind::BestLap, "NolbyHills", 3, Difficulty::Easy, &wet, 70_000);
+        let (_, after, _) = enter(Some(&dir), Kind::BestLap, "NolbyHills", 3, Difficulty::Easy, &dry, 71_000);
+        let bytes = std::fs::read(dir.join("BLMN00NolbyHills.MHI")).unwrap();
+        assert_eq!(&bytes[..4], b"WET\0");
+        assert_eq!(&bytes[ENTRY..ENTRY + 4], &[0, 0, 0, 0]);
+        let t = Table::load(Some(&dir), "BLMN00NolbyHills.MHI", 1);
+        assert_eq!(t.entries.iter().map(Entry::wet).collect::<Vec<_>>()[..3], [true, false, false]);
+        assert!(after.entries[0].wet() && !after.entries[1].wet());
+        // the built-in rows (flag 0 / 1) are never wet
+        assert!(Table::defaults(1).entries.iter().all(|e| !e.wet()));
+        // a wet row is still a plausible row
+        assert!(wet.plausible());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// #701: the lap and race marks follow the weather lap by lap.
+    #[test]
+    fn wet_laps_follow_the_weather_per_lap() {
+        // all dry
+        let mut w = WetLaps::default();
+        for (done, best) in [(0, None), (1, Some(80)), (2, Some(79))] {
+            w.frame(false, done, best);
+        }
+        assert_eq!((w.race, w.best), (false, false));
+        // wet all race: the best lap and the race are wet
+        let mut w = WetLaps::default();
+        for (done, best) in [(0, None), (1, Some(90)), (2, Some(88))] {
+            w.frame(true, done, best);
+        }
+        assert_eq!((w.race, w.best), (true, true));
+        // the cheat: dry lap 1 (the best), rain from lap 2 on: the race is wet, the best lap stays dry
+        let mut w = WetLaps::default();
+        w.frame(false, 0, None);
+        w.frame(false, 1, Some(80));
+        w.frame(true, 1, Some(80));
+        w.frame(true, 2, Some(80));
+        assert_eq!((w.race, w.best), (true, false));
+        // rain on lap 1 only (the best), dry later: the best lap is wet, and it stays so while no later lap beats it
+        let mut w = WetLaps::default();
+        w.frame(true, 0, None);
+        w.frame(false, 1, Some(85));
+        w.frame(false, 2, Some(85));
+        assert_eq!((w.race, w.best), (true, true));
+        // a faster dry lap then takes the mark away
+        w.frame(false, 3, Some(80));
+        assert_eq!((w.race, w.best), (true, false));
     }
 }

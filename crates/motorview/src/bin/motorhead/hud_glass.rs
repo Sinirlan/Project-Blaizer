@@ -165,12 +165,12 @@ fn mono_cell(ch: char) -> f32 {
 }
 
 /// Width of `s` in mono cells; `em` = the font size in canvas px.
-fn mono_width(s: &str, em: f32) -> f32 {
+pub(crate) fn mono_width(s: &str, em: f32) -> f32 {
     s.chars().map(|c| mono_cell(c) * em).sum()
 }
 
 /// `s` with every character centred in its mono cell; returns the advance.
-fn mono(b: &mut Batch, font: HudFont, s: &str, x: f32, y: f32, st: &FontStyle, em: f32) -> f32 {
+pub(crate) fn mono(b: &mut Batch, font: HudFont, s: &str, x: f32, y: f32, st: &FontStyle, em: f32) -> f32 {
     let mut cx = x;
     for c in s.chars() {
         let cs = c.to_string();
@@ -183,7 +183,7 @@ fn mono(b: &mut Batch, font: HudFont, s: &str, x: f32, y: f32, st: &FontStyle, e
 }
 
 /// A CSS line box of `font` at `px` with its normal line height, design px.
-fn normal_line(font: HudFont, px: f32) -> f32 {
+pub(crate) fn normal_line(font: HudFont, px: f32) -> f32 {
     let f = ui_font::face(font);
     (f.ascender - f.descender) / ui_font::SRC * px
 }

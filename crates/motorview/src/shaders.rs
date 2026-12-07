@@ -6,7 +6,7 @@
 use std::borrow::Cow;
 
 /// Every shader file, by name.
-const FILES: [(&str, &str); 37] = [
+const FILES: [(&str, &str); 42] = [
     ("aa.wgsl", include_str!("aa.wgsl")),
     ("atmosphere.wgsl", include_str!("atmosphere.wgsl")),
     ("beam.wgsl", include_str!("beam.wgsl")),
@@ -17,6 +17,8 @@ const FILES: [(&str, &str); 37] = [
     ("emblem_holo.wgsl", include_str!("emblem_holo.wgsl")),
     ("flarevis.wgsl", include_str!("flarevis.wgsl")),
     ("glass_ssr.wgsl", include_str!("glass_ssr.wgsl")),
+    ("glare.wgsl", include_str!("glare.wgsl")),
+    ("emissive.wgsl", include_str!("emissive.wgsl")),
     ("glow.wgsl", include_str!("glow.wgsl")),
     ("grass.wgsl", include_str!("grass.wgsl")),
     ("holofrost.wgsl", include_str!("holofrost.wgsl")),
@@ -25,6 +27,7 @@ const FILES: [(&str, &str); 37] = [
     ("paint.wgsl", include_str!("paint.wgsl")),
     ("post.wgsl", include_str!("post.wgsl")),
     ("rain.wgsl", include_str!("rain.wgsl")),
+    ("rainveil.wgsl", include_str!("rainveil.wgsl")),
     ("rt.wgsl", include_str!("rt.wgsl")),
     ("rt_stub.wgsl", include_str!("rt_stub.wgsl")),
     ("rtao.wgsl", include_str!("rtao.wgsl")),
@@ -35,6 +38,8 @@ const FILES: [(&str, &str); 37] = [
     ("spray.wgsl", include_str!("spray.wgsl")),
     ("ssao.wgsl", include_str!("ssao.wgsl")),
     ("studioaa.wgsl", include_str!("studioaa.wgsl")),
+    ("sunbeam.wgsl", include_str!("sunbeam.wgsl")),
+    ("sunmask.wgsl", include_str!("sunmask.wgsl")),
     ("taa.wgsl", include_str!("taa.wgsl")),
     ("trail.wgsl", include_str!("trail.wgsl")),
     ("ui.wgsl", include_str!("ui.wgsl")),
@@ -85,6 +90,25 @@ pub fn rtao(msaa: bool) -> String {
 /// headlights' in-scatter of the volumetric fog, shadowed by `rt_blocked`).
 pub fn fog_rt() -> String {
     format!("{}\n{}", scene_rt(), src("volfog_rt.wgsl"))
+}
+
+/// REMASTER sun mask (#761 phase 2): `scene_rt` with sunmask.wgsl's compute passes after it (the sun's shadow traced per
+/// pixel of the prepass's image over a fixed pattern of the sun's disk, then filtered).
+pub fn sun_mask() -> String {
+    format!("{}\n{}", scene_rt(), src("sunmask.wgsl"))
+}
+
+/// REMASTER glass glare pass (#801): `scene_rt` with glare.wgsl's compute pass after it (the glass glare and the headlight
+/// bounce traced from the sun mask's prepass at a fraction of the render size, read by the main pass).
+pub fn glare() -> String {
+    format!("{}\n{}", scene_rt(), src("glare.wgsl"))
+}
+
+/// REMASTER RT emissive lights (#842 phase 2): `glare` with emissive.wgsl's compute pass after it (the signs' and lit
+/// windows' light summed at the prepass's texels at half the render size, read by the main pass). It takes glare.wgsl's
+/// uniform, prepass and output bindings and helpers; `cs_glare`'s other bindings are not used by `cs_emissive`.
+pub fn emissive() -> String {
+    format!("{}\n{}", glare(), src("emissive.wgsl"))
 }
 
 #[cfg(test)]

@@ -291,6 +291,7 @@ mod tests {
             body: Vec::new(),
             generated: Vec::new(),
             layers: Vec::new(),
+            shape: Default::default(),
             hubs: [Vec3::new(0.8, 0.3, -1.3), Vec3::new(-0.8, 0.3, -1.3), Vec3::new(-0.8, 0.3, 1.4), Vec3::new(0.8, 0.3, 1.4)],
             wheels: [w; 4],
             halos: Vec::new(),

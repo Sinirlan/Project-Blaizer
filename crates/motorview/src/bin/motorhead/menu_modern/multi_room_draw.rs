@@ -288,7 +288,14 @@ impl Game {
             Slot {
                 lead: Lead::Check(v.room.extra_cars),
                 title: if v.room.extra_cars { "EXTRA CARS ALLOWED" } else { "EXTRA CARS OFF" }.into(),
-                sub: if own { "CHANGE · UN-READIES ALL".to_owned() } else { by },
+                // #787: allowed, but a game in the room lacks some of them
+                sub: if v.room.extra_cars && (11..=motor_net::proto::CAR_MAX).any(|c| !v.room.can_pick(c)) {
+                    "SOME NOT IN EVERYBODY'S GAME".to_owned()
+                } else if own {
+                    "CHANGE · UN-READIES ALL".to_owned()
+                } else {
+                    by
+                },
                 sel: sel(ROW_EXTRAS),
                 dim: !own,
                 on: On::No,

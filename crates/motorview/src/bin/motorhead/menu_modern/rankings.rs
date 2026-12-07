@@ -57,6 +57,9 @@ pub(crate) fn rank_time(ms: u32) -> String {
     if h > 0 { format!("{h}:{m:02}:{s:02}.{:03}", ms % 1000) } else { format!("{m}:{s:02}.{:03}", ms % 1000) }
 }
 
+/// The rain-cloud's size beside a name (design px) [design choice, #701].
+pub(super) const WET_ICON: f32 = 15.0;
+
 /// What a key cap of the filters shows.
 #[derive(Clone, Copy)]
 enum Cap {
@@ -67,6 +70,14 @@ enum Cap {
 }
 
 impl Game {
+    /// The rain-cloud that marks a run driven in the wet [design choice, #701]: `size` design px, centred in a line `line` design
+    /// px high whose top is `top` (canvas px). Dim blue-white: the colour rule keeps orange and sector-1 blue for selection
+    /// and "on". `built_in`: dimmed like the row.
+    pub(super) fn wet_icon(b: &mut Batch, d: Glass, x: f32, top: f32, line: f32, size: f32, built_in: bool) {
+        let a = if built_in { 0.45 } else { 0.9 };
+        Self::glass_icon(b, ui_font::icon::CLOUD_RAIN, x, top + d.d((line - size) * 0.5), d.d(size), hex(0xbfe3f3, a));
+    }
+
     /// Whether table row `name` is you: the saved name (a headless shot counts only with `--hiscores`).
     fn rank_is_me(&self, name: &str) -> bool {
         (self.persist || self.hiscore_dir.is_some()) && name.eq_ignore_ascii_case(&self.settings.player_name)
@@ -275,7 +286,11 @@ impl Game {
             }
             (true, Some((_, e))) => {
                 let w = txt(b, d, HudFont::Glass, 13.0, 0.5, hex(0xffffff, 1.0), &self.rank_value(e), tx, sub_top, None);
-                txt(b, d, HudFont::GlassMed, 13.0, 0.5, hex(G_DIM, 1.0), &format!(" \u{b7} {}", e.car.to_uppercase()), tx + w, sub_top, None);
+                let w2 = txt(b, d, HudFont::GlassMed, 13.0, 0.5, hex(G_DIM, 1.0), &format!(" \u{b7} {}", e.car.to_uppercase()), tx + w, sub_top, None);
+                // #701: your best run was driven in the rain
+                if e.wet() {
+                    Self::wet_icon(b, d, tx + w + w2 + d.d(8.0), sub_top, 16.0, 14.0, false);
+                }
             }
         }
         // `.pn` (right 14, centred in the card): `#n`, or a dim dash
@@ -383,6 +398,8 @@ impl Game {
         let best = slot.and_then(|s| s.best.as_ref()).map(|(i, _)| *i);
         let name_st = d.font(HudFont::Glass, 17.0, 0.5, WHITE);
         let you_w = Self::tag_width(b, d, "YOU") - d.d(16.0) + d.d(8.0);
+        // #701: the rain-cloud of a wet run, after the name
+        let wet_w = d.d(WET_ICON + 8.0);
         let top_row = t.entries.first();
         for (i, e) in t.entries.iter().enumerate() {
             let rtop = d.y(iy + ROWS_TOP + (ROW_H + 1.0) * i as f32);
@@ -409,13 +426,18 @@ impl Game {
             txt(b, d, HudFont::Glass, 16.0, 0.5, tone(G_TEXT, 1.0), &n, cx(&cols[0]) + (d.d(cols[0].w) - nw) * 0.5, oy, lh);
             // the driver, cut to stay clear of the car; YOU after your best row's name
             let mut name = e.name.to_uppercase();
-            let room = d.d(cols[1].w) - if is_best { you_w } else { 0.0 };
+            let room = d.d(cols[1].w) - if is_best { you_w } else { 0.0 } - if e.wet() { wet_w } else { 0.0 };
             while b.font_width(HudFont::Glass, &name, &name_st) > room && name.chars().count() > 1 {
                 name.pop();
             }
             let nw = txt(b, d, HudFont::Glass, 17.0, 0.5, tone(if mine { 0xffffff } else { G_TEXT }, 1.0), &name, cx(&cols[1]), oy, lh);
+            let mut after = cx(&cols[1]) + nw + d.d(8.0);
+            if e.wet() {
+                Self::wet_icon(b, d, after, oy, ROW_H - 2.0, WET_ICON, built_in);
+                after += wet_w;
+            }
             if is_best {
-                txt(b, d, HudFont::Glass, 10.0, 1.5, hex(G_S1, 1.0), "YOU", cx(&cols[1]) + nw + d.d(8.0), oy, lh);
+                txt(b, d, HudFont::Glass, 10.0, 1.5, hex(G_S1, 1.0), "YOU", after, oy, lh);
             }
             txt(b, d, HudFont::GlassMed, 14.0, 1.0, tone(G_DIM, 1.0), &e.car.to_uppercase(), cx(&cols[2]), oy, lh);
             let right = |c: &Col| cx(c) + d.d(c.w);
@@ -453,6 +475,13 @@ impl Game {
         }
         // the footer under the panel (right, y 604): the kind's rule, and BUILT-IN TIMES when no run is in the table
         let mut right = d.x(px + pw);
+        // the legend of the rain-cloud, when a wet run is on the table
+        if t.entries.iter().any(Entry::wet) {
+            let w = Self::tag_width(b, d, "WET RUN");
+            Self::chip(b, d, "WET RUN", (right - w, d.y(604.0)), w, G_DIM);
+            Self::wet_icon(b, d, right - w - d.d(WET_ICON + 6.0), d.y(604.0), 18.0, WET_ICON, false);
+            right -= w + d.d(WET_ICON + 6.0 + 10.0);
+        }
         if !slot.is_some_and(|s| s.real) {
             let w = Self::tag_width(b, d, "BUILT-IN TIMES");
             Self::chip(b, d, "BUILT-IN TIMES", (right - w, d.y(604.0)), w, G_DIM);

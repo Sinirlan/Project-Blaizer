@@ -20,6 +20,8 @@
 //! - `users`: the web interface's accounts on disk (#566): roles, password hashes (Argon2id), one writer at a time.
 //! - `logfile`: the server's log in a file per UTC day, zipped after midnight, old zips deleted (#715).
 //! - `archive`: the server's race archive on disk (#563): finished recordings as `.MHNT` files, the newest kept.
+//! - `records`: the leaderboard (#816): official race times and weekly laps on disk, and each player's best.
+//! - `upload`: the race report (#835): an official race as one JSON document in `UploadDir`, for the uploader to send.
 //! - `daily`: the weekly challenge (#578): player keys and name claims, the week's roll on the UTC clock, its files.
 //! - `client`: the game's side, polled once per frame.
 //! - `web`: the server's web interface (#414): status page, JSON, admin commands over HTTP; `webauth` (private): who
@@ -45,11 +47,13 @@ pub mod logfile;
 pub mod limit;
 pub mod proto;
 pub mod query;
+pub mod records;
 pub mod server;
 pub mod session;
 pub mod tape;
 pub mod telemetry;
 pub mod transport;
+pub mod upload;
 pub mod users;
 pub mod weather;
 pub mod web;

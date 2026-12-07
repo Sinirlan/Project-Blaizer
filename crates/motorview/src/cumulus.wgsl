@@ -11,7 +11,8 @@
 // (clear sky x transmittance + cloud light, before the exposure) and the clouds' transmittance (not faded by the haze)
 // in alpha, for the sun and moon discs. The clouds stand 1.5 km and more above the track, behind everything drawn, so no depth is read.
 // Left out of takram on purpose: the screen-space march and its temporal upscaling, the cascaded beer shadow maps (the
-// sun's optical depth is marched here, `light_depth` [APPROX]), light shafts, turbulence, and the sun's light by height.
+// sun's optical depth is marched here, `light_depth` [APPROX]), turbulence, and the sun's light by height. Light shafts
+// came back as the god rays (#836 phase 3): radial streaks from the sun through the finished layer, `cs_rays` below.
 // REMASTER #631: with no temporal average a sample stands alone, so the shape and detail noise are read at the mip
 // of the sample's footprint (a map texel across the ray, a fine step along it) instead of takram's mip cut-off of the
 // detail; at mip 0 the 5 m detail made dots and rows of dots in thin clouds.
@@ -20,6 +21,7 @@
 // 3. cs_compose: the clear capture with the clouds of a finished layer, in the HDRI's layout, for the reflections.
 // 4. cs_shadow (#439 phase 3): what the clouds let through of the sun over the ground round the camera, every frame,
 //    for the light of the scene (shader.wgsl `cloud_sun`).
+// 5. God rays (#836 phase 3), when a layer is finished: cs_rays, cs_ray_fan, cs_ray_apply.
 // A thin cirrus layer (phase 3) sits on a plane high above the cumulus, in the map behind them.
 // The world is flat with the planet's fall added to the height (alt = y + r^2 / 2R): the layer dips to the horizon.
 
@@ -67,6 +69,11 @@ struct U {
     profile: vec4<f32>,
     // rgb: a city's glow on the cloud bases (#439 phase 4; 0 off)
     glow: vec4<f32>,
+    // god rays (#836, `cs_rays`): x the player's percent / 100, y the recipe's GodRays, z the gaps' glow round the sun
+    // (rad), w how far a streak runs on (rad)
+    shaft: vec4<f32>,
+    // x: the beams' light, y: the streaks' darkening, z: the fan's sector (rad), w: their share over a cloud
+    shaft_march: vec4<f32>,
 };
 
 // xy: the first texel of this slice, z: its stride (1 = every texel)
@@ -106,6 +113,12 @@ struct Shade {
 };
 @group(1) @binding(1) var<uniform> sh: Shade;
 @group(2) @binding(1) var shade_out: texture_storage_2d<rgba8unorm, write>;
+// god rays (#836 phase 3): the ray map round the sun, x the angle round it, y the angle from it (`RAY_W` x `RAY_H`):
+// `cs_rays` writes the smeared openness (x) and whether the texel is above the horizon (y), `cs_ray_fan` the streaks
+// (r of `rays_out`), `cs_ray_apply` reads them (`rays_tex`)
+@group(0) @binding(12) var<storage, read_write> rays_buf: array<vec2<f32>>;
+@group(0) @binding(13) var rays_out: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(14) var rays_tex: texture_2d<f32>;
 
 const PI: f32 = 3.1415927;
 // the planet's radius (m), atmosphere.wgsl R_GROUND
@@ -142,6 +155,19 @@ const LOW: vec2<f32> = vec2<f32>(-0.04, -0.02);
 const CIRRUS_TILE: f32 = 12800.0;
 const CIRRUS_STRETCH: f32 = 4.0;
 const CIRRUS_SOFT: f32 = 0.3;
+// God rays (#836 phase 3): the ray map's size, angles round the sun x angles from it (cumulus.rs `RAYS_W`, `RAYS_H`;
+// sizes, not tuning values: `RAY_W` is the fan's workgroup array), and how far from the sun it reaches (rad, 90 degrees)
+const RAY_W: u32 = 1024u;
+const RAY_H: u32 = 256u;
+const RAY_ARC: f32 = 1.5707964;
+// the fan's threads (a ring of `RAY_W` texels, `RAY_W / RAY_FAN` each)
+const RAY_FAN: u32 = 256u;
+// God rays: the streaks fade out over the last share of the ray map's reach, and in over this height of the direction
+// above the horizon [design choice]
+const RAY_FADE: f32 = 0.7;
+const RAY_HORIZON: f32 = 0.03;
+// God rays: the most a beam adds, times the clear sky's own brightness behind it [design choice]
+const RAY_MAX: f32 = 2.0;
 
 // ---- noise -----------------------------------------------------------------------------------
 fn pcg3(v: vec3<u32>) -> vec3<u32> {
@@ -481,7 +507,8 @@ fn cs_march(@builtin(global_invocation_id) id: vec3<u32>) {
     // not faded by the haze: a cloud 3 km away let 7% of the moon through even when opaque (#630)
     let ci = cirrus(d);
     let sky = clear_sky(d) * (1.0 - ci.a) + ci.rgb;
-    textureStore(map_out, texel, vec4<f32>(sky * c.a + c.rgb, cl.through * (1.0 - ci.a * u.cirrus_dir.w)));
+    let rgb = sky * c.a + c.rgb;
+    textureStore(map_out, texel, vec4<f32>(rgb, cl.through * (1.0 - ci.a * u.cirrus_dir.w)));
 }
 
 // ---- compose ---------------------------------------------------------------------------------
@@ -510,18 +537,28 @@ fn cs_compose(@builtin(global_invocation_id) id: vec3<u32>) {
 // What the clouds let through of the sun at the ground point of a texel (`sh.area`: the window round the camera), on
 // the sun's way up through the layers (the planet's fall as in `march`, the media as `light_depth`, no detail: a
 // shadow 1.5 km down is soft anyway), times the cirrus' veil where that way crosses its plane. A point at another
-// height is looked up along the sun's direction (shader.wgsl `cloud_sun`), so one map serves every height.
+// height is looked up along the sun's direction (shader.wgsl `cloud_sun`), so one map serves every height. r = that share
+// of the light (soft: `SHADOW_SOFT`), g = the sun disc's own visibility (`cloud_disc`, #798 phase 2c).
 @compute @workgroup_size(8, 8)
 fn cs_shadow(@builtin(global_invocation_id) id: vec3<u32>) {
     let dim = textureDimensions(shade_out);
     if (id.x >= dim.x || id.y >= dim.y) {
         return;
     }
-    let g0 = sh.area.xy + (vec2<f32>(id.xy) + 0.5) * sh.area.z;
-    let y0 = sh.area.w;
+    let t = sun_through(sh.area.xy + (vec2<f32>(id.xy) + 0.5) * sh.area.z, sh.area.w);
+    textureStore(shade_out, id.xy, vec4<f32>(t.x, t.y, 0.0, 1.0));
+}
+
+// What the clouds let through of the sun at the ground point `g0` (renderer x, z) standing at `y0`: x the soft share
+// (`sh.light.x` of the extinction), y the beam (the sun disc's own visibility).
+fn sun_through(g0: vec2<f32>, y0: f32) -> vec2<f32> {
     let s = u.sun_dir.y;
     let c2 = max(1.0 - s * s, 0.0);
     var through = 1.0;
+    // (#798 phase 2c) the direct beam too, for the glass glare and the panes' sun glint (shader.wgsl `cloud_disc`): the
+    // sun disc's own visibility, full extinction (the soft `through` keeps the forward-scattered light a diffuse surface
+    // still gets, a mirror image of the sun does not)
+    var beam = 1.0;
     let hb = u.field.z - y0;
     let ht = u.field.w - y0;
     if (ht > 0.0 && u.weather.x > 0.0) {
@@ -545,12 +582,179 @@ fn cs_shadow(@builtin(global_invocation_id) id: vec3<u32>) {
                 }
             }
             through = exp(-tau * sh.light.x);
+            beam = exp(-tau);
         }
     }
     let hc = u.cirrus.z - y0;
     if (u.cirrus.w > 0.0 && hc > 0.0) {
         let t = min(reach(hc, s), sh.march.w);
-        through *= 1.0 - cirrus_alpha(g0 + u.sun_dir.xz * t, sh.light.z) * sh.light.y;
+        let ca = cirrus_alpha(g0 + u.sun_dir.xz * t, sh.light.z);
+        through *= 1.0 - ca * sh.light.y;
+        // (the veil over the sun disc, as `cs_march` gives the map's alpha)
+        beam *= 1.0 - ca * u.cirrus_dir.w;
     }
-    textureStore(shade_out, id.xy, vec4<f32>(through, 0.0, 0.0, 1.0));
+    return vec2<f32>(through, beam);
+}
+
+// ---- god rays --------------------------------------------------------------------------------
+// REMASTER god rays (#836 phase 3) [design choice, not in the original; APPROX, not physical]: crepuscular rays as radial
+// streaks round the sun, made from a finished layer of the map (`map_in`, its alpha what the clouds let through) and
+// written into the layer (`map_out`), so the reflections and the water get them through `cs_compose`. Not on the screen
+// but by direction, so a sun off the picture casts them as well. In a ray map of polar angles round the sun:
+// 1. `cs_rays` smears the clouds' openness outward from the sun along each angle round it (a running mean that forgets
+//    over `u.shaft.w`), an open sky weighted by its nearness to the sun (`u.shaft.z`): a gap near the sun throws a long
+//    bright streak, a cloud a dark one;
+// 2. `cs_ray_fan` takes from each texel the mean over a sector of angles round it (`u.shaft_march.z`): whatever is even
+//    round the sun (an open sky, a glow round it, a sun behind one big cloud) cancels, only the streaks stay;
+// 3. `cs_ray_apply` adds the bright streaks in the sun's tint (relative to the clear sky behind, `u.shaft_march.x`) and
+//    darkens the dark ones (`u.shaft_march.y`), less over a cloud (`u.shaft_march.w`).
+// Replaced phase 1's haze march under the cloud base (a beam seen end-on, a 117 m air map: soft patches, not beams).
+
+// the sun's frame: x, y across it, z towards it
+fn sun_frame() -> mat3x3<f32> {
+    let s = u.sun_dir.xyz;
+    var a = vec3<f32>(0.0, 1.0, 0.0);
+    if (abs(s.y) > 0.99) {
+        a = vec3<f32>(1.0, 0.0, 0.0);
+    }
+    let e1 = normalize(cross(a, s));
+    return mat3x3<f32>(e1, cross(s, e1), s);
+}
+
+// the direction `th` (rad) from the sun at the angle `phi` round it
+fn ray_dir(f: mat3x3<f32>, phi: f32, th: f32) -> vec3<f32> {
+    return f[2] * cos(th) + (f[0] * cos(phi) + f[1] * sin(phi)) * sin(th);
+}
+
+// the ray map's uv of `d` (x repeats; y over 1 is past its reach)
+fn ray_uv(f: mat3x3<f32>, d: vec3<f32>) -> vec2<f32> {
+    let th = acos(clamp(dot(d, f[2]), -1.0, 1.0));
+    let phi = atan2(dot(d, f[1]), dot(d, f[0]));
+    return vec2<f32>(phi / (2.0 * PI) + 0.5, th / RAY_ARC);
+}
+
+// the sky map's uv of `d` (as `cs_compose`)
+fn map_uv(d: vec3<f32>) -> vec2<f32> {
+    return d.xz / (1.0 + d.y) * (0.5 / u.map.y) + 0.5;
+}
+
+// One angle round the sun a thread, outward from it; under the horizon a texel counts as open and as no sky (y 0).
+@compute @workgroup_size(64)
+fn cs_rays(@builtin(global_invocation_id) id: vec3<u32>) {
+    let i = id.x;
+    if (i >= RAY_W) {
+        return;
+    }
+    let f = sun_frame();
+    let phi = ((f32(i) + 0.5) / f32(RAY_W) - 0.5) * 2.0 * PI;
+    let dth = RAY_ARC / f32(RAY_H);
+    let k = exp(-dth / max(u.shaft.w, 1e-3));
+    var b = 0.0;
+    for (var j = 0u; j < RAY_H; j++) {
+        let th = (f32(j) + 0.5) * dth;
+        let d = ray_dir(f, phi, th);
+        var open = 1.0;
+        var sky = 0.0;
+        if (d.y > 0.0) {
+            open = textureSampleLevel(map_in, clamp_samp, map_uv(d), 0.0).a;
+            sky = 1.0;
+        }
+        let l = open * exp(-th / max(u.shaft.z, 1e-3));
+        b = select(mix(l, b, k), l, j == 0u);
+        rays_buf[j * RAY_W + i] = vec2<f32>(b, sky);
+    }
+}
+
+var<workgroup> fan_b: array<f32, RAY_W>;
+var<workgroup> fan_n: array<f32, RAY_W>;
+var<workgroup> part_b: array<f32, RAY_FAN>;
+var<workgroup> part_n: array<f32, RAY_FAN>;
+
+// The sum over the ring's texels 0..=x (x any whole number: the ring repeats), from the prefix sums in `fan_b`, `fan_n`.
+fn fan_cum(x: i32) -> vec2<f32> {
+    let w = i32(RAY_W);
+    let m = ((x % w) + w) % w;
+    let laps = f32((x - m) / w);
+    return laps * vec2<f32>(fan_b[RAY_W - 1u], fan_n[RAY_W - 1u]) + vec2<f32>(fan_b[m], fan_n[m]);
+}
+
+// One ring (an angle from the sun) a workgroup: the smeared openness less its mean over the sector round each texel,
+// the sky's texels only.
+@compute @workgroup_size(256)
+fn cs_ray_fan(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+    let j = wg.x;
+    let per = RAY_W / RAY_FAN;
+    var sb = 0.0;
+    var sn = 0.0;
+    for (var k = 0u; k < per; k++) {
+        let i = li * per + k;
+        let v = rays_buf[j * RAY_W + i];
+        sb += v.x * v.y;
+        sn += v.y;
+        fan_b[i] = sb;
+        fan_n[i] = sn;
+    }
+    part_b[li] = sb;
+    part_n[li] = sn;
+    workgroupBarrier();
+    if (li == 0u) {
+        var ab = 0.0;
+        var an = 0.0;
+        for (var t = 0u; t < RAY_FAN; t++) {
+            let pb = part_b[t];
+            let pn = part_n[t];
+            part_b[t] = ab;
+            part_n[t] = an;
+            ab += pb;
+            an += pn;
+        }
+    }
+    workgroupBarrier();
+    for (var k = 0u; k < per; k++) {
+        let i = li * per + k;
+        fan_b[i] += part_b[li];
+        fan_n[i] += part_n[li];
+    }
+    workgroupBarrier();
+    let h = clamp(i32(round(u.shaft_march.z / (4.0 * PI) * f32(RAY_W))), 1, i32(RAY_W / 2u) - 1);
+    for (var k = 0u; k < per; k++) {
+        let i = li * per + k;
+        let v = rays_buf[j * RAY_W + i];
+        let s = fan_cum(i32(i) + h) - fan_cum(i32(i) - h - 1);
+        var c = 0.0;
+        if (v.y > 0.5 && s.y > 0.5) {
+            c = v.x - s.x / s.y;
+        }
+        textureStore(rays_out, vec2<u32>(i, j), vec4<f32>(c, 0.0, 0.0, 1.0));
+    }
+}
+
+// The layer with its streaks: `map_in` the layer as marched, `map_out` the layer shown (alpha as marched: the discs).
+@compute @workgroup_size(8, 8)
+fn cs_ray_apply(@builtin(global_invocation_id) id: vec3<u32>) {
+    let size = u32(u.map.x);
+    if (id.x >= size || id.y >= size) {
+        return;
+    }
+    let c = textureLoad(map_in, vec2<i32>(id.xy), 0);
+    var rgb = c.rgb;
+    let p = ((vec2<f32>(id.xy) + 0.5) / u.map.x - 0.5) * 2.0 * u.map.y;
+    let r2 = dot(p, p);
+    let d = vec3<f32>(2.0 * p.x, 1.0 - r2, 2.0 * p.y) / (1.0 + r2);
+    if (d.y > 0.0) {
+        let uv = ray_uv(sun_frame(), d);
+        if (uv.y < 1.0) {
+            let hv = 0.5 / f32(RAY_H);
+            let s = textureSampleLevel(rays_tex, rep_samp, vec2<f32>(uv.x, clamp(uv.y, hv, 1.0 - hv)), 0.0).r;
+            let w = u.shaft.x * u.shaft.y * mix(u.shaft_march.w, 1.0, c.a) * (1.0 - smoothstep(RAY_FADE, 1.0, uv.y)) * smoothstep(0.0, RAY_HORIZON, d.y);
+            let lum = vec3<f32>(0.2126, 0.7152, 0.0722);
+            if (s > 0.0) {
+                let tint = u.sun.rgb / max(dot(u.sun.rgb, lum), 1e-5);
+                rgb += tint * (max(dot(clear_sky(d), lum), 0.0) * min(u.shaft_march.x * s * w, RAY_MAX));
+            } else {
+                rgb *= max(1.0 - u.shaft_march.y * -s * w, 0.0);
+            }
+        }
+    }
+    textureStore(map_out, id.xy, vec4<f32>(rgb, c.a));
 }

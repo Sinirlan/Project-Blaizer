@@ -167,6 +167,8 @@ pub struct Tune {
     /// the command search asked for a harvest of the pages (#436), and its result
     harvest_req: bool,
     harvested: Option<Vec<(Page, glass_ui::Harvested)>>,
+    /// the pages this program's dock has (#793: `motorworld` has fewer); empty = `Page::ALL`
+    pages: &'static [Page],
 }
 
 pub const CAM_MODES: [(CamMode, &str); 6] = [(CamMode::Chase, "chase"), (CamMode::FarChase, "far chase"), (CamMode::InCar, "in-car"), (CamMode::Bumper, "bumper"), (CamMode::Goal, "goal"), (CamMode::Tv, "tv")];
@@ -182,12 +184,25 @@ impl Tune {
         self.search = text.to_string();
     }
 
-    /// F11: close the pane, or open it on the page it showed last.
+    /// F11: close the pane, or open it on the page it showed last (first: Car, or the program's first page without it).
     pub fn toggle(&mut self) {
         match self.page.take() {
             Some(p) => self.last = Some(p),
-            None => self.page = Some(self.last.unwrap_or(Page::Car)),
+            None => {
+                let first = if self.pages().contains(&Page::Car) { Page::Car } else { self.pages()[0] };
+                self.page = Some(self.last.unwrap_or(first));
+            }
         }
+    }
+
+    /// The pages of this program's dock (`Page::ALL` unless `set_pages`, #793).
+    pub fn pages(&self) -> &'static [Page] {
+        if self.pages.is_empty() { &Page::ALL } else { self.pages }
+    }
+
+    /// Limit the dock to `pages` (in `Page::ALL` order, not empty).
+    pub fn set_pages(&mut self, pages: &'static [Page]) {
+        self.pages = pages;
     }
 
     /// Remember the loaded values (after a track or car switch).
@@ -220,16 +235,8 @@ impl Tune {
         glass_ui::set_filter(&ctx, &self.search);
         glass_ui::set_reset_all(&ctx, false);
         let (mut close, mut reset_page) = (false, false);
-        let sub = match (page, sess.as_deref()) {
-            (Page::Car, Some(s)) => format!("{} · followed", s.racer_label(s.focus)),
-            (Page::Camera, Some(s)) => format!("{} · followed car", CAM_MODES.iter().find(|m| m.0 == s.cam).map_or("?", |m| m.1)),
-            (Page::World, _) => t.world_sub.clone(),
-            (Page::Constants, _) => self.consts.caption(),
-            _ => String::new(),
-        };
-        // #432: a Remaster-only page edits settings that Classic does not draw
-        let not_shown = t.shown == RenderMode::Classic && page.remaster_only();
-        let sub = if not_shown { format!("not shown in Classic · {} switches", t.mode_key) } else { sub };
+        let (sub, not_shown) = self.sub(page, sess.as_deref(), &t);
+        let pages = self.pages();
         // added first = outermost
         let rail = egui::Panel::right("props_tabs")
             .resizable(false)
@@ -239,8 +246,9 @@ impl Tune {
             .show(ui, |ui| {
                 let card = glass_ui::glass_frame(&ctx).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 4.0;
-                    for (i, p) in Page::ALL.into_iter().enumerate() {
-                        if i == WORLD_AT {
+                    let all = pages.len() == Page::ALL.len();
+                    for (i, &p) in pages.iter().enumerate() {
+                        if all && i == WORLD_AT {
                             glass_ui::rail_sep(ui);
                         }
                         if glass_ui::rail_item(ui, p.icon(), page == p).on_hover_text(p.name()).clicked() {
@@ -281,6 +289,55 @@ impl Tune {
             Some(page)
         };
         dock.rect.width() + rail
+    }
+
+    /// The dock header's line under the page name, and whether the page is Remaster-only while Classic is shown (#432: it
+    /// edits settings that Classic does not draw).
+    fn sub(&self, page: Page, sess: Option<&Session>, t: &Targets) -> (String, bool) {
+        let sub = match (page, sess) {
+            (Page::Car, Some(s)) => format!("{} · followed", s.racer_label(s.focus)),
+            (Page::Camera, Some(s)) => format!("{} · followed car", CAM_MODES.iter().find(|m| m.0 == s.cam).map_or("?", |m| m.1)),
+            (Page::World, _) => t.world_sub.clone(),
+            (Page::Constants, _) => self.consts.caption(),
+            _ => String::new(),
+        };
+        let not_shown = t.shown == RenderMode::Classic && page.remaster_only();
+        (if not_shown { format!("not shown in Classic · {} switches", t.mode_key) } else { sub }, not_shown)
+    }
+
+    /// The open page docked without the rail or a card (motorworld's Properties, #793): the harvest as `pane` does it, a
+    /// header line (`head` draws the caller's breadcrumb before the property search, given the page's sub line), then the
+    /// page's sections scrolled. The page tabs are the caller's (`page` is set from them).
+    pub fn page_body(&mut self, ui: &mut Ui, mut sess: Option<&mut Session>, t: &mut Targets, extra: &mut dyn FnMut(Page, &mut Ui), head: &mut dyn FnMut(&mut Ui, &str)) {
+        if std::mem::take(&mut self.harvest_req) {
+            self.harvested = Some(self.harvest(ui, sess.as_deref_mut(), t, extra));
+        }
+        let Some(page) = self.page else { return };
+        let ctx = ui.ctx().clone();
+        glass_ui::set_filter(&ctx, &self.search);
+        glass_ui::set_reset_all(&ctx, false);
+        let (sub, _) = self.sub(page, sess.as_deref(), t);
+        ui.horizontal(|ui| {
+            head(ui, &sub);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.set_max_width(ui.available_width().min(150.0));
+                glass_ui::search(ui, &mut self.search, "find a property");
+            });
+        });
+        ui.add_space(4.0);
+        egui::ScrollArea::vertical().id_salt(("page_body", page.name())).auto_shrink([false, false]).show(ui, |ui| {
+            // a long caption must not widen the rows after it (motorview's dock grows instead; this pane keeps its width)
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+            self.body(ui, page, sess, t, extra);
+        });
+        if std::mem::take(&mut self.consts.saved) {
+            self.cam_saved = CamTune::live();
+        }
+    }
+
+    /// Whether the property search holds text (motorworld draws every World tab then, #793).
+    pub fn searching(&self) -> bool {
+        !self.search.trim().is_empty()
     }
 
     /// A page's sections (the dock card's scrolled part).
@@ -329,7 +386,7 @@ impl Tune {
     fn harvest(&mut self, ui: &mut Ui, mut sess: Option<&mut Session>, t: &mut Targets, extra: &mut dyn FnMut(Page, &mut Ui)) -> Vec<(Page, glass_ui::Harvested)> {
         let off = egui::Rect::from_min_size(egui::pos2(-20000.0, 0.0), egui::vec2(DOCK_W, 100_000.0));
         let mut out = Vec::new();
-        for page in Page::ALL.into_iter().filter(|p| *p != Page::Constants) {
+        for page in self.pages().iter().copied().filter(|p| *p != Page::Constants) {
             let mut ghost = ui.new_child(egui::UiBuilder::new().id_salt(("harvest", page.name())).max_rect(off).invisible());
             glass_ui::harvest_begin();
             self.body(&mut ghost, page, sess.as_deref_mut(), t, extra);
@@ -549,6 +606,17 @@ fn fog(ui: &mut Ui, v: &mut View, track_fog: Option<(u32, FogTune)>, saved: &mut
         ch |= glass_ui::slider_row(ui, "sky haze (how far up the sky)", &mut shown.sky_haze, 0.0..=1.0);
         ch |= glass_ui::slider_row(ui, "lamp scatter (volumetric)", &mut shown.lamps, 0.0..=40.0);
         ch |= glass_ui::slider_row(ui, "sun shafts (haze darkening in shadow, volumetric)", &mut shown.shafts, 0.0..=1.0);
+        glass_ui::caption(ui, "tunnels");
+        ch |= glass_ui::slider_row(ui, "tunnel dust (sun beams under cover, Remaster; 0 = none)", &mut shown.dust, 0.0..=0.3);
+        // #856: the beams' colour over the sun's
+        ui.horizontal(|ui| {
+            ui.label("beam tint");
+            ch |= ui.color_edit_button_rgb(&mut shown.beam_tint).on_hover_text("the sun beams' colour over the sun's own (and the sun tint of the Dynamic sky): its hue only, the brightness is kept; white = the sun's colour").changed();
+            if ui.small_button("white").clicked() {
+                shown.beam_tint = [1.0; 3];
+                ch = true;
+            }
+        });
     });
     if ch {
         r.fog_tune = Some(shown);
@@ -613,15 +681,19 @@ fn weather(ui: &mut Ui, v: &mut View, track: Option<(u32, motor_sim::Weather, Op
         ch |= glass_ui::slider_row(ui, "brightness x", &mut shown.fog_brightness, 0.0..=2.0);
         ch |= glass_ui::slider_row(ui, "grey", &mut shown.fog_grey, 0.0..=1.0);
         ch |= glass_ui::slider_row(ui, "sky haze +", &mut shown.sky_haze, 0.0..=1.0);
+        glass_ui::caption(ui, "wet air (#774: the rain's own grey wash over the distance, 0 = none, and the low mist over the road; the mist's density and height are F11 Constants > Graphics/Rain RAIN_MIST_*)");
+        ch |= glass_ui::slider_row(ui, "visibility m", &mut shown.visibility, 0.0..=3000.0);
+        ch |= glass_ui::slider_row(ui, "mist", &mut shown.mist, 0.0..=1.0);
         glass_ui::caption(ui, "rain and road (the sound, the streaks, the ripples and the wet road; the streak count, fall and drift are F11 Constants > Graphics/Rain)");
         ch |= glass_ui::slider_row(ui, "intensity", &mut shown.intensity, 0.0..=1.0);
         ch |= glass_ui::slider_row(ui, "wet", &mut shown.wet, 0.0..=1.0);
-        ch |= glass_ui::slider_row(ui, "puddles", &mut shown.puddles, 0.0..=1.0);
         glass_ui::caption(ui, "lightning (heavy rain; the flash, bolt and thunder are F11 Constants > Graphics/Rain, Audio/Weather)");
         ch |= glass_ui::slider_row(ui, "lightning rate x", &mut shown.lightning, 0.0..=4.0);
-        glass_ui::caption(ui, "wheel spray drops (#735; the rear mist is F11 Constants > Graphics/Rain SPRAY_ALPHA)");
+        glass_ui::caption(ui, "wheel spray drops and water sheet (#735; the mist is F11 Constants > Graphics/Rain SPRAY_ALPHA)");
         ch |= glass_ui::slider_row(ui, "drop opacity x", &mut shown.spray_alpha, 0.0..=4.0);
         ch |= glass_ui::slider_row(ui, "drop brightness x", &mut shown.spray_bright, 0.0..=4.0);
+        glass_ui::caption(ui, "car lights (#778: headlights and tail lights in this rain on a day track, 1 = as lit at night; light rain: F11 Constants > Graphics/Rain LIGHT_CAR_LIGHTS)");
+        ch |= glass_ui::slider_row(ui, "car lights", &mut shown.car_lights, 0.0..=1.0);
     });
     if ch {
         r.weather_tune = Some(shown);
@@ -639,12 +711,14 @@ fn weather(ui: &mut Ui, v: &mut View, track: Option<(u32, motor_sim::Weather, Op
 /// REMASTER rain (#201 phase 5b): the water beads on the wet cars, live (the Constants page, Graphics/Rain, holds the same
 /// `CAR_BEAD_*` values; "Save tune.cfg" there keeps them). The section's reset puts the source defaults back.
 fn car_beads(ui: &mut Ui) {
-    use crate::grime::{CAR_BEAD_AMOUNT, CAR_BEAD_FLOW, CAR_BEAD_SIZE};
+    use crate::grime::{CAR_BEAD_AMOUNT, CAR_BEAD_LIFE, CAR_BEAD_SIZE};
     let row = |ui: &mut Ui, label: &str, tip: &str, t: &motor_tune::Tun<f32>, range: std::ops::RangeInclusive<f32>, unit: Option<&str>| {
         let mut v = t.get();
         glass_ui::prow(ui, label, v != t.default_value(), unit, |ui| {
             ui.spacing_mut().slider_width = 96.0;
-            if crate::gui::wheel_slider(ui, &mut v, range, |s| s).on_hover_text(tip).changed() {
+            // motorworld (#793): the flat drag-number field; a double-click puts the default back
+            let r = if glass_ui::flat(ui.ctx()) { crate::flat_ui::drag_number(ui, &mut v, range, Some(t.default_value())) } else { crate::gui::wheel_slider(ui, &mut v, range, |s| s) };
+            if r.on_hover_text(tip).changed() {
                 t.set(v);
             }
         });
@@ -653,12 +727,12 @@ fn car_beads(ui: &mut Ui) {
         glass_ui::caption(ui, "the beads on a wet car's paint (also F11 Constants > Graphics/Rain, CAR_BEAD_*; Save tune.cfg keeps them)");
         row(ui, "Size", "the medium bead's cell, small ones 0.6 of it, big ones 1.6: smaller = finer water (CAR_BEAD_SIZE)", &CAR_BEAD_SIZE, 0.005..=0.08, Some("m"));
         row(ui, "Amount", "the share of the cells holding a bead on fully wet paint (CAR_BEAD_AMOUNT)", &CAR_BEAD_AMOUNT, 0.0..=1.0, None);
-        row(ui, "Speed", "how fast the medium beads run back (small ones about half, big ones about twice), as a share of the car's speed over CAR_BEAD_STICK (CAR_BEAD_FLOW); 0 = they sit still", &CAR_BEAD_FLOW, 0.0..=0.2, None);
+        row(ui, "Life", "how long a bead sits on a standing car's roof before a new one takes its place; faces the rain hits harder turn over faster (CAR_BEAD_LIFE)", &CAR_BEAD_LIFE, 2.0..=300.0, Some("s"));
     });
     if reset {
         CAR_BEAD_SIZE.set(CAR_BEAD_SIZE.default_value());
         CAR_BEAD_AMOUNT.set(CAR_BEAD_AMOUNT.default_value());
-        CAR_BEAD_FLOW.set(CAR_BEAD_FLOW.default_value());
+        CAR_BEAD_LIFE.set(CAR_BEAD_LIFE.default_value());
     }
 }
 
@@ -789,6 +863,17 @@ fn atmos(ui: &mut Ui, r: &mut crate::render::RemasterView, track_atmos: Option<(
                     ch = true;
                 }
             });
+            // #856: the colour of the sunlight (hue only, brightness kept)
+            ui.horizontal(|ui| {
+                ui.label("sun tint");
+                ch |= ui.color_edit_button_rgb(&mut shown.sun_tint).on_hover_text("the colour of the sunlight on cars, props, water, the beams and the world's sunlit surfaces: its hue only, the brightness is kept; white = the track's own").changed();
+                if ui.small_button("white").clicked() {
+                    shown.sun_tint = [1.0; 3];
+                    ch = true;
+                }
+            });
+            // #856: the sunlit world in the sun's hue instead of the 1998 bake's (shader `sun_hue_k`)
+            ch |= glass_ui::slider_row(ui, "sun colour on the world (0 = the bake's hue)", &mut shown.sun_hue, 0.0..=1.0);
             // #439 phase 2 (cumulus.rs): the march's own values are on the Constants page (Graphics/Sky)
             glass_ui::caption(ui, "clouds and wind");
             ch |= glass_ui::slider_row(ui, "cloud cover", &mut shown.cloud_cover, 0.0..=1.0);
@@ -800,6 +885,8 @@ fn atmos(ui: &mut Ui, r: &mut crate::render::RemasterView, track_atmos: Option<(
             // #439 phase 3: the thin high layer (its look and the shadow strengths are on the Constants page too)
             ch |= glass_ui::slider_row(ui, "cirrus cover", &mut shown.cirrus_cover, 0.0..=1.0);
             ch |= glass_ui::slider_row(ui, "cirrus height m", &mut shown.cirrus_height, 5000.0..=12000.0);
+            // #836: sunbeams through the cloud gaps (their march's own values are on the Constants page)
+            ch |= glass_ui::slider_row(ui, "god rays", &mut shown.god_rays, 0.0..=8.0);
             // #439 phase 4: the street lights' glow on the cloud bases (dark tracks)
             ch |= rgb(ui, "city glow on clouds", &mut shown.city_glow, 0.0..=2.0);
             // #630: the moon (shader `moon_disc`; its look's constants are on the Constants page)
@@ -1048,7 +1135,13 @@ pub fn section_counted(ui: &mut Ui, icon: &str, title: &str, count: Option<&str>
         ui.add_space(4.0);
         clicked = glass_ui::section_header(ui, icon, title, count, &mut open, reset);
         ctx.data_mut(|d| d.insert_temp(id, open));
-        if open || filtering {
+        if (open || filtering) && glass_ui::flat(&ctx) {
+            // the flat panel's body (`.pnl > .pc`): a little room under its header, rows 3 apart
+            egui::Frame::NONE.inner_margin(egui::Margin { left: 2, right: 2, top: 5, bottom: 3 }).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                body(ui);
+            });
+        } else if open || filtering {
             body(ui);
         }
     }

@@ -84,3 +84,23 @@ fn rt_surface(h: RtHit, dir: vec3<f32>) -> RtSurf {
 fn rt_debug(i: VsOut, mode: u32) -> vec3<f32> {
     return RT_NONE;
 }
+
+fn rt_sun_mask_debug(px: vec2<f32>, rel: vec3<f32>, dp_x: vec3<f32>, dp_y: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    return RT_NONE;
+}
+
+fn rt_sun_mask(px: vec2<f32>, rel: vec3<f32>, dp_x: vec3<f32>, dp_y: vec3<f32>, n: vec3<f32>) -> f32 {
+    return -1.0;
+}
+
+fn rt_sun_vis_debug(px: vec2<f32>, rel: vec3<f32>, dp_x: vec3<f32>, dp_y: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    return RT_NONE;
+}
+
+fn rt_glare_read(px: vec2<f32>, rel: vec3<f32>, dp_x: vec3<f32>, dp_y: vec3<f32>, n: vec3<f32>) -> GlareRead {
+    return GlareRead(vec3<f32>(0.0), vec3<f32>(0.0), true);
+}
+
+fn rt_emissive_read(px: vec2<f32>, rel: vec3<f32>, dp_x: vec3<f32>, dp_y: vec3<f32>, n: vec3<f32>) -> GlareRead {
+    return GlareRead(vec3<f32>(0.0), vec3<f32>(0.0), true);
+}

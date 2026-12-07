@@ -35,6 +35,7 @@ pub const MOON: &str = "\u{e11e}";
 pub const FOG: &str = "\u{e214}";
 pub const DROPLETS: &str = "\u{e0b5}";
 pub const CLOUD: &str = "\u{e088}";
+pub const CLOUD_RAIN: &str = "\u{e08e}";
 pub const BUILDING: &str = "\u{e290}";
 pub const SHADOW: &str = "\u{e1cb}";
 pub const ZAP: &str = "\u{e1b4}";
@@ -99,6 +100,7 @@ pub const DISC: &str = "\u{e0af}";
 pub const CHEVRON_DOWN: &str = "\u{e06d}";
 pub const BINOCULARS: &str = "\u{e621}";
 pub const CHEVRON_UP: &str = "\u{e070}";
+pub const CHEVRON_RIGHT: &str = "\u{e06f}";
 pub const MOUSE_POINTER: &str = "\u{e11f}";
 pub const EYE_OFF: &str = "\u{e0bb}";
 pub const UMBRELLA: &str = "\u{e199}";
@@ -108,6 +110,11 @@ pub const GEM: &str = "\u{e242}";
 pub const WARN: &str = "\u{e193}";
 /// motortex Draw mode (#524): pen-tool, square, pentagon
 pub const PEN_TOOL: &str = "\u{e131}";
+pub const SCISSORS: &str = "\u{e14e}";
+pub const LINK: &str = "\u{e102}";
+/// git-commit-horizontal: an edge with a point in its middle
+pub const SUBDIVIDE: &str = "\u{e0e3}";
+pub const MAGNET: &str = "\u{e2b5}";
 pub const SQUARE: &str = "\u{e167}";
 pub const PENTAGON: &str = "\u{e52b}";
 /// motortex night glow (#663): pipette, dices
@@ -117,3 +124,10 @@ pub const DICES: &str = "\u{e2c5}";
 pub const STREET_LAMP: &str = "\u{e2dc}";
 /// lucide `mountain-snow`: the World Editor's cliff tool (#725)
 pub const MOUNTAIN_SNOW: &str = "\u{e232}";
+// #820 motornetbot's window (codepoints of lucide.ttf)
+pub const BOT: &str = "\u{e1bb}";
+pub const USERS: &str = "\u{e1a4}";
+pub const SERVER: &str = "\u{e153}";
+pub const SEND: &str = "\u{e152}";
+pub const PLUS: &str = "\u{e13d}";
+pub const USER_PLUS: &str = "\u{e1a2}";

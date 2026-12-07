@@ -32,6 +32,8 @@
 //! #705: **Extra cars.** The patch 3.0 cars (11-14) are allowed by default. The owner switches them off at creation or in
 //! the lobby (`SetExtraCars`, everybody un-readies); a member in one of them, and a joiner who asks for one, is put in
 //! the lowest car everybody has (`stand_in`, `fit_car`), and `SetCar` for one is refused (`CarNotAllowed`).
+//! #787: `Room::cars` says which cars can be picked (allowed, and in every member's game); the games hide the rest, and a joiner
+//! whose car some member lacks gets the stand-in as well (`SetCar` for one is still refused, `CarMissing`).
 //!
 //! #638: **Weather.** The owner picks the races' weather at creation or in the lobby (`SetWeather`, everybody
 //! un-readies): Dry (the default), Light, Heavy or Random. The race's weather goes out with the grid in `StartLoading`
@@ -43,15 +45,25 @@
 //! both back with the token (`seat_of`, `rejoin`): `Resync` tells it the race as it stands, and states go to it again
 //! once it has loaded.
 //!
+//! #788: **Shader compiles.** A game that is about to build its shaders at the loading barrier says so (`Compiling`): the
+//! room flags it (`RoomPlayer::COMPILING`) until its `Loaded`, and the server lets it be silent up to the load timeout
+//! instead of the seat timeout (`compile_wait_ms`), since a game whose frame blocks sends nothing.
+//!
 //! #715: **Telemetry.** From the loading on, the states the session takes also go to a `telemetry::RaceWatch` (unless
 //! `telemetry` is off): its lines come into `log` as `race N: ...` while the race runs, and `end_race` adds the race's
 //! `race N telemetry: ...` line before the results.
+//!
+//! #835: **Upload.** With `upload` on (`Upload`, copied when the room is made) every race is recorded, not only a named one,
+//! and `end_race` leaves a `RaceReport` in `report`: every racer in finishing order with the game it raced with, and the
+//! recording. The server keeps the official rows (`upload`). A recording nobody asked for with `/record` stays private
+//! (`tape_public`): no `TapeReady`, no `last_tape`, no archive file.
 
 use std::sync::Arc;
 
 use crate::proto::*;
 use crate::tape::{TapeCar, TapeRec};
 use crate::telemetry::RaceWatch;
+use crate::upload;
 use crate::wire::{clean, Rng};
 
 /// Race recording on this server (#412).
@@ -103,6 +115,57 @@ pub(crate) const FINISH_SLACK_MS: u64 = 2000;
 /// What the session wants sent.
 pub type Out = Vec<(PlayerId, ServerMsg)>;
 
+/// #816: a race's finishers as the session saw them (`Session::results`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RaceResult {
+    pub track: u8,
+    pub laps: u8,
+    /// raced in the rain (light or heavy)
+    pub wet: bool,
+    pub finishers: Vec<Finisher>,
+}
+
+/// #835: a race as the report needs it (`Session::report`): everybody who raced, in finishing order, and the recording.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RaceReport {
+    pub track: u8,
+    pub laps: u8,
+    pub wet: bool,
+    /// server time of GO (`Session::go_ms`), ms
+    pub go_ms: u64,
+    pub rows: Vec<ReportRow>,
+    /// the encoded `tape::Tape`, if the race was recorded and had a state
+    pub tape: Option<Arc<[u8]>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReportRow {
+    pub player: PlayerId,
+    pub name: String,
+    pub car: u8,
+    pub colour: [u8; 3],
+    pub status: upload::Status,
+    /// 0 unless finished
+    pub race_ms: u32,
+    pub best_lap_ms: u32,
+    /// the race time at which the best lap began
+    pub best_lap_start_ms: u32,
+    /// the game it raced with (kept in the racer, so a player who left still has it)
+    pub fp: Fingerprint,
+    pub profile: Option<Profile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Finisher {
+    pub player: PlayerId,
+    pub name: String,
+    pub car: u8,
+    pub race_ms: u32,
+    pub lap_ms: u32,
+    /// the game it raced with (`Member::fp`; the default, never official, for a player no longer in the room)
+    pub fp: Fingerprint,
+}
+
 /// A player in the room.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Member {
@@ -124,15 +187,22 @@ pub struct Member {
     pub token: u64,
     /// the weekly challenge's reputation tier (#578, `RoomPlayer::tier`), as it was when the player came in
     pub tier: u8,
+    /// #835: what the game said about its player (`ClientMsg::Profile`); none from a bot or a test client
+    pub profile: Option<Profile>,
 }
 
 impl Member {
     pub fn new(id: PlayerId, name: &str, colour: [u8; 3], car: u8) -> Member {
-        Member { id, name: name.to_owned(), colour, car, ready: false, ping: 0, slot: None, fp: Fingerprint::default(), away: false, horn: String::new(), token: 0, tier: 0 }
+        Member { id, name: name.to_owned(), colour, car, ready: false, ping: 0, slot: None, fp: Fingerprint::default(), away: false, horn: String::new(), token: 0, tier: 0, profile: None }
     }
 
     pub fn with_fp(mut self, fp: Fingerprint) -> Member {
         self.fp = fp;
+        self
+    }
+
+    pub fn with_profile(mut self, profile: Option<Profile>) -> Member {
+        self.profile = profile;
         self
     }
 
@@ -161,12 +231,20 @@ pub struct Racer {
     pub car: u8,
     /// the game has loaded the race (after a rejoin: loaded it again)
     pub loaded: bool,
+    /// #788: since when the game says it builds its shaders at the loading barrier (`Compiling`, until its `Loaded`)
+    pub compiling_since: Option<u64>,
     /// still in the session and in the race
     pub here: bool,
     /// laps completed, by the `Lap` messages
     pub laps: u8,
     pub best_lap_ms: u32,
+    /// #835: the race time at which the best lap began
+    pub best_lap_start_ms: u32,
     last_lap_ms: u32,
+    /// #835: the game it raced with
+    pub fp: Fingerprint,
+    /// #835: its player's profile, as the last one before the race ended (a player who left keeps it)
+    pub profile: Option<Profile>,
     pub finished_ms: Option<u32>,
     state: Option<[u8; STATE_BYTES]>,
     clock_ms: f64,
@@ -224,6 +302,14 @@ pub struct Session {
     pub last_tape: Option<(u32, Arc<[u8]>)>,
     /// a recording that has just finished, for the server's race archive (#563): race number, name, the tape
     pub finished: Option<(u32, String, Arc<[u8]>)>,
+    /// #816: the last race's finishers, for the server's records (`records`), until it takes them
+    pub results: Option<RaceResult>,
+    /// #835: every race is recorded and reported (`Upload`); copied from the server's settings when the room is made
+    pub upload: bool,
+    /// #835: the last race's report for the upload (`upload`), until the server takes it
+    pub report: Option<RaceReport>,
+    /// the running race's recording goes to the room and the archive (`/record`), not only to the upload
+    tape_public: bool,
     /// the races are watched for suspicious car states (#715, `Telemetry`); copied from the server's settings when the
     /// room is made
     pub telemetry: bool,
@@ -270,6 +356,10 @@ impl Session {
             tape_rec: None,
             last_tape: None,
             finished: None,
+            results: None,
+            upload: false,
+            report: None,
+            tape_public: false,
             telemetry: true,
             watch: None,
         };
@@ -303,6 +393,7 @@ impl Session {
             start_at: self.start_at,
             strict: self.strict,
             extra_cars: self.extra_cars,
+            cars: (1..=CAR_MAX).filter(|&c| self.pickable(c)).fold(0, |m, c| m | 1 << (c - 1)),
             weather: self.weather,
             players: self.members.iter().map(|m| RoomPlayer { id: m.id, name: m.name.clone(), car: m.car, colour: m.colour, ready: m.ready, racing: m.slot.is_some(), ping: m.ping, flags: self.flags(m), horn: m.horn.clone(), tier: m.tier }).collect(),
             record: self.record.clone(),
@@ -312,8 +403,13 @@ impl Session {
     fn flags(&self, m: &Member) -> u8 {
         let mut flags = if m.away { RoomPlayer::AWAY } else { 0 };
         // the loading barrier: who has loaded (#552)
-        if self.phase == Phase::Loading && m.slot.and_then(|s| self.racers.get(usize::from(s))).is_some_and(|r| r.loaded) {
+        let racer = m.slot.and_then(|s| self.racers.get(usize::from(s))).filter(|_| self.phase == Phase::Loading);
+        if racer.is_some_and(|r| r.loaded) {
             flags |= RoomPlayer::LOADED;
+        }
+        // #788: and who builds its shaders meanwhile
+        if racer.is_some_and(|r| r.compiling_since.is_some() && !r.loaded) {
+            flags |= RoomPlayer::COMPILING;
         }
         // a game that reported nothing cannot be compared
         if m.fp.reported() && self.fp_ref.reported() {
@@ -356,15 +452,20 @@ impl Session {
         self.extra_cars || !is_extra_car(car)
     }
 
+    /// Car `car` may be picked here: the session allows it and every member's game has it (#787, `Room::cars`).
+    pub fn pickable(&self, car: u8) -> bool {
+        self.allows(car) && self.members.iter().all(|m| m.fp.has_car(car))
+    }
+
     /// The car a player gets who may not have the one it asked for: the lowest allowed car that its game and every
     /// member's game have (#705); car 1 if there is none.
     pub fn stand_in(&self, m: &Member) -> u8 {
         (1..=CAR_MAX).find(|&c| self.allows(c) && m.fp.has_car(c) && self.members.iter().all(|o| o.id == m.id || o.fp.has_car(c))).unwrap_or(1)
     }
 
-    /// `m` with a car this session does not allow swapped for its `stand_in` (#705).
+    /// `m` with a car this session does not allow, or that some game in it lacks, swapped for its `stand_in` (#705, #787).
     pub fn fit_car(&self, mut m: Member) -> Member {
-        if !self.allows(m.car) {
+        if !self.pickable(m.car) || !m.fp.has_car(m.car) {
             m.car = self.stand_in(&m);
         }
         m
@@ -393,6 +494,13 @@ impl Session {
         self.phase.in_race() && self.members.iter().find(|m| m.id == player).and_then(|m| m.slot).and_then(|s| self.racers.get(usize::from(s))).is_some_and(|r| r.here && r.player == player && r.finished_ms.is_none())
     }
 
+    /// #788: `player` is a racer at the loading barrier whose game said it builds its shaders and has not loaded yet: the
+    /// server lets it be silent up to this session's load timeout, which this gives.
+    pub fn compile_wait_ms(&self, player: PlayerId) -> Option<u64> {
+        let waits = self.phase == Phase::Loading && self.racers.iter().any(|r| r.player == player && r.here && !r.loaded && r.compiling_since.is_some());
+        waits.then_some(self.timing.load_timeout_ms)
+    }
+
     /// #554: the member whose seat token this is.
     pub fn seat_of(&self, token: u64) -> Option<PlayerId> {
         self.members.iter().find(|m| token != 0 && m.token == token).map(|m| m.id)
@@ -410,7 +518,7 @@ impl Session {
         }
         let m = &mut self.members[mi];
         (m.token, m.fp, m.away) = (token, fp, false);
-        self.racers[slot].loaded = false;
+        (self.racers[slot].loaded, self.racers[slot].compiling_since) = (false, None);
         self.dirty = true;
         out.push((player, ServerMsg::Seat { token }));
         self.flush_room(now, out);
@@ -465,6 +573,17 @@ impl Session {
     }
 
     /// The player's ping changed (the room goes out at the next tick that may send it).
+    /// #835: a `Profile` from `player`: the member keeps it for the next race, and the racer of the race that runs
+    /// takes it too (the controller changes while driving; the report names the one it finished with).
+    pub fn set_profile(&mut self, player: PlayerId, profile: Profile) {
+        if let Some(r) = self.racers.iter_mut().find(|r| r.player == player) {
+            r.profile = Some(profile.clone());
+        }
+        if let Some(m) = self.members.iter_mut().find(|m| m.id == player) {
+            m.profile = Some(profile);
+        }
+    }
+
     pub fn set_ping(&mut self, player: PlayerId, ping: u16) {
         if let Some(m) = self.members.iter_mut().find(|m| m.id == player) {
             self.ping_dirty |= m.ping != ping;
@@ -596,9 +715,23 @@ impl Session {
                     out.extend(self.members.iter().map(|m| (m.id, ServerMsg::Chat { from: Some(from), text: text.clone() })));
                 }
             }
+            // #788: shown in the room, and the server's silence limit is the load timeout from here on (`compile_wait_ms`)
+            ClientMsg::Compiling => {
+                if let (Phase::Loading, Some(s)) = (self.phase, slot) {
+                    let r = &mut self.racers[s];
+                    if !r.loaded && r.compiling_since.is_none() {
+                        r.compiling_since = Some(now);
+                        self.dirty = true;
+                        self.log.push(format!("{} builds its shaders: it may go quiet, the loading barrier waits up to {} s for it", r.name, self.timing.load_timeout_ms / 1000));
+                    }
+                }
+            }
             ClientMsg::Loaded => match (self.phase, slot) {
                 (Phase::Loading, Some(s)) => {
                     self.racers[s].loaded = true;
+                    if let Some(t) = self.racers[s].compiling_since {
+                        self.log.push(format!("{} loaded after {:.1} s of shader building", self.racers[s].name, now.saturating_sub(t) as f64 / 1000.0));
+                    }
                     // the room shows who has loaded (#552)
                     self.dirty = true;
                     self.after_racer_change(now, out);
@@ -774,7 +907,7 @@ impl Session {
         for (slot, &mi) in order.iter().enumerate() {
             let m = &mut self.members[mi];
             m.slot = Some(slot as u8);
-            self.racers.push(Racer { player: m.id, name: m.name.clone(), colour: m.colour, car: m.car, loaded: false, here: true, laps: 0, best_lap_ms: 0, last_lap_ms: 0, finished_ms: None, state: None, clock_ms: 0.0, seq: 0, lap: 0, keys: 0, sent: [0; MAX_PLAYERS] });
+            self.racers.push(Racer { player: m.id, name: m.name.clone(), colour: m.colour, car: m.car, loaded: false, compiling_since: None, here: true, laps: 0, best_lap_ms: 0, best_lap_start_ms: 0, last_lap_ms: 0, fp: m.fp, profile: m.profile.clone(), finished_ms: None, state: None, clock_ms: 0.0, seq: 0, lap: 0, keys: 0, sent: [0; MAX_PLAYERS] });
         }
         (self.phase, self.phase_since, self.start_at, self.finish_by, self.dirty) = (Phase::Loading, now, None, None, true);
         self.started += 1;
@@ -785,11 +918,17 @@ impl Session {
         if self.weather == WeatherPick::Random {
             self.tell(&format!("RANDOM WEATHER: {}", self.race_weather.caps()), out);
         }
-        self.tape_rec = self.record.as_ref().filter(|_| self.rec_cfg.on).map(|name| {
+        // #835: with the upload on every race is recorded; only a named one (`/record`) is shared
+        self.tape_public = self.record.is_some() && self.rec_cfg.on;
+        self.tape_rec = (self.tape_public || self.upload).then_some(self.record.as_deref().unwrap_or("")).map(|name| {
             let cars = order.iter().map(|&mi| &self.members[mi]).map(|m| TapeCar { player: m.id, name: m.name.clone(), colour: m.colour, car: m.car, states: Vec::new() }).collect();
             TapeRec::new(self.started, self.track, self.laps, self.race_weather, name, cars, self.rec_cfg.max_bytes)
         });
-        self.log.push(format!("race {}: track {}, {} laps, weather {}, {} cars; loading{}", self.started, self.track, self.laps, self.race_weather.name(), self.racers.len(), if self.tape_rec.is_some() { ", recorded" } else { "" }));
+        self.log.push(format!("race {}: track {}, {} laps, weather {}, {} cars; loading{}", self.started, self.track, self.laps, self.race_weather.name(), self.racers.len(), match (self.tape_rec.is_some(), self.tape_public) {
+            (true, true) => ", recorded",
+            (true, false) => ", recorded for the upload",
+            _ => "",
+        }));
         self.watch = self.telemetry.then(|| RaceWatch::new(&self.racers.iter().map(|r| r.name.clone()).collect::<Vec<_>>()));
     }
 
@@ -897,14 +1036,42 @@ impl Session {
             self.log.push(format!("race {} telemetry: {summary}", self.started));
         }
         self.log.push(format!("race {} results: {}", self.started, order.join(", ")));
+        // #816: the finishers with the game each raced with, for the records; whether a time counts is the server's call
+        let finishers = rows
+            .iter()
+            .filter(|r| r.outcome == Outcome::Finished && r.ms > 0 && r.best_lap_ms > 0)
+            .map(|r| Finisher { player: r.player, name: r.name.clone(), car: r.car, race_ms: r.ms, lap_ms: r.best_lap_ms, fp: self.members.iter().find(|m| m.id == r.player).map(|m| m.fp).unwrap_or_default() })
+            .collect();
+        self.results = Some(RaceResult { track: self.track, laps: self.laps, wet: self.race_weather != Weather::Dry, finishers });
+        // #835: rows in the order of the results
+        let report_rows = self.upload.then(|| {
+            rows.iter()
+                .map(|row| {
+                    let r = &self.racers[usize::from(row.slot)];
+                    let status = match row.outcome {
+                        Outcome::Finished => upload::Status::Finished,
+                        Outcome::Running => upload::Status::Dnf,
+                        Outcome::Left => upload::Status::Left,
+                    };
+                    ReportRow { player: r.player, name: r.name.clone(), car: r.car, colour: r.colour, status, race_ms: row.ms, best_lap_ms: r.best_lap_ms, best_lap_start_ms: r.best_lap_start_ms, fp: r.fp, profile: r.profile.clone() }
+                })
+                .collect::<Vec<_>>()
+        });
         self.to_racers(ServerMsg::Results(rows), out);
         // the recording: the session keeps it until the next recorded race ends; a race without a state has none
+        let mut shared_tape = None;
         if let Some(tape) = self.tape_rec.take().map(TapeRec::finish).filter(|t| t.cars.iter().any(|c| !c.states.is_empty())) {
             let bytes: Arc<[u8]> = tape.encode().into();
-            self.log.push(format!("race {} recorded: {} KB", tape.race, bytes.len().div_ceil(1024)));
-            self.to_racers(ServerMsg::TapeReady { id: tape.race, bytes: bytes.len() as u32 }, out);
-            self.finished = Some((tape.race, tape.name.clone(), bytes.clone()));
-            self.last_tape = Some((tape.race, bytes));
+            self.log.push(format!("race {} recorded: {} KB{}", tape.race, bytes.len().div_ceil(1024), if self.tape_public { "" } else { " (for the upload)" }));
+            if self.tape_public {
+                self.to_racers(ServerMsg::TapeReady { id: tape.race, bytes: bytes.len() as u32 }, out);
+                self.finished = Some((tape.race, tape.name.clone(), bytes.clone()));
+                self.last_tape = Some((tape.race, bytes.clone()));
+            }
+            shared_tape = Some(bytes);
+        }
+        if let Some(rows) = report_rows {
+            self.report = Some(RaceReport { track: self.track, laps: self.laps, wet: self.race_weather != Weather::Dry, go_ms: self.go_ms, rows, tape: shared_tape });
         }
         self.racers.clear();
         for m in &mut self.members {
@@ -919,7 +1086,8 @@ impl Racer {
     fn lap_done(&mut self, lap: u8, ms: u32) {
         let t = ms.saturating_sub(self.last_lap_ms);
         if self.best_lap_ms == 0 || t < self.best_lap_ms {
-            self.best_lap_ms = t;
+            // #835: the lap began where the last one ended
+            (self.best_lap_ms, self.best_lap_start_ms) = (t, self.last_lap_ms);
         }
         (self.laps, self.last_lap_ms) = (lap, ms);
     }
@@ -1071,6 +1239,33 @@ mod tests {
         assert!(msg(&mut s, 77, ClientMsg::SetReady(true), 100).is_empty());
         let e = s.entry();
         assert_eq!((e.id, e.players, e.max_players, e.locked, e.phase), (9, 2, 8, false, Phase::Lobby));
+    }
+
+    /// #788: `Compiling` flags the racer in the room until its `Loaded`, and lengthens its silence limit to the load timeout
+    /// only then; outside the loading barrier it does nothing.
+    #[test]
+    fn a_compiling_racer_is_flagged_until_it_has_loaded() {
+        let mut s = session(2, 2);
+        assert!(msg(&mut s, 1, ClientMsg::Compiling, 0).is_empty());
+        for id in 1..=2 {
+            msg(&mut s, id, ClientMsg::SetReady(true), 0);
+        }
+        tick(&mut s, 5000);
+        let flags = |out: &Out| match out.iter().find(|(p, _)| *p == 1).map(|(_, m)| m) {
+            Some(ServerMsg::Room(r)) => r.players.iter().map(|p| (p.compiling(), p.loaded())).collect::<Vec<_>>(),
+            _ => panic!("no room"),
+        };
+        assert_eq!(s.compile_wait_ms(2), None);
+        assert_eq!(flags(&msg(&mut s, 2, ClientMsg::Compiling, 5100)), [(false, false), (true, false)]);
+        assert_eq!((s.compile_wait_ms(1), s.compile_wait_ms(2)), (None, Some(60_000)));
+        // a repeat changes nothing
+        assert!(msg(&mut s, 2, ClientMsg::Compiling, 5200).is_empty());
+        assert_eq!(flags(&msg(&mut s, 1, ClientMsg::Loaded, 6000)), [(false, true), (true, false)]);
+        assert_eq!(s.phase, Phase::Loading);
+        let out = msg(&mut s, 2, ClientMsg::Loaded, 50_000);
+        assert_eq!((s.phase, s.compile_wait_ms(2)), (Phase::Countdown, None));
+        assert!(out.iter().all(|(_, m)| !matches!(m, ServerMsg::Room(r) if r.players.iter().any(|p| p.compiling()))));
+        assert!(s.log.iter().any(|l| l == "P2 loaded after 44.9 s of shader building"), "{:?}", s.log);
     }
 
     #[test]
@@ -1421,8 +1616,13 @@ mod tests {
         s.join(plain.clone(), 0, &mut Out::new());
         assert_eq!(to(&msg(&mut s, 2, ClientMsg::SetCar(12), 0), 2), [ServerMsg::Refuse(Reason::CarMissing)]);
         assert_eq!(to(&msg(&mut s, 7, ClientMsg::SetCar(12), 0), 7), [ServerMsg::Refuse(Reason::CarMissing)]);
+        // #787: the room says so, and a joiner who asks for one gets the stand-in
+        let room = s.room();
+        assert!((1..=10).all(|c| room.can_pick(c)) && (11..=14).all(|c| !room.can_pick(c)) && !room.can_pick(0) && !room.can_pick(15));
+        assert_eq!(s.fit_car(Member { car: 12, ..Member::new(8, "P8", [0; 3], 12).with_fp(fp(1, 7, 9, true)) }).car, 1);
         assert!(to(&msg(&mut s, 2, ClientMsg::SetCar(10), 0), 2).is_empty());
         s.leave(7, 0, &mut Out::new());
+        assert!(s.room().can_pick(12) && s.room().cars == ALL_CARS);
         assert!(to(&msg(&mut s, 2, ClientMsg::SetCar(12), 0), 2).is_empty());
         assert_eq!(s.refuses(&plain), Some(Reason::CarMissing));
         assert_eq!(s.refuses(&Member { car: 12, ..plain.clone() }), Some(Reason::CarMissing), "its own pick, too");
@@ -1557,6 +1757,93 @@ mod tests {
         assert!(s.last_tape.is_none());
     }
 
+    /// #835: with the upload on every race is recorded and reported, in the order of the results, each row with its
+    /// game and the best lap's start; the recording stays the server's (nothing for the room, the archive or a
+    /// download); with it off there is no report.
+    #[test]
+    fn an_upload_race_is_reported_and_its_recording_stays_private() {
+        use crate::tape::Tape;
+        let fp = |n: u32| Fingerprint { tune: n, ..Fingerprint::default() };
+        let race = |upload: bool| {
+            let mut s = session(3, 2);
+            s.upload = upload;
+            for (i, m) in s.members.iter_mut().enumerate() {
+                m.fp = fp(i as u32 + 1);
+            }
+            let go = to_the_race(&mut s, 0);
+            for clock in (0..9000).step_by(34) {
+                for id in 1..=3 {
+                    msg(&mut s, id, ClientMsg::State(state(f64::from(clock), 0, 0)), go + u64::from(clock as u32));
+                }
+            }
+            msg(&mut s, 1, ClientMsg::Lap { lap: 1, ms: 3000 }, go + 3000);
+            msg(&mut s, 2, ClientMsg::Lap { lap: 1, ms: 4000 }, go + 4000);
+            msg(&mut s, 1, ClientMsg::Lap { lap: 2, ms: 5500 }, go + 5500);
+            msg(&mut s, 1, ClientMsg::Finished { ms: 9000 }, go + 9000);
+            // 3 never reported a lap: its finish makes them all one (a best lap from the start)
+            msg(&mut s, 3, ClientMsg::Finished { ms: 9500 }, go + 9500);
+            let mut out = Out::new();
+            s.leave(2, go + 9600, &mut out);
+            (s, out)
+        };
+        let (s, out) = race(true);
+        assert_eq!(s.phase, Phase::Lobby);
+        let report = s.report.as_ref().expect("a report");
+        assert_eq!((report.track, report.laps, report.wet, report.go_ms), (2, 3, false, 19_000));
+        let got: Vec<_> = report.rows.iter().map(|r| (r.player, r.status, r.race_ms, r.best_lap_ms, r.best_lap_start_ms, r.fp.tune)).collect();
+        assert_eq!(
+            got,
+            [(1, upload::Status::Finished, 9000, 2500, 3000, 1), (3, upload::Status::Finished, 9500, 9500, 0, 3), (2, upload::Status::Left, 0, 4000, 0, 2)],
+            "a player who left keeps the game it raced with"
+        );
+        // the recording is in the report and in nothing else
+        let t = Tape::decode(report.tape.as_ref().expect("a recording")).unwrap();
+        assert_eq!((t.race, t.name.as_str(), t.cars.len()), (1, "", 3));
+        assert!(s.last_tape.is_none() && s.finished.is_none() && s.room().record.is_none());
+        assert!(!out.iter().any(|(_, m)| matches!(m, ServerMsg::TapeReady { .. })));
+        assert!(s.log.iter().any(|l| l.contains("loading, recorded for the upload")) && s.log.iter().any(|l| l.starts_with("race 1 recorded: ") && l.ends_with("(for the upload)")), "{:?}", s.log);
+        // off: no report, no recording
+        let (s, _) = race(false);
+        assert!(s.report.is_none() && s.last_tape.is_none());
+        // a named recording (`/record`) is shared as before and also in the report
+        let mut s = session(2, 2);
+        s.upload = true;
+        msg(&mut s, 1, ClientMsg::SetRecord(Some("night".into())), 0);
+        let go = to_the_race(&mut s, 1000);
+        let out = drive_and_finish(&mut s, go, 0.0, 3000.0);
+        assert!(out.iter().any(|(_, m)| matches!(m, ServerMsg::TapeReady { .. })) && s.last_tape.is_some() && s.finished.is_some());
+        assert_eq!(s.report.as_ref().and_then(|r| r.tape.clone()).map(|t| t.len()), s.last_tape.as_ref().map(|t| t.1.len()));
+    }
+
+    /// #835 phase 2: a player's profile reaches its report row: the one it had at loading, replaced by a newer one sent
+    /// during the race (the controller), kept when the player leaves; a player that sent none has none.
+    #[test]
+    fn a_profile_reaches_the_report_rows() {
+        let profile = |controller, manual| Profile { team: "ABC".into(), manual, controller, paint: [[1, 2, 3], [4, 5, 6], [7, 8, 9]] };
+        let mut s = session(3, 2);
+        s.upload = true;
+        // 1 had said it in the lobby, 2 says it late, 3 never
+        s.set_profile(1, profile(Controller::Keyboard, false));
+        let go = to_the_race(&mut s, 0);
+        assert_eq!(s.racers.iter().find(|r| r.player == 1).and_then(|r| r.profile.clone()), Some(profile(Controller::Keyboard, false)));
+        s.set_profile(1, profile(Controller::Pad, false));
+        s.set_profile(2, profile(Controller::Wheel, true));
+        for clock in (0..4000).step_by(34) {
+            for id in 1..=3 {
+                msg(&mut s, id, ClientMsg::State(state(f64::from(clock), 0, 0)), go + u64::from(clock as u32));
+            }
+        }
+        msg(&mut s, 1, ClientMsg::Finished { ms: 3000 }, go + 3000);
+        let mut out = Out::new();
+        s.leave(2, go + 3100, &mut out);
+        msg(&mut s, 3, ClientMsg::Finished { ms: 3500 }, go + 3500);
+        let report = s.report.as_ref().expect("a report");
+        let got: Vec<_> = report.rows.iter().map(|r| (r.player, r.profile.clone())).collect();
+        assert_eq!(got, [(1, Some(profile(Controller::Pad, false))), (3, None), (2, Some(profile(Controller::Wheel, true)))]);
+        // the member keeps it for the next race
+        assert_eq!(s.members.iter().find(|m| m.id == 1).and_then(|m| m.profile.clone()), Some(profile(Controller::Pad, false)));
+    }
+
     #[test]
     fn a_recording_stops_at_its_size_and_the_race_goes_on() {
         let mut s = session(2, 2);
@@ -1591,6 +1878,7 @@ mod tests {
         assert!(s.extra_cars);
         let out = msg(&mut s, 1, ClientMsg::SetExtraCars(false), 0);
         assert!(!s.extra_cars && !s.room().extra_cars);
+        assert!(s.room().can_pick(10) && !s.room().can_pick(11) && !s.room().can_pick(14), "#787: the mask follows the switch");
         assert_eq!((car(&s, 1), car(&s, 2), car(&s, 3)), (1, 2, 1));
         assert!(s.members.iter().all(|m| !m.ready) && s.start_at.is_none());
         assert!(!out.iter().any(|(_, m)| matches!(m, ServerMsg::Chat { .. })), "{out:?}");

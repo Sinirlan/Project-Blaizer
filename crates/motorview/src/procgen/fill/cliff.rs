@@ -16,7 +16,7 @@
 //! `Scene::cliff_layer`) every vertex carries the tag `CLIFF_ENV` + its share of gravel, and the shader mixes the rock
 //! and the scree's gravel by it. On a track texture the cliff has no tag and is drawn as any fill piece.
 
-use super::{CliffLook, Mesher, Rng, Uv, CLIFF_ENV, CLIFF_TALUS_MAX, COLOUR_MAX};
+use super::{CliffLook, Mesher, Rng, ScreeMark, Uv, CLIFF_ENV, CLIFF_TALUS_MAX, COLOUR_MAX};
 use crate::lightsplit::CopyLight;
 use crate::scene::Vertex;
 use glam::{Quat, Vec3};
@@ -116,7 +116,8 @@ fn luma(c: [f32; 4]) -> f32 {
 
 impl Mesher<'_> {
     /// REMASTER cliff (#725): see the module notes. `points` / `height` / `base` as `Shape::Cliff`; `layer` the rock,
-    /// `top` the plateau's layer, `s` the UV scale (m per tile). Leaves the wall-top height at each point in `crest`.
+    /// `top` the plateau's layer, `s` the UV scale (m per tile). Leaves the wall-top height at each point in `crest` and
+    /// its scree mark in `scree` (#726).
     pub(super) fn cliff(&mut self, points: &[([f32; 2], Option<f32>)], height: f32, base: f32, look: &CliffLook, (layer, top): (f32, f32), s: f32) {
         // the control points in view space, at their wall-top height
         let ctrl: Vec<Vec3> = points.iter().map(|&([x, z], y)| Vec3::new(x, y.unwrap_or_else(|| self.w.ground(x, -z) + height), -z)).collect();
@@ -294,6 +295,16 @@ impl Mesher<'_> {
             }
             grid.push(col);
         }
+        // the editor's scree handles (#726): per point, wall row 0 of its column; the wall height before the end taper
+        // [design choice: a handle at a tapered end keeps the full travel, like the crest handle above it]
+        self.scree = (0..ctrl.len())
+            .map(|i| {
+                let off = |j: &usize| (curve[*j].1 - i as f32).abs();
+                let j = (0..n).min_by(|a, b| off(a).total_cmp(&off(b))).unwrap_or(0);
+                let (top, foot) = (grid[j][n_scree].pos, smooth[j][0]);
+                ScreeMark { top: [top.x, top.y, -top.z], foot, wall: (ctrl[i].y - foot).max(2.0) }
+            })
+            .collect();
 
         // smooth normals from the grid, facing each vertex's side
         let normal = |j: usize, k: usize| {

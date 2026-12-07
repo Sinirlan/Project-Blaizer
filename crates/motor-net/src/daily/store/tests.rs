@@ -218,6 +218,12 @@ fn reference_files_round_trip_and_are_strict() {
     other.cars[6] = 1;
     assert!(!r.official(&other, 3, 7) && r.official(&other, 3, 1));
     assert!(!r.official(&Fingerprint { tune: 1, ..fp }, 3, 7));
+    // #838: how many of the pinned files a game lacks or has different (a file never pinned is not counted)
+    assert_eq!((r.differing(&fp), r.differing(&other), Reference::default().differing(&other)), ((0, 0), (0, 1), (0, 0)));
+    other.tracks[2] = 9;
+    assert_eq!(r.differing(&other), (1, 1));
+    other.cars[6] = 0;
+    assert_eq!(r.differing(&other), (1, 1), "a pinned car the game lacks differs");
     assert!(Reference::default().official(&Fingerprint { tune: DEFAULT_TUNE, ..Fingerprint::default() }, 1, 1), "nothing pinned: the tuning decides");
     for (bad, why) in [
         ("Track 9 00000001", "line 1: \"9\""),

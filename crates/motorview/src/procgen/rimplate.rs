@@ -541,7 +541,7 @@ mod tests {
 
     fn build(p: &WindowPlate) -> Vec<Vertex> {
         let style = RimStyle { groups: Vec::new(), windows: vec![p.clone()], ..Default::default() };
-        let look = RimLook { spokes: style.spokes, phase: PHASE, metal: [0.8; 3], backing: [[0.1; 3]; BACKING_RINGS] };
+        let look = RimLook { spokes: style.spokes, phase: PHASE, metal: [0.8; 3], backing: [[0.1; 3]; BACKING_RINGS], floor: [[0.1; 3]; BACKING_RINGS] };
         let face = WheelFace { layer: 0.0, fit: [[1.0, 0.0, 0.5], [0.0, 1.0, 0.5]], colour: [0.4; 4], lip: [0.3; 4] };
         wheel(&WheelSpec { radius: R, half_width: HW, side: 1.0, face: Some(face), rim: Some(Rim { style, look }), scale: [1.0; 3], tyre: None })
     }

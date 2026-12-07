@@ -20,8 +20,8 @@
 //! `--verbose` is `--log-level verbose`.
 //!
 //! The log goes to stderr and, with `LogFiles` (on), into a file per UTC day beside the settings file, zipped after
-//! midnight (`motor_net::logfile`, #715). Commands on stdin: status, kick ID, close ID, ban IP, unban IP, say TEXT, motd [TEXT], quit.
-//! With `WebPort` set, the status and the same commands are also a web interface (`motor_net::web`, #414), for the
+//! midnight (`motor_net::logfile`, #715). Commands on stdin: status, kick ID, close ID, ban IP, unban IP, say TEXT, motd [TEXT], daily ..., records strike NAME, help, quit.
+//! With `WebPort` set, the status and the same commands (all but `quit`: the page's Console, #817) are also a web interface (`motor_net::web`, #414), for the
 //! owner's `WebToken` and for the accounts of `WebUsers` by their roles (#566).
 //! Without a console (a service) it runs until it is stopped. Ctrl-C, SIGTERM, SIGHUP and closing the console
 //! window stop it too, after the players have been told that the server is closing.
@@ -35,15 +35,15 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 
-use motor_net::{archive, bans, daily, users};
+use motor_net::{archive, bans, daily, records, users};
 use motor_net::logfile::{self, LogFiles};
 use motor_net::config::{self, LogLevel, Settings};
 use motor_net::proto::PROTO;
 use motor_net::server::{spawn, Admin, LogLine, ServerHandle};
 use motor_net::web::{SettingsFile, WebConfig};
 
-const USAGE: &str = "usage: motorhead-server [--config FILE] [--port N] [--bind IP] [--name TEXT] [--motd TEXT] [--max-sessions N]\n                        [--max-clients N] [--max-per-address N] [--ban-file FILE] [--log-level quiet|normal|verbose]\n                        [--log-stats S] [--log-files on|off] [--log-dir DIR] [--log-keep DAYS] [--seat-timeout S] [--rejoin-timeout S] [--ready-delay S] [--load-timeout S] [--start-lead S] [--finish-timeout S]\n                        [--min-lap S] [--web-port N] [--web-bind IP] [--web-token TEXT] [--web-users FILE] [--web-proxy IP] [--web-hosts NAMES]\n                        [--record on|off] [--record-max-mb N] [--record-dir DIR] [--record-keep N] [--tape-rate KB]\n                        [--daily on|off] [--daily-dir DIR] [--daily-tracks N,..] [--daily-cars N,..] [--daily-rain PCT] [--daily-attempts N] [--daily-bank N]\n                        [--daily-blind on|off] [--daily-tape-mb N] [--daily-max N] [--daily-grace MIN] [--verbose] [--version]";
-const COMMANDS: &str = "commands: status | kick ID | close ID | ban IP | unban IP | say TEXT | motd [TEXT] | daily [strike NAME | replay NAME | reroll | pin ID | release NAME] | quit   (ids as status shows them)";
+const USAGE: &str = "usage: motorhead-server [--config FILE] [--port N] [--bind IP] [--name TEXT] [--motd TEXT] [--max-sessions N]\n                        [--max-clients N] [--max-per-address N] [--ban-file FILE] [--log-level quiet|normal|verbose]\n                        [--log-stats S] [--log-files on|off] [--log-dir DIR] [--log-keep DAYS] [--seat-timeout S] [--rejoin-timeout S] [--ready-delay S] [--load-timeout S] [--start-lead S] [--finish-timeout S]\n                        [--min-lap S] [--web-port N] [--web-bind IP] [--web-token TEXT] [--web-users FILE] [--web-proxy IP] [--web-hosts NAMES]\n                        [--record on|off] [--record-max-mb N] [--record-dir DIR] [--record-keep N] [--tape-rate KB]\n                        [--daily on|off] [--daily-dir DIR] [--daily-tracks N,..] [--daily-cars N,..] [--daily-rain PCT] [--daily-attempts N] [--daily-bank N]\n                        [--daily-blind on|off] [--daily-tape-mb N] [--daily-max N] [--daily-grace MIN]\n                        [--records on|off] [--records-dir DIR] [--records-top N] [--verbose] [--version]";
+const COMMANDS: &str = "commands: status | kick ID | close ID | ban IP | unban IP | say TEXT | motd [TEXT] | daily [strike NAME | replay NAME | reroll | pin ID | unpin | release NAME] | records strike NAME | quit   (ids as status shows them)";
 
 /// A mistake in what the program was told: said, with the usage, and no start (exit 2).
 fn fail(text: &str) -> ! {
@@ -232,10 +232,26 @@ fn main() {
     if let Some(dir) = &weekly {
         settings.server.daily_files = daily::store::open(dir).unwrap_or_else(|e| die(1, &format!("cannot use the weekly challenge's folder: {e}")));
     }
+    // the feed (#784): its folder and file are made now, and the keys of its end read so a restart tells nothing twice
+    if let Some(path) = settings.server.daily.feed.clone().filter(|_| settings.server.daily.on) {
+        settings.server.daily_files.feed_seen = daily::feed::open(&path).unwrap_or_else(|e| die(1, &format!("cannot use the feed file {}: {e}", path.display())));
+    }
+    // the records (#816): read now; a folder that cannot be used stops the start, a line that cannot be read is skipped
+    let records = settings.server.records_dir.clone().filter(|_| settings.server.records);
+    let records = records.map(|dir| {
+        let (board, bad) = records::open(&dir).unwrap_or_else(|e| die(1, &format!("cannot use the records' folder: {e}")));
+        settings.server.records_board = board;
+        (dir, bad)
+    });
+    // the upload (#835): its outbox is made now, so a folder that cannot be written stops the start, not the first race
+    let outbox = settings.server.upload_dir.clone().filter(|_| settings.server.upload);
+    if let Some(dir) = &outbox {
+        std::fs::create_dir_all(dir).unwrap_or_else(|e| die(1, &format!("cannot use the upload folder {}: {e}", dir.display())));
+    }
     let weekly = weekly.map(|dir| (dir, settings.server.daily_files.players.len(), settings.server.daily_files.weeks.last().map(|w| (w.week, w.track, w.car))));
     let (bind, level, keep_logs) = (SocketAddr::new(settings.bind, settings.port), settings.log, settings.log_keep);
     let (name, sessions, clients, keep) = (settings.server.name.clone(), settings.server.max_sessions, settings.server.max_clients, settings.server.record_keep);
-    let web = (settings.web_port != 0).then(|| WebConfig { bind: SocketAddr::new(settings.web_bind, settings.web_port), token: std::mem::take(&mut settings.web_token), log: level, record_dir: settings.server.record_dir.clone(), users: accounts.clone(), cost: users::Cost::LIVE, proxy: settings.web_proxy, hosts: settings.web_hosts.clone(), settings: Some(settings_file) });
+    let web = (settings.web_port != 0).then(|| WebConfig { bind: SocketAddr::new(settings.web_bind, settings.web_port), token: std::mem::take(&mut settings.web_token), log: level, record_dir: settings.server.record_dir.clone(), users: accounts.clone(), cost: users::Cost::LIVE, proxy: settings.web_proxy, hosts: settings.web_hosts.clone(), dev: settings.web_dev, settings: Some(settings_file) });
     let log = move |line: &LogLine| {
         if level.shows(line) {
             say!("{}", line.text);
@@ -277,6 +293,13 @@ fn main() {
     if let Some((dir, players, last)) = weekly {
         let last = last.map_or_else(|| "no week rolled yet".to_owned(), |(w, t, c)| format!("last rolled {w}: track {t}, car {c}"));
         say!("weekly challenge on: {} ({players} player{}, {last})", dir.display(), if players == 1 { "" } else { "s" });
+    }
+    if let Some((dir, bad)) = records {
+        let skipped = if bad == 0 { String::new() } else { format!(" ({bad} line{} that could not be read skipped)", if bad == 1 { "" } else { "s" }) };
+        say!("records on: {}{skipped}", dir.join(records::FILE).display());
+    }
+    if let Some(dir) = outbox {
+        say!("upload on: race reports are written to {} (every race is recorded; only official rows are reported)", dir.display());
     }
     if let Some(users) = &accounts {
         let n = users.snapshot().len();

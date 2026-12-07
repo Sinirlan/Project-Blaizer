@@ -1,6 +1,6 @@
 //! DEBUG / REMASTER World Editor (was the fill editor) (12-world-fill 12.5): edits `remaster/fill/trackNN.fill` in
 //! motorview. State, commands (keys and panel buttons both push a `Cmd`), handles, gizmos and the
-//! egui panel live here; the mouse and key plumbing is in the `motorview` bin's main.rs.
+//! egui panel live here; the mouse and key plumbing is in `viewer.rs`.
 //! Coordinates are game space (the file's); the picker and camera are view space (`FLIP`).
 
 use crate::debug::Gizmos;
@@ -19,6 +19,17 @@ use egui::{ComboBox, Ui};
 use glam::{Quat, Vec3};
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
+
+mod edge;
+mod mesh;
+mod outliner;
+mod scree;
+pub use outliner::{Target, WorldTab};
+pub use edge::GroundMode;
+use edge::StripDraft;
+pub use mesh::{MeshCmd, MeshMode};
+use mesh::MeshEdit;
+use scree::ScreeDrag;
 
 const UNDO_LIMIT: usize = 100;
 /// game <-> view space (z negated; its own inverse)
@@ -42,14 +53,16 @@ const SOLID: [f32; 4] = [1.0, 0.35, 0.3, 0.8];
 const PENDING: [f32; 4] = [1.0, 0.3, 1.0, 1.0];
 const HOLE: [f32; 4] = [1.0, 0.1, 0.1, 1.0];
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Kind {
     Ground,
     Block,
     Wall,
     Hill,
     Patch,
-    Skirt,
+    /// REMASTER cliffs (#725): click points along the track, Enter: a mesa wall along the smoothed curve, scree and fallen
+    /// rock at its foot (it took the Ctrl+6 key the skirt left, #791)
+    Cliff,
     /// REMASTER water area (a `Water Area` entry of the file, not a piece; procgen/water.rs)
     Water,
     /// REMASTER trees, bushes and rocks: every click places a plant (or a scatter of them) until Esc
@@ -70,16 +83,13 @@ pub enum Kind {
     /// REMASTER cover boxes (#649): one click puts a box on the clicked point that overrides the automatic shelter test
     /// (rain, sun shade) inside it, with the world fill
     Cover,
-    /// REMASTER cliffs (#725): click points along the track, Enter: a mesa wall along the smoothed curve, scree and fallen
-    /// rock at its foot (last in the list: the earlier tools keep their Ctrl+digit keys)
-    Cliff,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 15] = [Kind::Ground, Kind::Block, Kind::Wall, Kind::Hill, Kind::Patch, Kind::Skirt, Kind::Water, Kind::Plant, Kind::Cloud, Kind::Object, Kind::Lamp, Kind::Glass, Kind::Hide, Kind::Cover, Kind::Cliff];
+    pub const ALL: [Kind; 14] = [Kind::Ground, Kind::Block, Kind::Wall, Kind::Hill, Kind::Patch, Kind::Cliff, Kind::Water, Kind::Plant, Kind::Cloud, Kind::Object, Kind::Lamp, Kind::Glass, Kind::Hide, Kind::Cover];
 
     pub fn name(self) -> &'static str {
-        ["ground", "block", "wall", "hill", "patch", "skirt", "water", "plant", "cloud", "object", "lamp", "glass", "hide", "cover", "cliff"][self as usize]
+        ["ground", "block", "wall", "hill", "patch", "cliff", "water", "plant", "cloud", "object", "lamp", "glass", "hide", "cover"][self as usize]
     }
 
     /// Its Ctrl+digit key (`Ctrl+1` .. `Ctrl+0`); the tools after the tenth have none.
@@ -94,7 +104,6 @@ impl Kind {
             Kind::Block | Kind::Plant | Kind::Cloud | Kind::Object | Kind::Lamp | Kind::Cover => Some(1),
             Kind::Wall => Some(2),
             Kind::Patch => Some(4),
-            Kind::Skirt => Some(0),
             _ => None,
         }
     }
@@ -108,14 +117,13 @@ impl Kind {
     }
 }
 
-fn kind_of(p: &Piece) -> Kind {
+pub(crate) fn kind_of(p: &Piece) -> Kind {
     match p.shape {
         Shape::Ground { .. } => Kind::Ground,
         Shape::Block { .. } => Kind::Block,
         Shape::Wall { .. } => Kind::Wall,
         Shape::Hill { .. } => Kind::Hill,
         Shape::Patch { .. } => Kind::Patch,
-        Shape::Skirt { .. } => Kind::Skirt,
         Shape::Plant { .. } | Shape::Model { .. } => Kind::Plant,
         Shape::Cloud { .. } => Kind::Cloud,
         Shape::Object { .. } | Shape::Stamp { .. } => Kind::Object,
@@ -300,6 +308,8 @@ pub enum Cmd {
     Level,
     /// #725: tint the selected cliff to the mean colour of this track texture (its place in the texture list)
     MatchTint(usize),
+    /// #791: Edit Mesh of the selected ground (`mesh.rs`)
+    Mesh(MeshCmd),
 }
 
 /// A gizmo drag: the piece as it was, the pivot, and the axis parameter or angle where it was grabbed.
@@ -332,6 +342,8 @@ struct GizmoDrag {
     /// the axis directions and gizmo length when it was grabbed (scaling turns with the piece)
     axes: [Vec3; 3],
     len: f32,
+    /// Edit Mesh (#791): the selected points and every point's place at the grab; the gizmo moves only those
+    mesh: Option<(Vec<u32>, Vec<Vec3>)>,
 }
 
 /// The plant brush: one click places `count` plants of `species` within `radius` of the cursor.
@@ -427,12 +439,13 @@ pub struct WorldEdit {
     gdrag: Option<GizmoDrag>,
     /// whole-piece drag from a viewport click (12.11)
     pdrag: Option<PieceDrag>,
-    /// the skirt's centre and the world's lowest y, game space, from the last fill mesh (`fill::mesh_pieces`);
-    /// the skirt gizmo needs them
-    pub skirt_base: Option<(Vec3, f32)>,
-    /// per hill piece (index into the pieces): the ridge height at each point, pinned or draped, from the
-    /// last fill mesh (`FillMesh::hills`); the handles of a draped point sit there
+    /// per hill, cliff or ground piece (index into the pieces): the ridge height (a ground's point height, #791) at each
+    /// point, pinned or draped, from the last fill mesh (`FillMesh::hills`); the handles of a draped point sit there
     pub hill_crest: Vec<(usize, Vec<f32>)>,
+    /// per cliff piece: the scree marks of the last fill mesh (`FillMesh::scree`), where its scree handles sit (#726)
+    pub cliff_scree: Vec<(usize, Vec<fill::ScreeMark>)>,
+    /// the held scree handle (`world_edit/scree.rs`)
+    scree_drag: Option<ScreeDrag>,
     /// height shown for handles without one, set to the last click's
     pub work_y: f32,
     pub holes: bool,
@@ -470,7 +483,7 @@ pub struct WorldEdit {
     /// panel edit in progress (pointer held): the state before it, pushed to `undo` on release
     edit_base: Option<FillFile>,
     /// layer toggles of the ribbon's View group, indexed by `Kind` (not saved; Water has no outline)
-    pub hidden: [bool; 15],
+    pub hidden: [bool; 14],
     /// pieces hidden by the outliner's eye (not saved); dropped when the piece count changes
     hidden_pieces: Vec<usize>,
     hidden_len: usize,
@@ -505,6 +518,20 @@ pub struct WorldEdit {
     /// what a Glass click under the mouse would paint or select (`glass_hover`, the white outline): (texture, owner
     /// style, Shift), the triangles (sorted) and their edges
     glass_hover: Option<(GlassHoverKey, Vec<usize>, Vec<[Vec3; 2]>)>,
+    /// #791 Edit Mesh of a ground piece (`mesh.rs`), and the mouse ray (game space) last seen in it
+    mesh: Option<MeshEdit>,
+    mesh_ray: Option<(Vec3, Vec3)>,
+    /// #791 phase 4 (`edge.rs`): the original world's open edge as a graph (built when first wanted, dropped with the
+    /// scene), the magnet toggle, the point of it under the cursor while snapping applies, the Ground tool's mode and a
+    /// From-edge strip in progress, and per clicked outline point the height the magnet pinned it at
+    world_edge: Option<crate::procgen::worldedge::EdgeGraph>,
+    pub magnet: bool,
+    snap: Option<crate::procgen::worldedge::EdgeAt>,
+    pub ground_mode: GroundMode,
+    strip: StripDraft,
+    draw_pin: Vec<Option<f32>>,
+    /// motorworld's Properties tab of the fill (#793; motorview's dock shows every part on one page)
+    pub tab: WorldTab,
 }
 
 /// What the structure tool places (#466): a scene object of the track or a copy of a stamp of the file, by name.
@@ -559,19 +586,18 @@ const STAMP_MARK: &str = "stamp ";
 /// Handle positions (game space) of a piece; `y` for points without a height.
 pub fn handles(p: &Piece, y: f32) -> Vec<Vec3> {
     match &p.shape {
-        Shape::Ground { points } => points.iter().map(|&([x, z], h)| Vec3::new(x, h.unwrap_or(y), z)).collect(),
+        Shape::Ground { points, .. } => points.iter().map(|&([x, z], h)| Vec3::new(x, h.unwrap_or(y), z)).collect(),
         Shape::Block { centre, .. } | Shape::Plant { centre, .. } | Shape::Model { centre, .. } | Shape::Object { centre, .. } | Shape::Stamp { centre, .. } | Shape::Cloud { centre, .. } | Shape::Hide { centre, .. } | Shape::Cover { centre, .. } | Shape::Lamp { centre, .. } => vec![Vec3::from(*centre)],
         Shape::Wall { from, to, .. } => vec![Vec3::from(*from), Vec3::from(*to)],
         // a draped ridge point has no height of its own: `y` + the hill's height (APPROX; the editor passes the meshed ones, see `WorldEdit::baked`)
         Shape::Hill { points, height, .. } | Shape::Cliff { points, height, .. } => points.iter().map(|&([x, z], h)| Vec3::new(x, h.unwrap_or(y + height), z)).collect(),
         Shape::Patch { verts } => verts.iter().map(|&v| Vec3::from(v)).collect(),
-        Shape::Skirt { .. } => Vec::new(),
     }
 }
 
 pub fn set_handle(p: &mut Piece, i: usize, to: Vec3) {
     match &mut p.shape {
-        Shape::Ground { points } => {
+        Shape::Ground { points, .. } => {
             if let Some(q) = points.get_mut(i) {
                 q.0 = [to.x, to.z];
                 if q.1.is_some() {
@@ -603,7 +629,7 @@ pub fn set_handle(p: &mut Piece, i: usize, to: Vec3) {
 /// the world's height under them); the new height, None for other pieces.
 fn level(p: &mut Piece, ground_at: &dyn Fn(&[[f32; 2]]) -> Vec<f32>) -> Option<f32> {
     match &mut p.shape {
-        Shape::Ground { points } => {
+        Shape::Ground { points, .. } => {
             let xz: Vec<[f32; 2]> = points.iter().map(|q| q.0).collect();
             let ground = ground_at(&xz);
             let y = points.iter().zip(&ground).map(|(q, g)| q.1.unwrap_or(*g)).sum::<f32>() / points.len().max(1) as f32;
@@ -622,6 +648,11 @@ fn level(p: &mut Piece, ground_at: &dyn Fn(&[[f32; 2]]) -> Vec<f32>) -> Option<f
 /// Lines (game space) showing a piece: (points, closed).
 fn outline(p: &Piece, y: f32, objects: &[fill::ObjectInfo], stamps: &[fill::Stamp]) -> Vec<(Vec<Vec3>, bool)> {
     match &p.shape {
+        // a ground mesh (#791): every edge of its faces; an outline ground stays one closed line
+        Shape::Ground { points, faces } if !faces.is_empty() => {
+            let hs = handles(p, y);
+            crate::procgen::groundmesh::edges(&crate::procgen::groundmesh::rings(points.len(), faces)).iter().map(|e| (vec![hs[e[0] as usize], hs[e[1] as usize]], false)).collect()
+        }
         Shape::Ground { .. } | Shape::Patch { .. } => vec![(handles(p, y), true)],
         Shape::Hill { .. } => vec![(handles(p, y), false)],
         // the wall top, a tick from each span's middle towards the side the face looks to, and the scree toe's line (APPROX:
@@ -673,7 +704,6 @@ fn outline(p: &Piece, y: f32, objects: &[fill::ObjectInfo], stamps: &[fill::Stam
             let ring = (0..12).map(|k| c + Vec3::new((k as f32 / 12.0 * std::f32::consts::TAU).cos(), 0.0, (k as f32 / 12.0 * std::f32::consts::TAU).sin()) * 0.25 * h).collect();
             vec![(ring, true), (vec![c, c + Vec3::Y * h], false)]
         }
-        Shape::Skirt { .. } => Vec::new(),
         Shape::Object { name, centre, scale, yaw } => object_box(name, Vec3::from(*centre), *scale, *yaw, objects),
         Shape::Stamp { name, centre, scale, yaw } => {
             let c = Vec3::from(*centre);
@@ -759,11 +789,13 @@ impl WorldEdit {
         if !self.open || self.track != track {
             self.file = fill::load(root, track);
             self.saved = self.file.clone();
-            (self.undo, self.redo, self.sel, self.drawing, self.drag, self.edit_base, self.sel_handle, self.water_corner, self.gdrag, self.pdrag) = Default::default();
+            (self.undo, self.redo, self.sel, self.drawing, self.drag, self.edit_base, self.sel_handle, self.water_corner, self.gdrag, self.pdrag, self.scree_drag) = Default::default();
+            self.mesh = None;
         }
         (self.root, self.track, self.open, self.dirty_mesh) = (root.to_path_buf(), track, true, true);
         self.stroke = None;
         self.edges = None;
+        (self.world_edge, self.snap, self.strip) = (None, None, StripDraft::default());
         self.work_y = 0.0;
     }
 
@@ -776,6 +808,7 @@ impl WorldEdit {
     /// The scene was reloaded: drop what was computed from it.
     pub fn scene_changed(&mut self) {
         self.edges = None;
+        (self.world_edge, self.snap, self.strip) = (None, None, StripDraft::default());
         // another track's road, if the track changed: the lamp tool asks again
         self.road.clear();
         self.dirty_mesh = true;
@@ -832,6 +865,8 @@ impl WorldEdit {
         (self.glass_piece, self.glass_hover) = (false, None);
         self.stroke = None;
         self.capture = false;
+        (self.strip, self.snap) = (StripDraft::default(), None);
+        self.draw_pin.clear();
         self.drawing.take().is_some()
     }
 
@@ -874,18 +909,18 @@ impl WorldEdit {
         (self.water_sel == Some(w) && i < self.water_points().len()).then_some(i)
     }
 
-    /// The meshed ridge heights of hill piece `s`, while they still fit its points.
+    /// The meshed ridge heights of hill piece `s` (a ground's point heights, #791), while they still fit its points.
     fn crest_of(&self, s: usize) -> Option<&[f32]> {
-        let (Shape::Hill { points, .. } | Shape::Cliff { points, .. }) = &self.file.pieces.get(s)?.shape else { return None };
+        let (Shape::Hill { points, .. } | Shape::Cliff { points, .. } | Shape::Ground { points, .. }) = &self.file.pieces.get(s)?.shape else { return None };
         self.hill_crest.iter().find(|(i, _)| *i == s).map(|(_, c)| c.as_slice()).filter(|c| c.len() == points.len())
     }
 
-    /// Piece `s` as its handles show it: a hill's draped ridge points pinned at their meshed heights
-    /// (a pinned point keeps its own); any other piece as it is.
+    /// Piece `s` as its handles show it: a hill's draped ridge points (a ground's draped points, #791) pinned at their
+    /// meshed heights (a pinned point keeps its own); any other piece as it is.
     fn baked<'a>(&self, s: usize, p: &'a Piece) -> Cow<'a, Piece> {
-        let (Some(crest), Shape::Hill { .. } | Shape::Cliff { .. }) = (self.crest_of(s), &p.shape) else { return Cow::Borrowed(p) };
+        let (Some(crest), Shape::Hill { .. } | Shape::Cliff { .. } | Shape::Ground { .. }) = (self.crest_of(s), &p.shape) else { return Cow::Borrowed(p) };
         let mut q = p.clone();
-        if let Shape::Hill { points, .. } | Shape::Cliff { points, .. } = &mut q.shape {
+        if let Shape::Hill { points, .. } | Shape::Cliff { points, .. } | Shape::Ground { points, .. } = &mut q.shape {
             for (pt, &c) in points.iter_mut().zip(crest) {
                 pt.1.get_or_insert(c);
             }
@@ -903,6 +938,10 @@ impl WorldEdit {
 
     /// Where the gizmo sits and which axes work: the selected vertex for moves, else the piece's centre.
     fn gizmo_target(&self) -> Option<GizmoTarget> {
+        // Edit Mesh (#791): the gizmo works on the selection, or is not there
+        if self.mesh_live().is_some() {
+            return self.mesh_gizmo_target();
+        }
         // a selected stamp box: the gizmos work on it as a block that turns about Y only
         if let Some(p) = self.stamp_piece() {
             let mut en = fill_gizmo::enabled(&p, self.mode);
@@ -947,10 +986,6 @@ impl WorldEdit {
         if self.gdrag.is_some() {
             return;
         }
-        if let Some((c, r, _, floor)) = self.skirt_target() {
-            self.hot = fill_gizmo::skirt_pick(c, r, floor, eye, project, cursor);
-            return;
-        }
         self.hot = self.gizmo_target().and_then(|t| fill_gizmo::pick(self.mode, t.pivot, t.enabled, t.axes, eye, project, cursor));
     }
 
@@ -958,9 +993,6 @@ impl WorldEdit {
     pub fn gizmo_press(&mut self, eye: Vec3, project: &dyn Fn(Vec3) -> Option<(f32, f32)>, cursor: (f32, f32), ray: (Vec3, Vec3)) -> bool {
         if self.drawing.is_some() {
             return false;
-        }
-        if let Some((c, r, _, floor)) = self.skirt_target() {
-            return self.skirt_press(c, r, floor, eye, project, cursor, ray);
         }
         let Some(GizmoTarget { pivot, enabled: en, axes, vertex }) = self.gizmo_target() else { return false };
         let Some(axis) = fill_gizmo::pick(self.mode, pivot, en, axes, eye, project, cursor) else { return false };
@@ -972,15 +1004,13 @@ impl WorldEdit {
         self.commit();
         self.hot = Some(axis);
         let crest = self.sel.and_then(|s| self.crest_of(s)).map(<[f32]>::to_vec).unwrap_or_default();
-        self.gdrag = Some(GizmoDrag { axis, base, pivot, start, vertex, crest, axes, len: fill_gizmo::length(pivot, eye) });
+        let mesh = self.mesh_drag_sel();
+        self.gdrag = Some(GizmoDrag { axis, base, pivot, start, vertex, crest, axes, len: fill_gizmo::length(pivot, eye), mesh });
         true
     }
 
     /// The mouse moved with a gizmo axis held: the piece is the start state plus the change.
     pub fn gizmo_drag(&mut self, ray: (Vec3, Vec3)) {
-        if self.skirt_drag(ray) {
-            return;
-        }
         let Some(d) = &self.gdrag else { return };
         let delta = match self.mode {
             Mode::Move => fill_gizmo::axis_param(d.pivot, d.axes[d.axis], ray).map(|t| Delta::Move(d.axes[d.axis] * (t - d.start))),
@@ -989,7 +1019,10 @@ impl WorldEdit {
             _ => fill_gizmo::plane_angle(d.pivot, d.axes, d.axis, ray).map(|a| Delta::Rotate(Quat::from_axis_angle(fill_gizmo::AXES[d.axis], fill_gizmo::angle_diff(d.start, a)))),
         };
         let Some(delta) = delta else { return };
-        let piece = fill_gizmo::apply_crest(&d.base, delta, d.vertex, self.work_y, &d.crest);
+        let piece = match &d.mesh {
+            Some((sel, at)) => mesh::mesh_moved(&d.base, at, sel, delta, d.pivot),
+            None => fill_gizmo::apply_crest(&d.base, delta, d.vertex, self.work_y, &d.crest),
+        };
         if self.stamp_active().is_some() {
             self.set_stamp_piece(&piece);
             self.dirty_mesh = true;
@@ -1003,54 +1036,13 @@ impl WorldEdit {
     }
 
     pub fn gizmo_release(&mut self) {
-        (self.gdrag, self.pdrag) = (None, None);
+        (self.gdrag, self.pdrag, self.scree_drag) = (None, None, None);
     }
 
-    /// The selected skirt's gizmo: (centre, radius, drop, floor y), game space. It is the skirt's only
-    /// control, so it shows in every gizmo mode.
-    fn skirt_target(&self) -> Option<(Vec3, f32, f32, f32)> {
-        let (c, min_y) = self.skirt_base?;
-        let s = self.sel?;
-        let p = self.file.pieces.get(s).filter(|p| !self.is_hidden(s, p))?;
-        let Shape::Skirt { radius, drop } = p.shape else { return None };
-        Some((c, radius, drop, min_y - drop))
-    }
-
-    /// LMB near the skirt's ring (radius) or arrow (drop).
-    #[allow(clippy::too_many_arguments)]
-    fn skirt_press(&mut self, c: Vec3, r: f32, floor: f32, eye: Vec3, project: &dyn Fn(Vec3) -> Option<(f32, f32)>, cursor: (f32, f32), ray: (Vec3, Vec3)) -> bool {
-        let Some(axis) = fill_gizmo::skirt_pick(c, r, floor, eye, project, cursor) else { return false };
-        let ring = Vec3::new(c.x, floor, c.z);
-        let foot = fill_gizmo::skirt_arrow(c, r, floor, eye);
-        let (pivot, start) = if axis == 0 { (ring, fill_gizmo::ring_param(ring, floor, ray)) } else { (foot, fill_gizmo::axis_param(foot, Vec3::Y, ray)) };
-        let (Some(start), Some(base)) = (start, self.sel.and_then(|s| self.file.pieces.get(s)).cloned()) else { return false };
-        self.commit();
-        self.hot = Some(axis);
-        self.gdrag = Some(GizmoDrag { axis, base, pivot, start, vertex: None, crest: Vec::new(), axes: fill_gizmo::AXES, len: 1.0 });
-        true
-    }
-
-    /// A held skirt ring or arrow follows the mouse: radius grows with the ring, the drop shrinks as the
-    /// arrow rises. False when no skirt is being dragged.
-    fn skirt_drag(&mut self, ray: (Vec3, Vec3)) -> bool {
-        let Some(d) = &self.gdrag else { return false };
-        let Shape::Skirt { radius, drop } = d.base.shape else { return false };
-        let shape = if d.axis == 0 {
-            fill_gizmo::ring_param(d.pivot, d.pivot.y, ray).map(|r| Shape::Skirt { radius: (radius + r - d.start).max(10.0), drop })
-        } else {
-            fill_gizmo::axis_param(d.pivot, Vec3::Y, ray).map(|t| Shape::Skirt { radius, drop: (drop - (t - d.start)).max(0.0) })
-        };
-        if let (Some(shape), Some(slot)) = (shape, self.sel.and_then(|s| self.file.pieces.get_mut(s))) {
-            slot.shape = shape;
-            self.dirty_mesh = true;
-        }
-        true
-    }
-
-    /// Per piece: true when it is not ground for placing things on (hidden, a plant, the skirt, or
+    /// Per piece: true when it is not ground for placing things on (hidden, a plant or
     /// `except`, the piece being dragged). Index = `FillFile::pieces`.
     pub fn ground_skip(&self, except: Option<usize>) -> Vec<bool> {
-        self.file.pieces.iter().enumerate().map(|(i, p)| Some(i) == except || self.is_hidden(i, p) || matches!(p.shape, Shape::Plant { .. } | Shape::Model { .. } | Shape::Object { .. } | Shape::Stamp { .. } | Shape::Skirt { .. })).collect()
+        self.file.pieces.iter().enumerate().map(|(i, p)| Some(i) == except || self.is_hidden(i, p) || matches!(p.shape, Shape::Plant { .. } | Shape::Model { .. } | Shape::Object { .. } | Shape::Stamp { .. })).collect()
     }
 
     /// The piece held by a viewport drag.
@@ -1068,8 +1060,7 @@ impl WorldEdit {
     pub fn piece_press(&mut self, i: usize, grab: Vec3, cursor: (f32, f32)) {
         let Some(p) = self.file.pieces.get(i).cloned() else { return };
         (self.sel, self.water_sel, self.stamp_sel, self.sel_handle, self.water_corner, self.hot) = (Some(i), None, None, None, None, None);
-        // a skirt has no position: selecting it is all a click does
-        self.pdrag = (!matches!(p.shape, Shape::Skirt { .. })).then_some(PieceDrag { index: i, base: p, grab, press: cursor, moved: false });
+        self.pdrag = Some(PieceDrag { index: i, base: p, grab, press: cursor, moved: false });
     }
 
     /// The centres (game space) of the shown clouds that are not selected (#470): a cloud has no surface to
@@ -1093,10 +1084,10 @@ impl WorldEdit {
         self.pdrag.is_some()
     }
 
-    /// The mouse holds something that re-meshes as it moves: a handle, a piece, a gizmo axis (move, scale,
-    /// rotate, the skirt's ring) or the paint brush. The viewer re-meshes at most a few times a second then.
+    /// The mouse holds something that re-meshes as it moves: a handle, a scree handle, a piece, a gizmo axis (move, scale,
+    /// rotate) or the paint brush. The viewer re-meshes at most a few times a second then.
     pub fn dragging(&self) -> bool {
-        self.drag.is_some() || self.pdrag.is_some() || self.gdrag.is_some() || self.painting()
+        self.drag.is_some() || self.scree_drag.is_some() || self.pdrag.is_some() || self.gdrag.is_some() || self.painting()
     }
 
     /// The mouse moved with a piece held: it slides on the horizontal plane through the grab point, the
@@ -1421,6 +1412,15 @@ impl WorldEdit {
             return;
         }
         let Some(s) = self.sel else { return };
+        // #791 phase 4: a ground point dragged onto the world edge by the magnet is pinned there
+        let snapped = self.snap_point();
+        if let (Some((q, y)), Some(Shape::Ground { points, .. })) = (snapped, self.file.pieces.get_mut(s).map(|p| &mut p.shape)) {
+            if let Some(pt) = points.get_mut(i) {
+                *pt = ([q.x, q.z], Some(y));
+                (self.work_y, self.dirty_mesh) = (y, true);
+            }
+            return;
+        }
         if let Some(piece) = self.file.pieces.get_mut(s) {
             // the mouse hits the ground, not the crest: a pinned hill point keeps its height (the gizmo and the panel change it)
             let to = match &piece.shape {
@@ -1444,8 +1444,10 @@ impl WorldEdit {
         }
     }
 
+    /// The texture of a new piece (#795): that of the last piece that has one of this track's pictures (a cloud, cover box,
+    /// lamp, hide box or object has none), else the track's first.
     fn default_texture(&self, scene: &Scene) -> String {
-        self.file.pieces.last().map(|p| p.texture.clone()).or_else(|| scene.world_textures.first().cloned()).unwrap_or_default()
+        default_texture_of(&self.file.pieces, &scene.world_textures)
     }
 
     /// A click in drawing mode adds a point; the piece is created once it is complete.
@@ -1462,10 +1464,15 @@ impl WorldEdit {
             return;
         }
         let Some(kind) = self.armed() else { return };
+        // #791 phase 4: From edge takes the start, the end, then makes the strip
+        if self.from_edge() {
+            let texture = self.default_texture(scene);
+            self.strip_click(texture);
+            return;
+        }
         let auto = self.auto_points(kind);
-        let Some((_, pts)) = &mut self.drawing else { return };
-        pts.push(p);
-        self.work_y = p.y;
+        self.push_point(p);
+        let Some((_, pts)) = &self.drawing else { return };
         // `>=`: a lamp row's first click stays when the tool is switched to Click
         if auto.is_some_and(|n| pts.len() >= n) {
             self.finish(scene, ground);
@@ -1526,14 +1533,14 @@ impl WorldEdit {
             return;
         }
         let shape = match kind {
-            Kind::Ground => Shape::Ground { points: pts.iter().map(|v| (xz(v), None)).collect() },
+            // the magnet's points stay pinned at the world edge (#791 phase 4)
+            Kind::Ground => Shape::Ground { points: edge::outline_points(&pts, &std::mem::take(&mut self.draw_pin)), faces: Vec::new() },
             Kind::Block => Shape::Block { centre: pts[0].into(), size: [20.0, 30.0, 20.0], yaw: 0.0, pitch: 0.0, roll: 0.0, roof: None },
             Kind::Wall => Shape::Wall { from: pts[0].into(), to: pts[1].into(), height: 20.0 },
             Kind::Hill => Shape::Hill { points: pts.iter().map(|v| (xz(v), None)).collect(), height: 15.0, width: 40.0, base: 0.0 },
             // each new cliff its own relief
             Kind::Cliff => Shape::Cliff { points: pts.iter().map(|v| (xz(v), None)).collect(), height: fill::CLIFF_HEIGHT, base: 0.0, look: fill::CliffLook { seed: self.file.pieces.len() as u32 * 7 + 1, ..Default::default() } },
             Kind::Patch => Shape::Patch { verts: pts.iter().map(|&v| v.into()).collect() },
-            Kind::Skirt => Shape::Skirt { radius: 1500.0, drop: 30.0 },
             // sitting on the clicked ground: the centre half its height up
             Kind::Cloud => Shape::Cloud { centre: (pts[0] + Vec3::Y * fill::CLOUD_SIZE[1] * 0.5).into(), size: fill::CLOUD_SIZE, yaw: 0.0, density: fill::CLOUD_DENSITY },
             // standing on the clicked point; a new box keeps the rain off (the common fix), the shade on the automatic gate
@@ -1823,21 +1830,24 @@ impl WorldEdit {
                 self.commit();
                 self.file = fill::load(&self.root, self.track);
                 self.saved = self.file.clone();
-                (self.sel, self.stamp_sel) = (None, None);
+                (self.sel, self.stamp_sel, self.mesh) = (None, None, None);
                 self.note = "reloaded from disk".into();
             }
             Cmd::Undo => {
                 if let Some(f) = self.undo.pop() {
                     self.redo.push(std::mem::replace(&mut self.file, f));
                     self.dirty_mesh = true;
+                    self.mesh_file_changed();
                 }
             }
             Cmd::Redo => {
                 if let Some(f) = self.redo.pop() {
                     self.undo.push(std::mem::replace(&mut self.file, f));
                     self.dirty_mesh = true;
+                    self.mesh_file_changed();
                 }
             }
+            Cmd::Mesh(c) => self.mesh_cmd(c),
             Cmd::Delete => {
                 // the selected glass style while painting glass, or when no piece or stamp is selected (#626 phase 2)
                 let glass = self.glass_sel.filter(|_| self.armed() == Some(Kind::Glass) || (self.sel.is_none() && self.stamp_active().is_none()));
@@ -1878,13 +1888,14 @@ impl WorldEdit {
                 self.file = fill::auto(scene, self.file.seed.max(1));
                 (self.file.water, self.file.stamps, self.file.grass, self.file.grass_none, self.file.glass) = (water, stamps, grass, grass_none, glass);
                 self.sel = None;
-                self.note = format!("generated {} pieces (kept water, grass, stamps and glass)", self.file.pieces.len());
+                self.note = format!("generated {} (kept water, grass, stamps and glass)", pieces_text(self.file.pieces.len()));
             }
             Cmd::Holes => {
                 self.holes ^= true;
                 if self.holes && self.edges.is_none() {
                     self.edges = Some(hole_edges(scene, centre));
-                    self.note = format!("{} open edges near the road", self.edges.as_ref().map_or(0, Vec::len));
+                    let n = self.edges.as_ref().map_or(0, Vec::len);
+                    self.note = format!("{} near the road", count_text(n, "open edge", "open edges"));
                 }
             }
             Cmd::Step(d) => {
@@ -1894,8 +1905,11 @@ impl WorldEdit {
                 }
             }
             Cmd::Start(kind) => {
+                self.mesh_leave();
                 self.water_split = None;
                 self.capture = false;
+                (self.strip, self.snap) = (StripDraft::default(), None);
+                self.draw_pin.clear();
                 self.drawing = Some((kind, Vec::new()));
                 self.note = match self.auto_points(kind) {
                     _ if kind == Kind::Glass => "click a window to paint it glass".into(),
@@ -1944,10 +1958,16 @@ impl WorldEdit {
                 }
                 self.note = format!("tint matched to {name}: {:.2} {:.2} {:.2}", tint[0], tint[1], tint[2]);
             }
+            Cmd::Finish if self.from_edge() => {
+                let texture = self.default_texture(scene);
+                self.strip_make(texture);
+            }
             Cmd::Finish => self.finish(scene, &|_| None),
+            Cmd::Back if self.from_edge() => self.strip_back(),
             Cmd::Back => {
                 if let Some((_, pts)) = &mut self.drawing {
                     pts.pop();
+                    self.draw_pin.truncate(pts.len());
                 }
             }
         }
@@ -1957,6 +1977,10 @@ impl WorldEdit {
     pub fn gizmos(&self, g: &mut Gizmos, eye: Vec3) {
         for (i, p) in self.file.pieces.iter().enumerate() {
             if self.is_hidden(i, p) {
+                continue;
+            }
+            // a ground in Edit Mesh (#791) draws its edges, vertices or face dots and the selection itself
+            if self.mesh_gizmos(g, i, eye) {
                 continue;
             }
             let sel = self.sel == Some(i);
@@ -1980,6 +2004,7 @@ impl WorldEdit {
                 }
             }
         }
+        self.scree_gizmos(g, eye);
         // the selected water area: its outline and corners
         let wp = self.water_points();
         if !wp.is_empty() {
@@ -2041,12 +2066,10 @@ impl WorldEdit {
                 g.line(*a, *b, GLASS_HOVER, false);
             }
         }
-        if let Some((c, r, drop, floor)) = self.skirt_target() {
-            fill_gizmo::skirt_draw(g, c, r, floor, drop, self.hot, eye);
-        }
         if let Some(t) = self.gizmo_target() {
             fill_gizmo::draw(g, self.mode, t.pivot, t.enabled, t.axes, self.hot, eye);
         }
+        self.edge_gizmos(g, eye);
         if let (Some((Kind::Plant, _)), Some(c)) = (&self.drawing, self.cursor_ground) {
             // the brush: the scatter radius round the cursor
             if self.brush.count > 1 {
@@ -2070,12 +2093,100 @@ impl WorldEdit {
     /// The editor's page in the Properties dock (`tune::Page::World`): the outliner over the
     /// selected piece's and the water bodies' fields.
     pub fn panel_body(&mut self, ui: &mut Ui, textures: &[String]) {
+        self.edit_scope(&ui.ctx().clone(), |w| {
+            w.sync_hidden();
+            let count = w.file.pieces.len().to_string();
+            section_counted(ui, ic::LIST, "Outliner", Some(&count), false, true, |ui| w.outliner(ui));
+            // #791: above the piece's fields (a mesh's point list is long)
+            if w.ground_selected() {
+                section(ui, ic::PEN_TOOL, "Edit mesh", false, |ui| w.mesh_ui(ui));
+            }
+            w.piece_section(ui, textures);
+            w.water_ui(ui, textures);
+            w.glass_ui(ui);
+            w.grass_ui(ui, textures);
+            w.stamps_ui(ui);
+        });
+    }
+
+    /// motorworld's Properties (#793): the fill tab `tab`, one undo step per edit as `panel_body`.
+    pub fn tab_body(&mut self, ui: &mut Ui, tab: WorldTab, textures: &[String]) {
+        self.edit_scope(&ui.ctx().clone(), |w| match tab {
+            WorldTab::Piece => {
+                if w.sel.is_some_and(|s| s < w.file.pieces.len()) {
+                    w.piece_section(ui, textures);
+                } else {
+                    section(ui, ic::BOX, "Piece", false, |ui| glass_ui::caption(ui, "select a piece in the Outliner or the view"));
+                }
+            }
+            WorldTab::Mesh => {
+                section(ui, ic::PEN_TOOL, "Edit mesh", false, |ui| {
+                    if w.ground_selected() {
+                        w.mesh_ui(ui);
+                    } else {
+                        glass_ui::caption(ui, "select a Ground piece to edit its mesh");
+                    }
+                });
+            }
+            WorldTab::Water => w.water_ui(ui, textures),
+            WorldTab::Glass => w.glass_ui(ui),
+            WorldTab::Grass => w.grass_ui(ui, textures),
+            WorldTab::Stamps => w.stamps_ui(ui),
+            WorldTab::File => w.file_ui(ui),
+        });
+    }
+
+    /// Run the panel code `f`; a change it makes to the file is one undo step, taken when the pointer is released.
+    fn edit_scope(&mut self, ctx: &egui::Context, f: impl FnOnce(&mut Self)) {
         let before = self.file.clone();
+        f(self);
+        if self.file != before {
+            self.dirty_mesh = true;
+            self.edit_base.get_or_insert(before);
+        }
+        if !ctx.input(|i| i.pointer.any_down()) {
+            if let Some(b) = self.edit_base.take() {
+                self.undo.push(b);
+                self.redo.clear();
+            }
+        }
+    }
+
+    /// Drop the outliner's hidden pieces when the piece count changed (their indices moved).
+    fn sync_hidden(&mut self) {
         if self.hidden_len != self.file.pieces.len() {
             (self.hidden_pieces, self.hidden_len) = (Vec::new(), self.file.pieces.len());
         }
-        let count = self.file.pieces.len().to_string();
-        section_counted(ui, ic::LIST, "Outliner", Some(&count), false, true, |ui| self.outliner(ui));
+    }
+
+    /// A ground piece is selected (#791: Edit Mesh works on it).
+    fn ground_selected(&self) -> bool {
+        self.sel.and_then(|s| self.file.pieces.get(s)).is_some_and(|p| matches!(p.shape, Shape::Ground { .. }))
+    }
+
+    /// The motorworld File tab (#793): the ribbon File group's actions, where the file lives and its state.
+    fn file_ui(&mut self, ui: &mut Ui) {
+        section(ui, ic::SAVE, "File", false, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if action(ui, ic::SAVE, if self.unsaved() { "SAVE *" } else { "SAVE" }, true, "write the fill file (Ctrl+S)") {
+                    self.cmds.push(Cmd::Save);
+                }
+                if action(ui, ic::RELOAD, "RELOAD", true, "read the file again from disk (Ctrl+R; undo brings the edits back)") {
+                    self.cmds.push(Cmd::Reload);
+                }
+                if action(ui, ic::WAND, "AUTO FILL", true, "generate a fill for the track's holes (Ctrl+G; asks first when the file has pieces)") {
+                    self.cmds.push(Cmd::Generate);
+                }
+            });
+            glass_ui::text_prow(ui, "Path", &self.path().display().to_string());
+            glass_ui::text_prow(ui, "State", if self.unsaved() { "unsaved changes" } else { "saved" });
+            let f = &self.file;
+            glass_ui::text_prow(ui, "Holds", &format!("{}, {} water, {} glass, {}, {} grass", pieces_text(f.pieces.len()), f.water.len(), f.glass.len(), count_text(f.stamps.len(), "stamp", "stamps"), f.grass.len()));
+        });
+    }
+
+    /// The selected piece's fields (the "Piece" section; nothing without a selection).
+    fn piece_section(&mut self, ui: &mut Ui, textures: &[String]) {
         let crest = self.sel.and_then(|s| self.crest_of(s)).map(<[f32]>::to_vec).unwrap_or_default();
         if let Some(p) = self.sel.and_then(|s| self.file.pieces.get_mut(s)) {
             let cmds = &mut self.cmds;
@@ -2091,28 +2202,15 @@ impl WorldEdit {
                 }
             });
         }
-        self.water_ui(ui, textures);
-        self.glass_ui(ui);
-        self.grass_ui(ui, textures);
-        self.stamps_ui(ui);
-        // a field edit is one undo step: taken when the pointer is released
-        if self.file != before {
-            self.dirty_mesh = true;
-            self.edit_base.get_or_insert(before);
-        }
-        if !ui.ctx().input(|i| i.pointer.any_down()) {
-            if let Some(b) = self.edit_base.take() {
-                self.undo.push(b);
-                self.redo.clear();
-            }
-        }
     }
 
     /// The status bar's hint: what the mouse and keys do now (fill editor open, else free camera or race camera), as
     /// `glass_ui::hint` markup: `[key]` caps, `*MODE*` bold.
     pub fn hint(&self, open: bool, free: bool, race: bool) -> Vec<HintPart> {
         glass_ui::hint(&if open {
-            if let Some((Kind::Plant, _)) = &self.drawing {
+            if let Some(h) = self.mesh_hint() {
+                h
+            } else if let Some((Kind::Plant, _)) = &self.drawing {
                 if self.brush.paint {
                     format!("*PLANT BRUSH* [LMB] hold and drag: a plant every {:.0} m [Shift] snap [Esc] end", self.brush.spacing)
                 } else {
@@ -2134,6 +2232,8 @@ impl WorldEdit {
                 "*COVER* [LMB] the road: a cover box there [Esc] cancel".to_string()
             } else if let Some((Kind::Hide, _)) = &self.drawing {
                 "*HIDE* [LMB] an object: a box fits round it, or select the box that hides it [Del] remove [Esc] end".to_string()
+            } else if let Some((Kind::Ground, pts)) = &self.drawing {
+                self.ground_hint(pts.len())
             } else if let Some((k, pts)) = &self.drawing {
                 format!("*{}* {} points [LMB] add [Enter] finish [Backspace] drop last [Shift] snap [Esc] cancel", k.name().to_uppercase(), pts.len())
             } else {
@@ -2346,7 +2446,7 @@ impl WorldEdit {
         let before = self.file.pieces.len();
         self.file.pieces.retain(|p| !matches!(&p.shape, Shape::Stamp { name: n, .. } if n.eq_ignore_ascii_case(&name)));
         (self.stamp_sel, self.sel) = (None, None);
-        self.note = format!("removed stamp {name} and its {} copies", before - self.file.pieces.len());
+        self.note = format!("removed stamp {name} and its {}", count_text(before - self.file.pieces.len(), "copy", "copies"));
     }
 
     /// Stop drawing (palette: the armed tool clicked again).
@@ -2354,6 +2454,8 @@ impl WorldEdit {
         self.water_split = None;
         self.stroke = None;
         self.drawing = None;
+        (self.strip, self.snap) = (StripDraft::default(), None);
+        self.draw_pin.clear();
         self.capture = false;
     }
 
@@ -2682,6 +2784,16 @@ impl WorldEdit {
     }
 }
 
+/// "1 piece", "0 pieces", "3 pieces": the fill's size as the Outliner root, the view caption and the File tab word it (#831).
+pub(crate) fn pieces_text(n: usize) -> String {
+    count_text(n, "piece", "pieces")
+}
+
+/// "1 stamp", "3 stamps", "1 copy", "2 copies": a count with its singular for one (#834). `many` is the plural word.
+pub(crate) fn count_text(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
 /// The outliner row's size text (`24 × 6 m`): what tells two pieces of a kind apart.
 fn piece_meta(p: &Piece) -> String {
     match &p.shape {
@@ -2689,9 +2801,9 @@ fn piece_meta(p: &Piece) -> String {
         Shape::Wall { from, to, .. } => format!("{:.0} m", Vec3::from(*from).distance(Vec3::from(*to))),
         Shape::Hill { height, width, .. } => format!("{width:.0} × {height:.0} m"),
         Shape::Cliff { points, height, .. } => format!("{:.0} × {height:.0} m", points.windows(2).map(|w| glam::Vec2::from(w[0].0).distance(glam::Vec2::from(w[1].0))).sum::<f32>()),
-        Shape::Ground { points } => format!("{} points", points.len()),
+        Shape::Ground { points, faces } if faces.is_empty() => format!("{} points", points.len()),
+        Shape::Ground { points, faces } => format!("{} points, {} faces", points.len(), faces.len()),
         Shape::Patch { verts } => format!("{} vertices", verts.len()),
-        Shape::Skirt { radius, .. } => format!("r {radius:.0} m"),
         Shape::Plant { species, .. } => species.name().to_lowercase(),
         Shape::Model { name, .. } | Shape::Object { name, .. } => name.clone(),
         Shape::Stamp { name, .. } => format!("{STAMP_MARK}{name}"),
@@ -2757,6 +2869,11 @@ fn hole_edges(scene: &Scene, centre: &[Vec3]) -> Vec<[Vec3; 2]> {
 
 /// A requester button that can be off (`enabled` false = dimmed, no click), with its hover help. True when clicked.
 fn action(ui: &mut Ui, icon: &str, text: &str, enabled: bool, tip: &str) -> bool {
+    if glass_ui::docked(ui.ctx()) {
+        // motorworld (#793): no child scope, so a wrapped row wraps the button (egui never wraps a scope) instead of
+        // widening the fixed pane
+        return ui.add_enabled(enabled, |ui: &mut Ui| glass_ui::pane_button(ui, icon, text)).on_hover_text(tip).clicked();
+    }
     ui.add_enabled_ui(enabled, |ui| glass_ui::req_button(ui, icon, text, false).on_hover_text(tip).clicked()).inner
 }
 
@@ -2817,15 +2934,37 @@ fn colour_row(ui: &mut Ui, label: &str, c: &mut [f32; 3]) {
     });
 }
 
+/// The index of `name` in the track's `textures`, matched like the mesher does (case blind, without the extension) (#795).
+fn texture_at(textures: &[String], name: &str) -> Option<usize> {
+    textures.iter().position(|t| fill::same_texture(t, name))
+}
+
+/// The texture a new piece starts with: the last piece's that the track has, else the track's first, else none (#795).
+fn default_texture_of(pieces: &[Piece], textures: &[String]) -> String {
+    pieces.iter().rev().find_map(|p| texture_at(textures, &p.texture).map(|i| textures[i].clone())).or_else(|| textures.first().cloned()).unwrap_or_default()
+}
+
 /// A texture choice row: a dropdown through `textures` with a filter field (`none_label` = the empty choice, offered
-/// first when given).
+/// first when given). A name the track does not have (hand-written, or none where `none_label` is not offered) is shown
+/// as it is, in an entry of its own at the top, instead of the first picture (#795); picking that entry changes nothing.
 fn texture_row(ui: &mut Ui, label: &str, cur: &mut String, textures: &[String], none_label: Option<&str>) {
     glass_ui::prow(ui, label, false, None, |ui| {
-        let off = usize::from(none_label.is_some());
-        let at = textures.iter().position(|t| t == cur).map_or(0, |i| i + off);
-        let names: Vec<&str> = none_label.into_iter().chain(textures.iter().map(String::as_str)).collect();
+        let found = texture_at(textures, cur);
+        let stray = match (found, cur.is_empty(), none_label) {
+            (Some(_), ..) | (None, true, Some(_)) => None,
+            (None, true, None) => Some("(none)".to_string()),
+            (None, false, _) => Some(format!("{cur} (unknown)")),
+        };
+        let off = usize::from(none_label.is_some()) + usize::from(stray.is_some());
+        let at = found.map_or(0, |i| i + off);
+        let names: Vec<&str> = stray.as_deref().into_iter().chain(none_label).chain(textures.iter().map(String::as_str)).collect();
         if let Some(to) = glass_ui::choice_dropdown(ui, 170.0, label, &names, at) {
-            *cur = if to < off { String::new() } else { textures[to - off].clone() };
+            let to = to.checked_sub(usize::from(stray.is_some()));
+            match to {
+                None => {}
+                Some(t) if t < usize::from(none_label.is_some()) => cur.clear(),
+                Some(t) => *cur = textures[t - usize::from(none_label.is_some())].clone(),
+            }
         }
     });
 }
@@ -2881,9 +3020,6 @@ fn xyz_row(ui: &mut Ui, label: &str, v: &mut [f32; 3]) {
 /// The length (m) of a cliff outline's ticks towards its face.
 const CLIFF_TICK: f32 = 6.0;
 
-/// REMASTER the cliff's panel rows (#725): its size, its look (each with the changed dot), then its points, each with
-/// its own talus once "Talus per point" is on. `crest`: the meshed wall-top heights (the `y` switch pins a point there).
-#[allow(clippy::too_many_arguments)]
 /// The cliff's colour rows (#725 phase 2). `Tint` multiplies the rock's colour and may brighten it, so it is edited as a
 /// hue (the tint over its largest part) and a Brightness (that part, up to `fill::TINT_MAX`); the `.fill` keeps
 /// `Tint r g b`. Match track sets it from a texture of the track (`Cmd::MatchTint`, `fill::match_tint`): the choice
@@ -2920,6 +3056,9 @@ fn cliff_tint_rows(ui: &mut Ui, look: &mut fill::CliffLook, textures: &[String],
     ui.data_mut(|m| m.insert_temp(id, from));
 }
 
+/// REMASTER the cliff's panel rows (#725): its size, its look (each with the changed dot), then its points, each with
+/// its own talus once "Talus per point" is on. `crest`: the meshed wall-top heights (the `y` switch pins a point there).
+#[allow(clippy::too_many_arguments)]
 fn cliff_rows(ui: &mut Ui, points: &mut [([f32; 2], Option<f32>)], height: &mut f32, base: &mut f32, look: &mut fill::CliffLook, textures: &[String], crest: &[f32]) {
     let d = fill::CliffLook::default();
     glass_ui::slider_row_d(ui, "Height", height, 2.0..=150.0, fill::CLIFF_HEIGHT);
@@ -2932,7 +3071,7 @@ fn cliff_rows(ui: &mut Ui, points: &mut [([f32; 2], Option<f32>)], height: &mut 
     }
     glass_ui::prow(ui, "Talus per point", per_point, None, |ui| {
         let mut on = per_point;
-        if ui.checkbox(&mut on, "").on_hover_text("give each point its own talus (how high the scree reaches), blended along the cliff").changed() {
+        if ui.checkbox(&mut on, "").on_hover_text("give each point its own talus (how high the scree reaches), blended along the cliff; dragging a tan scree marker in the view turns it on").changed() {
             look.talus_at = if on { vec![look.talus; points.len()] } else { Vec::new() };
         }
     });
@@ -2984,7 +3123,12 @@ fn piece_fields(ui: &mut Ui, p: &mut Piece, textures: &[String], objects: &[fill
     ui.spacing_mut().item_spacing.y = 2.0;
     let kind = kind_of(p);
     glass_ui::prow(ui, "Kind", false, None, |ui| {
-        ui.label(egui::RichText::new(format!("{}  {}", kind_icon(kind), kind.name().to_uppercase())).font(crate::theme::glass_font(14.0)).color(crate::theme::WHITE));
+        if glass_ui::flat(ui.ctx()) {
+            // motorworld (#793): the kind in its own case, as a value
+            ui.label(egui::RichText::new(format!("{}  {}", kind_icon(kind), kind.name())).font(crate::theme::inter(12.0)).color(crate::theme::flat::TEXT));
+        } else {
+            ui.label(egui::RichText::new(format!("{}  {}", kind_icon(kind), kind.name().to_uppercase())).font(crate::theme::glass_font(14.0)).color(crate::theme::WHITE));
+        }
     });
     if matches!(p.shape, Shape::Ground { .. } | Shape::Patch { .. }) && ui.button("Level (make planar)").on_hover_text("every point to the mean height").clicked() {
         cmds.push(Cmd::Level);
@@ -2994,7 +3138,7 @@ fn piece_fields(ui: &mut Ui, p: &mut Piece, textures: &[String], objects: &[fill
         num_row(ui, "UV scale", &mut p.uv_scale, 0.1, None);
     }
     match &mut p.shape {
-        Shape::Ground { points } => {
+        Shape::Ground { points, .. } => {
             for (i, (xz, y)) in points.iter_mut().enumerate() {
                 // right to left: the height, its switch, then the two coordinates
                 glass_ui::prow(ui, &format!("Point {i}"), false, None, |ui| {
@@ -3142,10 +3286,6 @@ fn piece_fields(ui: &mut Ui, p: &mut Piece, textures: &[String], objects: &[fill
             beam_rows(ui, beam, crate::scene::lamp_range(crate::procgen::streetlamp::head_height(*height)));
             (*height, *gain) = (height.max(0.5), gain.max(0.0));
         }
-        Shape::Skirt { radius, drop } => {
-            num_row(ui, "Radius", radius, 5.0, Some("m"));
-            num_row(ui, "Drop", drop, 0.5, Some("m"));
-        }
         Shape::Plant { species, centre, scale, variant, yaw, trunk } => {
             glass_ui::prow(ui, "Species", false, None, |ui| {
                 let names: Vec<String> = Species::ALL.iter().map(|sp| sp.name().to_uppercase()).collect();
@@ -3196,6 +3336,52 @@ fn solid_switch(ui: &mut Ui, p: &mut Piece, objects: &[fill::ObjectInfo], stamps
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #831: one piece is "1 piece" (view caption, File tab, Outliner root), the rest are plural.
+    #[test]
+    fn pieces_text_is_singular_for_one() {
+        assert_eq!(pieces_text(0), "0 pieces");
+        assert_eq!(pieces_text(1), "1 piece");
+        assert_eq!(pieces_text(2), "2 pieces");
+    }
+
+    /// #834: the other counts read singular for one too.
+    #[test]
+    fn count_text_is_singular_for_one() {
+        assert_eq!(count_text(0, "stamp", "stamps"), "0 stamps");
+        assert_eq!(count_text(1, "stamp", "stamps"), "1 stamp");
+        assert_eq!(count_text(3, "copy", "copies"), "3 copies");
+        assert_eq!(count_text(1, "open edge", "open edges"), "1 open edge");
+    }
+
+    fn tex(names: &[&str]) -> Vec<String> {
+        names.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn piece(texture: &str) -> Piece {
+        let (f, _) = fill::from_text("Piece block Texture A Centre 0 0 0 Size 1 1 1\n");
+        let mut p = f.pieces.into_iter().next().unwrap();
+        p.texture = texture.to_string();
+        p
+    }
+
+    /// #795: the Texture row matches names the way the mesher does, and a new piece skips pieces without a picture.
+    #[test]
+    fn texture_names_match_like_the_mesher() {
+        let set = tex(&["_avs.iff", "_dirt.iff", "Gras2.iff"]);
+        assert_eq!(texture_at(&set, "_Dirt.iff"), Some(1));
+        assert_eq!(texture_at(&set, "gras2"), Some(2));
+        assert_eq!(texture_at(&set, ""), None);
+        assert_eq!(texture_at(&set, "nosuch.iff"), None);
+        // a cloud / object piece (texture "") or a bad name after the last good one is skipped
+        let pieces = [piece("Gras2.iff"), piece(""), piece("nosuch.iff"), piece("")];
+        assert_eq!(default_texture_of(&pieces, &set), "Gras2.iff");
+        assert_eq!(default_texture_of(&[piece("")], &set), "_avs.iff");
+        assert_eq!(default_texture_of(&[], &set), "_avs.iff");
+        assert_eq!(default_texture_of(&[], &[]), "");
+        // the list's own spelling, not the piece's
+        assert_eq!(default_texture_of(&[piece("_Dirt.iff")], &set), "_dirt.iff");
+    }
 
     /// What the cars hit is what the editor draws (#674 phase 3): the eight corners of a block's, a structure's and a stamp
     /// copy's solid box are the corners of its outline; a wall's slab holds the outline's quad.
@@ -3773,7 +3959,7 @@ mod tests {
         let mut e = WorldEdit { file: f, water_sel: Some(0), mode: Mode::Scale, ..Default::default() };
         assert!(!e.dragging());
         let base = e.water_piece().unwrap();
-        e.gdrag = Some(GizmoDrag { axis: 0, base, pivot: Vec3::ZERO, start: 0.0, vertex: None, crest: Vec::new(), axes: fill_gizmo::AXES, len: 1.0 });
+        e.gdrag = Some(GizmoDrag { axis: 0, base, pivot: Vec3::ZERO, start: 0.0, vertex: None, crest: Vec::new(), axes: fill_gizmo::AXES, len: 1.0, mesh: None });
         assert!(e.dragging());
         e.gizmo_release();
         assert!(!e.dragging());
@@ -3846,30 +4032,6 @@ mod tests {
         e.piece_drag(top_ray((450.0, 300.0)), (450.0, 300.0), &|p| Some(p.x * 0.5));
         let Shape::Block { centre, .. } = &e.file.pieces[0].shape else { panic!() };
         assert_eq!(*centre, [5.0, 2.5, 0.0]);
-    }
-
-    #[test]
-    fn skirt_ring_sets_the_radius_and_arrow_the_drop() {
-        let mut e = WorldEdit { sel: Some(0), skirt_base: Some((Vec3::new(10.0, 0.0, 20.0), 0.0)), ..Default::default() };
-        e.file = fill::from_text("Piece skirt Texture A Radius 500 Drop 30\n").0;
-        assert_eq!(e.skirt_target(), Some((Vec3::new(10.0, 0.0, 20.0), 500.0, 30.0, -30.0)));
-        // the camera hangs over the ring's +X point, 100 m up, looking down; 1 px per metre
-        let eye = Vec3::new(510.0, 100.0, 20.0);
-        let project = |p: Vec3| Some((400.0 + (p.x - 510.0), 300.0 + (p.z - 20.0)));
-        let ray = |px: (f32, f32)| (Vec3::new(510.0 + px.0 - 400.0, 100.0, 20.0 + px.1 - 300.0), Vec3::NEG_Y);
-        // the arrow stands at (400, 300); the ring runs down the screen through it: grab the ring 30 px
-        // below, pull 40 m outwards
-        let at = (400.0, 330.0);
-        e.gizmo_hover(eye, &project, at);
-        assert_eq!(e.hot, Some(0));
-        e.gizmo_hover(eye, &project, (400.0, 302.0));
-        assert_eq!(e.hot, Some(1));
-        assert!(e.gizmo_press(eye, &project, at, ray(at)));
-        e.gizmo_drag(ray((at.0 + 40.0, at.1)));
-        let Shape::Skirt { radius, drop } = e.file.pieces[0].shape else { panic!() };
-        assert!((radius - 540.0).abs() < 1.0 && drop == 30.0, "{radius} {drop}");
-        e.gizmo_release();
-        assert_eq!(e.undo.len(), 1);
     }
 
     #[test]

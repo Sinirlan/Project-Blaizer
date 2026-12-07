@@ -274,11 +274,8 @@ fn grass(i_in: GrassOut) -> vec4<f32> {
     if (hr >= 1.0 || alpha <= 0.0 || (!ALPHA_TO_COVERAGE && alpha < 0.5)) {
         discard;
     }
-    // #528 the ground polygon's layer clamped when it stays within one tile, as fs_remaster
-    var tx = textureSampleGrad(tex, samp_hq, i.uv, i.layer, duv_x, duv_y);
-    if (layer_clamps(f32(i.layer))) {
-        tx = textureSampleGrad(tex, samp_hq_clamp, i.uv, i.layer, duv_x, duv_y);
-    }
+    // #528 the ground polygon's layer clamped when it stays within one tile, as fs_remaster (#806 one sample, `cut_sample`)
+    let tx = cut_sample(tex, i.uv, i.layer, duv_x, duv_y, layer_clamps(f32(i.layer)));
     let shade = mix(1.0, mix(r1.z, 1.0, hr) * (1.0 - GRASS_VARY * 0.5 + GRASS_VARY * h2), att);
     let tint = mix(vec3<f32>(1.0), mix(r2.rgb, r3.rgb, r2.w * hr), att);
     // REMASTER unshade (#691 phase B): the ground's colour and shares without the 1998 authored shade, as fs_remaster's world

@@ -4,9 +4,9 @@
 //! width; the left parts share what it leaves, the hint shortened first, then the note (#727).
 
 use egui::{Align, FontId, Galley, Layout, RichText, Ui};
-use motorview::glass_ui::{self, HintPart};
-use motorview::icons;
-use motorview::theme;
+use crate::glass_ui::{self, HintPart};
+use crate::icons;
+use crate::theme;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -19,6 +19,8 @@ pub struct StatusBar<'a> {
     /// the sim is paused / its speed factor (`DebugState`)
     pub paused: bool,
     pub speed: f32,
+    /// the sim's state and speed are shown (not in motorworld, whose race stays paused, #793)
+    pub sim: bool,
     /// the render mode's name (Classic / Remaster)
     pub mode: &'static str,
     /// a background job (the Cine render): its text, progress 0..1 (None: not known) and the flag its cancel button sets
@@ -72,18 +74,20 @@ impl StatusBar<'_> {
                             let (fps, ms) = if self.fps > 0.5 { (format!("{:.0}", self.fps), format!("{:.1} ms", 1000.0 / self.fps)) } else { ("-".into(), "-".into()) };
                             metric(ui, "FPS", &fps);
                             metric(ui, "FRAME", &ms);
-                            glass_ui::status_sep(ui);
-                            metric(ui, "SPEED", &format!("x{}", self.speed));
-                            // blinks while the sim runs (`hudBlink` 1.6 s)
-                            let (text, icon, glow) = if self.paused { ("SIM PAUSED", icons::PAUSE, 1.0) } else { ("SIM RUNNING", icons::PLAY, 0.65 + 0.35 * (std::f64::consts::TAU * ui.input(|i| i.time) / 1.6).cos() as f32) };
-                            if !self.paused {
-                                ui.ctx().request_repaint();
+                            if self.sim {
+                                glass_ui::status_sep(ui);
+                                metric(ui, "SPEED", &format!("x{}", self.speed));
+                                // blinks while the sim runs (`hudBlink` 1.6 s)
+                                let (text, icon, glow) = if self.paused { ("SIM PAUSED", icons::PAUSE, 1.0) } else { ("SIM RUNNING", icons::PLAY, 0.65 + 0.35 * (std::f64::consts::TAU * ui.input(|i| i.time) / 1.6).cos() as f32) };
+                                if !self.paused {
+                                    ui.ctx().request_repaint();
+                                }
+                                ui.scope(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    ui.label(RichText::new(text).font(theme::glass_font(11.0)).color(theme::ORANGE));
+                                    ui.label(RichText::new(icon).size(13.0).color(theme::ORANGE.gamma_multiply(glow)));
+                                });
                             }
-                            ui.scope(|ui| {
-                                ui.spacing_mut().item_spacing.x = 5.0;
-                                ui.label(RichText::new(text).font(theme::glass_font(11.0)).color(theme::ORANGE));
-                                ui.label(RichText::new(icon).size(13.0).color(theme::ORANGE.gamma_multiply(glow)));
-                            });
                             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                 ui.spacing_mut().item_spacing.x = GAP;
                                 // nothing of the left parts is drawn past their room (the sides only: key caps cast a shadow below)

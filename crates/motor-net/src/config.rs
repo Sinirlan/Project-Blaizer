@@ -15,6 +15,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 
 use crate::proto::{CAR_MAX, CHAT_CHARS, DEFAULT_PORT, SERVER_NAME_CHARS, TRACK_MAX};
+use crate::records::TOP_MAX;
 use crate::server::{LogLine, ServerConfig};
 use crate::web::token_problem;
 use crate::wire::clean;
@@ -72,6 +73,8 @@ pub struct Settings {
     pub web_proxy: Option<IpAddr>,
     /// the names besides IP addresses and `localhost` the web page may be opened under (#568), lower case, no trailing dot
     pub web_hosts: Vec<String>,
+    /// this is a development server: its web page shows the blue dev icon (`WebDev`)
+    pub web_dev: bool,
     pub server: ServerConfig,
     /// the folder of the config file while it is read: a relative path in it is meant from there
     base: Option<PathBuf>,
@@ -92,6 +95,7 @@ impl Default for Settings {
             web_users: None,
             web_proxy: None,
             web_hosts: Vec::new(),
+            web_dev: false,
             server: ServerConfig::default(),
             base: None,
         }
@@ -336,6 +340,7 @@ const KEYS: &[Key] = &[
         },
         get: |s| s.web_hosts.join(" "),
     },
+    Key { name: "WebDev", may_be_empty: false, edit: Edit::ReadOnly, set: |s, v| { s.web_dev = on_off(v)?; Ok(()) }, get: |s| on_off_word(s.web_dev) },
     Key { name: "SeatTimeout", may_be_empty: false, edit: Edit::Live, set: |s, v| { s.server.seat_ms = seconds(v, 5, 30)?; Ok(()) }, get: |s| secs(s.server.seat_ms) },
     Key { name: "RejoinTimeout", may_be_empty: false, edit: Edit::Live, set: |s, v| { s.server.rejoin_ms = seconds(v, 30, 300)?; Ok(()) }, get: |s| secs(s.server.rejoin_ms) },
     // the timing and the recording rules are copied into a room when it is made: live for new rooms
@@ -362,6 +367,13 @@ const KEYS: &[Key] = &[
     Key { name: "DailyDir", may_be_empty: true, edit: Edit::ReadOnly, set: |s, v| { s.server.daily.dir = path(s, v); Ok(()) }, get: |s| path_text(&s.server.daily.dir) },
     Key { name: "DailyMax", may_be_empty: false, edit: Edit::Restart, set: |s, v| { s.server.daily.max = whole(v, 1, 1024)? as usize; Ok(()) }, get: |s| s.server.daily.max.to_string() },
     Key { name: "DailyGrace", may_be_empty: false, edit: Edit::Restart, set: |s, v| { s.server.daily.grace_ms = whole(v, 0, 240)? * 60_000; Ok(()) }, get: |s| (s.server.daily.grace_ms / 60_000).to_string() },
+    Key { name: "FeedFile", may_be_empty: true, edit: Edit::ReadOnly, set: |s, v| { s.server.daily.feed = path(s, v); Ok(()) }, get: |s| path_text(&s.server.daily.feed) },
+    Key { name: "Records", may_be_empty: false, edit: Edit::Restart, set: |s, v| { s.server.records = on_off(v)?; Ok(()) }, get: |s| on_off_word(s.server.records) },
+    Key { name: "RecordsDir", may_be_empty: true, edit: Edit::ReadOnly, set: |s, v| { s.server.records_dir = path(s, v); Ok(()) }, get: |s| path_text(&s.server.records_dir) },
+    Key { name: "RecordsTop", may_be_empty: false, edit: Edit::Live, set: |s, v| { s.server.records_top = whole(v, 1, TOP_MAX as u64)? as usize; Ok(()) }, get: |s| s.server.records_top.to_string() },
+    // #835: a room takes `Upload` when it is made; the folder is read at the start
+    Key { name: "Upload", may_be_empty: false, edit: Edit::Live, set: |s, v| { s.server.upload = on_off(v)?; Ok(()) }, get: |s| on_off_word(s.server.upload) },
+    Key { name: "UploadDir", may_be_empty: true, edit: Edit::ReadOnly, set: |s, v| { s.server.upload_dir = path(s, v); Ok(()) }, get: |s| path_text(&s.server.upload_dir) },
 ];
 
 /// A key as it is compared: no case, no dashes or underscores (so `--max-sessions` is `MaxSessions`).
@@ -423,12 +435,21 @@ impl Settings {
         (k.set)(self, value).map_err(|e| format!("{}: {e}", k.name))
     }
 
-    /// What the keys are wrong about together, after the file and the flags: `Daily On` needs `DailyDir`, and the
-    /// bank holds at least a day's attempts.
+    /// What the keys are wrong about together, after the file and the flags: `Daily On` needs `DailyDir`,
+    /// `Records On` needs `RecordsDir` (#816), `Upload On` needs `UploadDir` (#835), and the bank holds at least a day's attempts.
     pub fn check(&self) -> Result<(), String> {
         let d = &self.server.daily;
         if d.on && d.dir.is_none() {
             return Err("Daily On needs DailyDir: the folder where the weekly challenge keeps its players and weeks".into());
+        }
+        if d.feed.is_some() && !d.on {
+            return Err("FeedFile needs Daily On: the feed tells what happens in the weekly challenge".into());
+        }
+        if self.server.records && self.server.records_dir.is_none() {
+            return Err("Records On needs RecordsDir: the folder where the official times are kept".into());
+        }
+        if self.server.upload && self.server.upload_dir.is_none() {
+            return Err("Upload On needs UploadDir: the folder where the race reports wait for the uploader".into());
         }
         if d.bank < d.attempts {
             return Err(format!("DailyBank {} is less than DailyAttempts {}: the bank has to hold at least one day's attempts", d.bank, d.attempts));
@@ -488,7 +509,7 @@ pub struct KeyInfo {
 fn choices(name: &str) -> &'static [&'static str] {
     match name {
         "LogLevel" => &["quiet", "normal", "verbose"],
-        "LogFiles" | "Record" | "Telemetry" | "Daily" | "DailyBlind" => &["On", "Off"],
+        "LogFiles" | "Record" | "Telemetry" | "Daily" | "DailyBlind" | "Records" | "Upload" => &["On", "Off"],
         _ => &[],
     }
 }
@@ -628,14 +649,27 @@ mod tests {
         assert_eq!(s.server.limits, Limits::default());
     }
 
+    /// #835: `Upload On` without a folder is a start-up error, like `Records On`.
+    #[test]
+    fn upload_needs_its_folder() {
+        let mut s = parse("Upload on");
+        assert!(s.check().unwrap_err().starts_with("Upload On needs UploadDir"));
+        s.set("UploadDir", "outbox").unwrap();
+        assert_eq!(s.check(), Ok(()));
+        assert_eq!(parse("").check(), Ok(()));
+    }
+
     #[test]
     fn every_key_sets_its_field() {
         let s = parse(
             "Port 17000\nBind 127.0.0.1\nName Night Shift\nMotd Welcome, drive safe!\nMaxSessions 8\nMaxClients 40\nMaxPerAddress 4\n\
              LogLevel quiet\nBanFile bans.txt\nSeatTimeout 12.5\nRejoinTimeout 120\nReadyDelay 3\nLoadTimeout 90\nStartLead 14\nFinishTimeout 45\nMinLap 0\n\
              Record off\nRecordMaxMb 32\nRecordDir races\nRecordKeep 5\nTapeRate 64\n\
-             Daily on\nDailyTracks 2, 4 6,4\nDailyCars 14 1\nDailyRain 60\nDailyAttempts 5\nDailyBank 20\nDailyBlind off\nDailyTapeMb 16\nDailyDir weekly\nDailyMax 12\nDailyGrace 45",
+             Daily on\nDailyTracks 2, 4 6,4\nDailyCars 14 1\nDailyRain 60\nDailyAttempts 5\nDailyBank 20\nDailyBlind off\nDailyTapeMb 16\nDailyDir weekly\nDailyMax 12\nDailyGrace 45\nFeedFile feeds/week.txt\nRecords on\nRecordsDir records\nRecordsTop 25\nUpload on\nUploadDir outbox",
         );
+        assert_eq!((s.server.records, s.server.records_dir.as_deref(), s.server.records_top), (true, Some(Path::new("records")), 25));
+        assert_eq!((s.server.upload, s.server.upload_dir.as_deref()), (true, Some(Path::new("outbox"))));
+        assert_eq!(s.server.daily.feed.as_deref(), Some(Path::new("feeds/week.txt")));
         assert_eq!((s.port, s.bind.to_string(), s.log), (17000, "127.0.0.1".into(), LogLevel::Quiet));
         let c = &s.server;
         assert_eq!((c.name.as_str(), c.motd.as_str()), ("Night Shift", "Welcome, drive safe!"));
@@ -718,7 +752,7 @@ mod tests {
     #[test]
     fn every_key_is_known_and_the_names_are_unique() {
         let names = key_names();
-        assert_eq!(names.len(), 43);
+        assert_eq!(names.len(), 50);
         for n in &names {
             assert!(Settings::knows(n), "{n}");
             assert_eq!(names.iter().filter(|m| canon(m) == canon(n)).count(), 1, "{n} twice");
@@ -832,7 +866,7 @@ mod tests {
              LogLevel quiet\nLogFiles off\nLogDir logs\nLogKeep 30\nBanFile bans.txt\nWebPort 16080\nWebToken 0123456789abcdef-XYZ\nWebUsers u.txt\nWebProxy 127.0.0.1\nWebHosts A.example b.example\n\
              SeatTimeout 12.5\nRejoinTimeout 120\nReadyDelay 3\nLoadTimeout 90\nStartLead 14\nFinishTimeout 45\nMinLap 0\n\
              Record off\nRecordMaxMb 32\nRecordDir races\nRecordKeep 5\nTapeRate 64\n\
-             Daily on\nDailyTracks 2, 4 6,4\nDailyCars 14 1\nDailyRain 60\nDailyAttempts 5\nDailyBank 20\nDailyBlind off\nDailyTapeMb 16\nDailyDir weekly\nDailyMax 12\nDailyGrace 45",
+             Daily on\nDailyTracks 2, 4 6,4\nDailyCars 14 1\nDailyRain 60\nDailyAttempts 5\nDailyBank 20\nDailyBlind off\nDailyTapeMb 16\nDailyDir weekly\nDailyMax 12\nDailyGrace 45\nFeedFile feeds/week.txt",
         );
         for s in [Settings::default(), full.clone()] {
             for n in key_names().into_iter().filter(|&n| n != "WebToken") {
@@ -855,7 +889,7 @@ mod tests {
     fn the_web_page_knows_every_key() {
         let info = key_info();
         let count = |e| info.iter().filter(|k| k.edit == e).count();
-        assert_eq!((count(Edit::Live), count(Edit::Restart), count(Edit::ReadOnly)), (16, 15, 12));
+        assert_eq!((count(Edit::Live), count(Edit::Restart), count(Edit::ReadOnly)), (18, 16, 16));
         for k in &info {
             assert!(!k.group.is_empty() && !k.help.is_empty(), "{} has no group or help", k.name);
             for c in k.choices {
@@ -869,7 +903,7 @@ mod tests {
         for n in ["Record", "RecordMaxMb", "RecordDir", "RecordKeep", "TapeRate"] {
             assert_eq!(of(n).group, "Race recording", "{n}");
         }
-        for n in ["Daily", "DailyTracks", "DailyCars", "DailyRain", "DailyAttempts", "DailyBank", "DailyBlind", "DailyTapeMb", "DailyDir", "DailyMax", "DailyGrace"] {
+        for n in ["Daily", "DailyTracks", "DailyCars", "DailyRain", "DailyAttempts", "DailyBank", "DailyBlind", "DailyTapeMb", "DailyDir", "DailyMax", "DailyGrace", "FeedFile"] {
             assert_eq!(of(n).group, "Weekly challenge", "{n}");
         }
         assert!(of("Port").help.starts_with("The UDP port the games connect to."), "{}", of("Port").help);
@@ -877,7 +911,13 @@ mod tests {
         assert!(of("WebToken").help.starts_with("The admin token"), "{}", of("WebToken").help);
         assert!(of("LogLevel").help.contains("\nnormal: also who connects"), "{}", of("LogLevel").help);
         // the web interface's own keys, the files and folders and where it listens are never changed from the page
-        for n in ["Port", "Bind", "BanFile", "WebPort", "WebBind", "WebToken", "WebUsers", "WebProxy", "WebHosts", "RecordDir", "DailyDir", "LogDir"] {
+        for n in ["Records", "RecordsDir", "RecordsTop"] {
+            assert_eq!(of(n).group, "Records", "{n}");
+        }
+        for n in ["Upload", "UploadDir"] {
+            assert_eq!(of(n).group, "Upload", "{n}");
+        }
+        for n in ["Port", "Bind", "BanFile", "WebPort", "WebBind", "WebToken", "WebUsers", "WebProxy", "WebHosts", "RecordDir", "DailyDir", "FeedFile", "LogDir", "RecordsDir", "UploadDir"] {
             assert_eq!(of(n).edit, Edit::ReadOnly, "{n}");
         }
     }
@@ -935,6 +975,8 @@ mod tests {
         assert_eq!((s.server.record, s.server.tape_rate), (d.server.record, d.server.tape_rate));
         assert_eq!((&s.server.record_dir, s.server.record_keep), (&d.server.record_dir, d.server.record_keep));
         assert_eq!(s.server.daily, d.server.daily);
+        assert_eq!((s.server.records, &s.server.records_dir, s.server.records_top), (d.server.records, &d.server.records_dir, d.server.records_top));
+        assert_eq!((s.server.upload, &s.server.upload_dir), (d.server.upload, &d.server.upload_dir));
         assert_eq!((&s.web_token, &s.web_users, s.web_proxy, &s.web_hosts), (&d.web_token, &d.web_users, d.web_proxy, &d.web_hosts));
         // and every key is in it, by name, so that nobody has to look the others up
         let file = include_str!("../../../docs/server/motorhead-server.cfg");

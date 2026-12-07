@@ -85,10 +85,69 @@ pub(crate) fn need(cmd: &Admin) -> Role {
         Admin::Kick(_) | Admin::CloseSession(_) | Admin::Ban(_) | Admin::Unban(_) | Admin::Say(_) => Role::Moderator,
         // #578: looking at the weekly challenge and striking a time; changing what it is played with is the admin's
         Admin::Daily | Admin::DailyStrike(_) | Admin::DailyReplay(_) => Role::Moderator,
-        Admin::SetMotd(_) | Admin::DailyReroll | Admin::DailyPin(_) | Admin::DailyRelease(_) => Role::Admin,
+        // #816: like a weekly strike
+        Admin::RecordsStrike(_) => Role::Moderator,
+        Admin::SetMotd(_) | Admin::DailyReroll | Admin::DailyPin(_) | Admin::DailyUnpin | Admin::DailyRelease(_) => Role::Admin,
         // #634: never parsed from a request; `/api/settings` lets the owner token alone send it
         Admin::Configure(_) => Role::Admin,
     }
+}
+
+/// #817: the words of the web console that are not an `Admin` command. `status` and `help` only read, but `status`
+/// shows addresses, so both need a moderator; `quit` is the program's own console.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Word {
+    Status,
+    Help,
+    Quit,
+}
+
+impl Word {
+    pub(crate) fn of(line: &str) -> Option<Word> {
+        match line.trim() {
+            "status" => Some(Word::Status),
+            "help" | "?" => Some(Word::Help),
+            "quit" | "exit" => Some(Word::Quit),
+            _ => None,
+        }
+    }
+}
+
+/// The least role that may use the console's own words.
+pub(crate) const WORD_ROLE: Role = Role::Moderator;
+
+/// What the web console's `help` lists: the usage, a line that parses as it (the test checks its role against `need`)
+/// and the least role. The words first, then the commands as `ADMIN_COMMANDS` names them.
+const HELP: &[(&str, &str, Role)] = &[
+    ("status", "status", WORD_ROLE),
+    ("help", "help", WORD_ROLE),
+    ("kick ID", "kick 1", Role::Moderator),
+    ("close ID", "close 1", Role::Moderator),
+    ("ban IP", "ban 192.0.2.1", Role::Moderator),
+    ("unban IP", "unban 192.0.2.1", Role::Moderator),
+    ("say TEXT", "say hi", Role::Moderator),
+    ("daily", "daily", Role::Moderator),
+    ("daily strike NAME", "daily strike Ann", Role::Moderator),
+    ("daily replay NAME", "daily replay Ann", Role::Moderator),
+    ("records strike NAME", "records strike Ann", Role::Moderator),
+    ("motd [TEXT]", "motd hi", Role::Admin),
+    ("daily reroll", "daily reroll", Role::Admin),
+    ("daily pin ID", "daily pin 1", Role::Admin),
+    ("daily unpin", "daily unpin", Role::Admin),
+    ("daily release NAME", "daily release Ann", Role::Admin),
+];
+
+/// The answer to `help`: the commands this caller may send.
+pub(crate) fn help_text(caller: &Caller) -> String {
+    let mut text = String::from("commands you may send (ids as status shows them):");
+    for (usage, _, role) in HELP {
+        if caller.may(*role) {
+            text.push_str("\n  ");
+            text.push_str(usage);
+        }
+    }
+    text.push_str("\nquit works only on the server's own console.");
+    text
 }
 
 /// A command for the log, spelled by the server from what it understood, never the request's own text. What was
@@ -107,8 +166,10 @@ pub(crate) fn describe(cmd: &Admin) -> String {
         Admin::DailyReplay(name) => format!("daily replay {name}"),
         Admin::DailyReroll => "daily reroll".to_owned(),
         Admin::DailyPin(id) => format!("daily pin {id}"),
+        Admin::DailyUnpin => "daily unpin".to_owned(),
         Admin::DailyRelease(name) => format!("daily release {name}"),
         Admin::Configure(_) => "settings".to_owned(),
+        Admin::RecordsStrike(name) => format!("records strike {name}"),
     }
 }
 
@@ -297,6 +358,29 @@ impl Sessions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #817: `help` lists what the roles may send, and `need` is where that is decided.
+    #[test]
+    fn the_help_table_agrees_with_the_roles() {
+        for (usage, example, role) in HELP {
+            let wanted = match Word::of(example) {
+                Some(_) => WORD_ROLE,
+                None => need(&Admin::parse(example).unwrap_or_else(|e| panic!("{example}: {e}"))),
+            };
+            assert_eq!(wanted, *role, "{usage}");
+        }
+        // every verb and sub-verb the parser names (the lower-case words; the arguments are upper-case) is in the table
+        let words = crate::server::ADMIN_COMMANDS.split(|c: char| !c.is_ascii_alphabetic()).filter(|w| !w.is_empty() && w.chars().all(|c| c.is_ascii_lowercase()));
+        for word in words {
+            assert!(HELP.iter().any(|(usage, _, _)| usage.split_whitespace().any(|t| t == word)), "{word} is not in HELP");
+        }
+        let moderator = Caller::Account { name: "m".into(), role: Role::Moderator, change: false };
+        let (m, o) = (help_text(&moderator), help_text(&Caller::Owner));
+        assert!(m.contains("records strike NAME") && !m.contains("daily pin ID") && !m.contains("motd"), "{m}");
+        assert!(o.contains("daily pin ID") && o.contains("motd [TEXT]") && o.ends_with("own console."), "{o}");
+        assert_eq!(Word::of(" status "), Some(Word::Status));
+        assert_eq!(Word::of("daily"), None);
+    }
 
     fn account(name: &str, role: Role, generation: u64) -> Account {
         Account { name: name.into(), role, hash: String::new(), change: None, generation }
@@ -519,7 +603,8 @@ mod tests {
         assert_eq!(describe(&Admin::parse("daily release Zbigniew Wodecki III").unwrap()), "daily release Zbigniew Wodeck");
         assert_eq!(describe(&Admin::parse("daily pin 12").unwrap()), "daily pin 12");
         assert_eq!(describe(&Admin::parse("daily reroll").unwrap()), "daily reroll");
-        for bad in ["daily strike", "daily replay", "daily pin x", "daily reroll now", "daily what"] {
+        assert_eq!((describe(&Admin::parse("daily unpin").unwrap()), need(&Admin::DailyUnpin)), ("daily unpin".to_owned(), Role::Admin));
+        for bad in ["daily strike", "daily replay", "daily pin x", "daily reroll now", "daily unpin 3", "daily what"] {
             assert!(Admin::parse(bad).is_err(), "{bad}");
         }
         assert_eq!((need(&Admin::Daily), need(&Admin::DailyStrike("A".into())), need(&Admin::DailyReroll), need(&Admin::DailyPin(1)), need(&Admin::DailyRelease("A".into()))), (Role::Moderator, Role::Moderator, Role::Admin, Role::Admin, Role::Admin));

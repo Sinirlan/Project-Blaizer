@@ -26,7 +26,7 @@ fn scene_validates_with_the_stub_and_with_ray_queries() {
     let stub = validate("scene (rt_stub.wgsl)", &motorview::shaders::scene());
     let rt = validate("scene_rt (rt.wgsl)", &motorview::shaders::scene_rt());
     for m in [&stub, &rt] {
-        for entry in ["vs_remaster", "vs_remaster_world", "fs_remaster", "fs_remaster_shade"] {
+        for entry in ["vs_remaster", "vs_remaster_world", "fs_remaster", "fs_remaster_shade", "fs_glass_depth", "fs_sun_pre"] {
             assert!(m.entry_points.iter().any(|e| e.name == entry), "no entry point {entry}");
         }
     }
@@ -51,6 +51,28 @@ fn rtao_validates() {
 fn fog_rt_validates() {
     let m = validate("fog_rt", &motorview::shaders::fog_rt());
     assert!(m.entry_points.iter().any(|e| e.name == "cs_fog_lights"), "no entry point cs_fog_lights");
+}
+
+/// (#761 phase 2) the sun mask's trace and filter passes
+#[test]
+fn sun_mask_validates() {
+    let m = validate("sun_mask", &motorview::shaders::sun_mask());
+    for entry in ["cs_sun_trace", "cs_sun_blur_h", "cs_sun_blur_v"] {
+        assert!(m.entry_points.iter().any(|e| e.name == entry), "no entry point {entry}");
+    }
+}
+
+/// (#801) the glass glare passes, and (#842 phases 2-3) the emissive lights passes built on their module
+#[test]
+fn glare_and_emissive_validate() {
+    let m = validate("glare", &motorview::shaders::glare());
+    for entry in ["cs_glare", "cs_glare_refine"] {
+        assert!(m.entry_points.iter().any(|e| e.name == entry), "no entry point {entry}");
+    }
+    let m = validate("emissive", &motorview::shaders::emissive());
+    for entry in ["cs_emissive", "cs_emissive_blur_h", "cs_emissive_blur_v"] {
+        assert!(m.entry_points.iter().any(|e| e.name == entry), "no entry point {entry}");
+    }
 }
 
 #[test]

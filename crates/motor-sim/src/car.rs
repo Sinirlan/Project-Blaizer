@@ -227,6 +227,64 @@ motor_tune::tunable! {
 }
 
 motor_tune::tunable! {
+    /// Rain (#744 phase 3, our design): the drag of standing water, as the deceleration of a car with all four wheels in
+    /// 1 cm of water at 100 km/h (m/s²). Each wheel adds a quarter, by its depth (`WATER_DRAG_DEPTH` at most) and the
+    /// square of the speed (`WATER_DRAG_SPEED_CAP` at most); a wheel on one side only turns the nose towards the water
+    /// [I: for playtest].
+    /// range: 0..15
+    /// unit: m/s²
+    /// area: Physics/Wet
+    pub WATER_DRAG: f32 = 3.0;
+    /// Rain (#744): deeper water than this drags no more (m) [I].
+    /// range: 0.005..0.12
+    /// unit: m
+    /// area: Physics/Wet
+    pub WATER_DRAG_DEPTH: f32 = 0.03;
+    /// Rain (#744): the drag's speed term, `(v / 100 km/h)^2`, stops growing here (2.25 = 150 km/h): a faster tyre rides
+    /// up on the water [I].
+    /// range: 1..6
+    /// area: Physics/Wet
+    pub WATER_DRAG_SPEED_CAP: f32 = 2.25;
+    /// Rain (#744): a tyre starts to float (aquaplane) in water this deep (m); fully at `WATER_FLOAT_DEPTH_HI` [I].
+    /// range: 0..0.05
+    /// unit: m
+    /// area: Physics/Wet
+    pub WATER_FLOAT_DEPTH_LO: f32 = 0.005;
+    /// Rain (#744): the depth at which a fast tyre floats fully (m) [I].
+    /// range: 0.002..0.12
+    /// unit: m
+    /// area: Physics/Wet
+    pub WATER_FLOAT_DEPTH_HI: f32 = 0.02;
+    /// Rain (#744): a tyre in deep water starts to float from this forward speed (m/s; 25 = 90 km/h) [I: tuned in
+    /// phase 5].
+    /// range: 5..60
+    /// unit: m/s
+    /// area: Physics/Wet
+    pub WATER_FLOAT_SPEED_LO: f32 = 25.0;
+    /// Rain (#744): the forward speed at which a tyre in deep water floats fully (m/s; 42 = 150 km/h) [I: tuned in
+    /// phase 5].
+    /// range: 6..80
+    /// unit: m/s
+    /// area: Physics/Wet
+    pub WATER_FLOAT_SPEED_HI: f32 = 42.0;
+    /// Rain (#744): the share of the sideways grip, the braking and the slide limits a car loses with all its wheels
+    /// floating (the mean float of the wheels down scales the retention exponents, as `WET_LATERAL` does) [I].
+    /// range: 0..1
+    /// area: Physics/Wet
+    pub WATER_FLOAT_GRIP: f32 = 0.6;
+    /// Rain (#744): the share of its steering force a fully floating front tyre loses [I].
+    /// range: 0..1
+    /// area: Physics/Wet
+    pub WATER_FLOAT_STEER: f32 = 0.7;
+}
+
+/// 0 at `lo`, 1 at `hi`, smooth in between (GLSL `smoothstep`).
+pub(crate) fn smoothstep(lo: f32, hi: f32, x: f32) -> f32 {
+    let t = ((x - lo) / (hi - lo).max(1e-6)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+motor_tune::tunable! {
     /// CHEAT greatscott (ours, 08 §8.14): a hovering car starts sliding at this share of the normal sideways speed and
     /// yaw (`Car::grip`'s slide limits), on every surface; with rain it multiplies the wet factor [design choice].
     /// range: 0.3..1
@@ -646,6 +704,12 @@ pub struct Car {
     /// Rain (#736): how open to the sky the road under each wheel was in the last grip step (`Shelter::open_at`, 0 under
     /// cover .. 1 open); 1 in a dry race, without the shelter grip and for a wheel in the air. The Rivals driver reads it
     pub wheel_open: [f32; 4],
+    /// Rain (#744 phase 3): how deep the water stood under each wheel in the last grip step (m, `WaterMap::depth_at`);
+    /// 0 in a dry race, without the water drag and for a wheel in the air
+    pub wheel_water: [f32; 4],
+    /// Rain (#744): how far each tyre floated on that water in the last grip step (0 .. 1 aquaplaning, by depth and
+    /// forward speed: `WATER_FLOAT_*`); the next step's steering force of a front tyre reads it
+    pub wheel_float: [f32; 4],
     /// largest closing speed (m/s) removed by hull collisions during the last frame
     pub impact: f32,
     /// strongest hit against another body (prop or car) during the last frame: rb+0x08 /
@@ -800,6 +864,8 @@ impl Car {
             wheel_mat: [None; 4],
             wheel_ground: [None; 4],
             wheel_open: [1.0; 4],
+            wheel_water: [0.0; 4],
+            wheel_float: [0.0; 4],
             impact: 0.0,
             bump: None,
             world_hits: [None; 2],
@@ -1287,6 +1353,11 @@ impl Car {
                 self.bump_phase += h * 8.0;
                 // the turn reduction of a sliding car eases with the slide amount (10/slide, at most 1)
                 scale[i] *= if self.sliding { mat.spin_turn_reduce * (10.0 / self.slide).clamp(0.0, 1.0) } else { mat.nospin_turn_reduce };
+                // Rain (#744 phase 3): a floating front tyre steers less (its float of the previous step, as the
+                // materials here are the previous call's); none floats in a dry race, so nothing changes there
+                if i < 2 && self.wheel_float[i] > 0.0 {
+                    scale[i] *= 1.0 - WATER_FLOAT_STEER.get() * self.wheel_float[i];
+                }
                 if self.wheelspin && self.gear > 0 && !self.clutch {
                     // wheelspin (0x47e06a, 0x47e087): less lateral grip, and the rear hubs shake
                     scale[i] *= 0.8;
@@ -1459,6 +1530,8 @@ impl Car {
         if on.is_empty() {
             // airborne (0x47ebb3)
             self.sliding = false;
+            // (#744: no water under a wheel in the air)
+            (self.wheel_water, self.wheel_float) = ([0.0; 4], [0.0; 4]);
             // CLASSIC 0x47ebb3: upside down against the world (c[0xa4], set by `end_substep`) the car
             // freezes, in place of the damping below (0.001 = 0x4d7e26, 0.01 = 0x4d7e2e). The air
             // levelling (ours) is skipped too: a car on its roof is the 2 s flip reset's (0x40d854)
@@ -1512,6 +1585,15 @@ impl Car {
         } else {
             (sl, rl)
         };
+        // Rain (#744 phase 3): the water under the wheels; a floating car (`float` > 0) slides sooner and holds less.
+        // No water (a dry race, an old replay, no wheel in a puddle) runs the exact float operations of before
+        let float = self.water_under(w);
+        let (sl, rl) = if float > 0.0 {
+            let k = 1.0 - WATER_FLOAT_GRIP.get() * float;
+            (sl * k, rl * k)
+        } else {
+            (sl, rl)
+        };
         // CHEAT greatscott (ours): a hovering car slides sooner and glides on every surface; off, no float operation of
         // before changes
         let (sl, rl) = if w.hover { (sl * HOVER_SLIDE.get(), rl * HOVER_SLIDE.get()) } else { (sl, rl) };
@@ -1559,11 +1641,22 @@ impl Car {
         let (x, z, r) = (x.max(0.0), z.max(0.0), r.max(0.0));
         if wet > 0.0 || w.hover {
             // Rain (#201): an exponent on the retention scales its rate, so `WET_BRAKE` lengthens the braking too (the brake
-            // works through `a` inside `z`); greatscott's factors multiply in the same way (1.0 without it: exact)
+            // works through `a` inside `z`); greatscott's factors multiply in the same way (1.0 without it: exact).
             let rate = |k: f32| 1.0 + (k - 1.0) * wet;
             let (hl, hb) = if w.hover { (HOVER_LATERAL.get(), HOVER_BRAKE.get()) } else { (1.0, 1.0) };
-            self.vel.x *= x.powf(h * rate(WET_LATERAL.get()) * hl);
-            self.vel.z *= z.powf(h * rate(WET_BRAKE.get()) * hb);
+            if float > 0.0 {
+                // #744 phase 3: floating tyres hold sideways and brake at `1 - WATER_FLOAT_GRIP x float` of that. Only the
+                // brake's share of `z` goes light: the rolling share keeps its rate (the water's drag is `water_drag`'s)
+                let fl = 1.0 - WATER_FLOAT_GRIP.get() * float;
+                let (hl, hb) = (h * rate(WET_LATERAL.get()) * hl, h * rate(WET_BRAKE.get()) * hb);
+                let roll = cap(if self.sliding { avg(|m| m.z_spin) } else { avg(|m| m.z_nospin) } * zk).max(0.0);
+                let brake = if roll > 0.0 { (z / roll).min(1.0) } else { 1.0 };
+                self.vel.x *= x.powf(hl * fl);
+                self.vel.z *= roll.powf(hb) * brake.powf(hb * fl);
+            } else {
+                self.vel.x *= x.powf(h * rate(WET_LATERAL.get()) * hl);
+                self.vel.z *= z.powf(h * rate(WET_BRAKE.get()) * hb);
+            }
         } else {
             self.vel.x *= x.powf(h);
             self.vel.z *= z.powf(h);
@@ -1574,6 +1667,53 @@ impl Car {
         self.ang.x *= pitch_roll;
         self.ang.y *= r.powf(h);
         self.ang.z *= pitch_roll;
+        self.water_drag(h);
+    }
+
+    /// Rain (#744 phase 3): read the water under each wheel down (`wheel_water`) and how far its tyre floats on it at the
+    /// car's forward speed (`wheel_float`); returns the mean float of the wheels down. All 0 without water to drag (a
+    /// dry race, `World::water_drag` off, the greatscott hover).
+    fn water_under(&mut self, w: &World) -> f32 {
+        self.wheel_water = [0.0; 4];
+        self.wheel_float = [0.0; 4];
+        let Some(map) = w.water.as_deref().filter(|_| w.wet && w.water_drag && !w.hover) else { return 0.0 };
+        let (mut sum, mut n) = (0.0f32, 0u32);
+        let fast = smoothstep(WATER_FLOAT_SPEED_LO.get(), WATER_FLOAT_SPEED_HI.get(), self.vel.z.abs());
+        for i in 0..4 {
+            let Some((p, _)) = self.wheel_ground[i].filter(|_| self.wheel_mat[i].is_some()) else { continue };
+            n += 1;
+            let d = map.depth_at(&w.water_state, p);
+            if d > 0.0 {
+                self.wheel_water[i] = d;
+                self.wheel_float[i] = smoothstep(WATER_FLOAT_DEPTH_LO.get(), WATER_FLOAT_DEPTH_HI.get(), d) * fast;
+                sum += self.wheel_float[i];
+            }
+        }
+        if sum > 0.0 { sum / n as f32 } else { 0.0 }
+    }
+
+    /// Rain (#744 phase 3, our design): the standing water pushes back on each wheel in it, by its depth and the square
+    /// of the forward speed (`WATER_DRAG*`), never past a stop; the pushes about the centre of mass turn the car towards
+    /// the wetter side. APPROX: along the car only, and only the yaw of it (no pitch).
+    fn water_drag(&mut self, h: f32) {
+        if self.wheel_water == [0.0; 4] {
+            return;
+        }
+        let v = self.vel.z;
+        let speed = ((v / 27.78) * (v / 27.78)).min(WATER_DRAG_SPEED_CAP.get().max(0.0));
+        let (mut dv, mut yaw) = (0.0f32, 0.0f32);
+        for i in 0..4 {
+            let d = self.wheel_water[i];
+            if d <= 0.0 {
+                continue;
+            }
+            let a = WATER_DRAG.get() * 0.25 * d.min(WATER_DRAG_DEPTH.get()) / 0.01 * speed;
+            dv += a;
+            let f = Vec3::new(0.0, 0.0, -v.signum() * self.p.mass * a);
+            yaw += (self.p.wheels[i] - self.p.com).cross(f).y;
+        }
+        self.vel.z = if v > 0.0 { (v - dv * h).max(0.0) } else { (v + dv * h).min(0.0) };
+        self.ang.y += yaw / self.p.inertia().y * h;
     }
 
     /// Hull test points in body space: 4 corners at CoM height and the three roof points when
@@ -2064,6 +2204,136 @@ pub(crate) mod tests {
         let half = run(&race);
         let speed = |r: &(Vec3, Vec3, Vec3, Mat3)| r.1.z;
         assert!(speed(&half) < speed(&wet) && speed(&half) > speed(&dry), "half open between: {} {} {}", speed(&dry), speed(&half), speed(&wet));
+    }
+
+    /// #744 phase 3: the track 2 grid car settled on its wheels, in a wet race (needs the install: `None` without it).
+    fn water_start() -> Option<(crate::session::Race, Car)> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../installed_game");
+        if !root.exists() {
+            return None;
+        }
+        let mut race = crate::session::Race::load_with(&root, 2, &[1], None, Some(1), crate::session::Difficulty::Hard).unwrap();
+        let mut start = race.racers[0].car.clone();
+        for _ in 0..120 {
+            start.step_frame(1.0 / 60.0, Input::default(), &race.world);
+        }
+        race.world.wet = true;
+        race.world.water = None;
+        Some((race, start))
+    }
+
+    /// #744 phase 3: a full pool `depth` deep (a flat bed at the car's ground height less `depth`) where `wet(ahead, side)`
+    /// holds, in metres along and across the car `start` from its position; the rest of a 120 m square round it is dry
+    /// road at the ground height, draining off its edges.
+    fn pool(start: &Car, depth: f32, wet: impl Fn(f32, f32) -> bool) -> (std::sync::Arc<crate::water::WaterMap>, crate::water::WaterState) {
+        let cell = 0.5;
+        let y = start.wheel_ground.iter().flatten().map(|g| g.0.y).sum::<f32>() / 4.0;
+        let (fwd, right) = (start.rot.z_axis, start.rot.x_axis);
+        let (cx, cz) = ((start.pos.x / cell).round() as i32, (start.pos.z / cell).round() as i32);
+        let mut samples = Vec::new();
+        for ix in cx - 120..cx + 120 {
+            for iz in cz - 120..cz + 120 {
+                let d = Vec3::new((ix as f32 + 0.5) * cell, 0.0, (iz as f32 + 0.5) * cell) - Vec3::new(start.pos.x, 0.0, start.pos.z);
+                samples.push((ix, iz, if wet(d.dot(fwd), d.dot(right)) { y - depth } else { y }));
+            }
+        }
+        let map = crate::water::WaterMap::from_samples(cell, samples, |_, _| false, |_| 1.0);
+        let mut s = map.empty_state(0);
+        map.step(&mut s, 0.01, 10_000.0);
+        (std::sync::Arc::new(map), s)
+    }
+
+    /// #744 phase 3: a car coasting through a puddle loses more speed than on the wet road; with the water drag off (an
+    /// old replay) or in a dry race the map changes nothing, bit for bit.
+    #[test]
+    fn a_puddle_drags_the_car() {
+        let Some((mut race, start)) = water_start() else { return };
+        let run = |race: &crate::session::Race| {
+            let mut c = start.clone();
+            c.vel.z = 30.0;
+            let mut wet_steps = 0;
+            for _ in 0..40 {
+                c.step_frame(1.0 / 60.0, Input::default(), &race.world);
+                wet_steps += usize::from(c.wheel_water.iter().any(|&d| d > 0.005));
+            }
+            (c.pos, c.vel, c.ang, c.rot, wet_steps)
+        };
+        let road = run(&race);
+        let dry_road = {
+            race.world.wet = false;
+            let r = run(&race);
+            race.world.wet = true;
+            r
+        };
+        (race.world.water, race.world.water_state) = {
+            let (m, s) = pool(&start, 0.01, |a, side| (3.0..40.0).contains(&a) && side.abs() < 10.0);
+            (Some(m), s)
+        };
+        let puddle = run(&race);
+        assert!(puddle.4 > 20, "the car ran through the water: {} steps", puddle.4);
+        assert!(puddle.1.z < road.1.z - 0.3, "the puddle slowed it: {} m/s, the road {}", puddle.1.z, road.1.z);
+        race.world.water_drag = false;
+        assert_eq!(run(&race), road, "the water drag off: the wet car of before");
+        race.world.water_drag = true;
+        race.world.wet = false;
+        assert_eq!(run(&race), dry_road, "a dry race: the map does nothing");
+    }
+
+    /// #744 phase 3: water under the wheels of one side turns the nose towards it.
+    #[test]
+    fn a_puddle_on_one_side_tugs_towards_it() {
+        let Some((mut race, start)) = water_start() else { return };
+        let turn = |race: &crate::session::Race| {
+            let mut c = start.clone();
+            c.vel.z = 30.0;
+            for _ in 0..30 {
+                c.step_frame(1.0 / 60.0, Input::default(), &race.world);
+            }
+            // > 0: the nose went right of where it started
+            c.rot.z_axis.dot(start.rot.x_axis)
+        };
+        let straight = turn(&race);
+        for (sign, name) in [(-1.0f32, "left"), (1.0, "right")] {
+            let (m, s) = pool(&start, 0.02, move |a, side| (3.0..40.0).contains(&a) && side * sign > 0.0 && side * sign < 10.0);
+            (race.world.water, race.world.water_state) = (Some(m), s);
+            let t = turn(&race);
+            assert!((t - straight) * sign > 0.005, "water on the {name}: the nose {t:+.4}, without {straight:+.4}");
+        }
+    }
+
+    /// #744 phase 3: fast through deep water the tyres float, so the brakes and the steering do less than on the wet road;
+    /// slow, or in a film thinner than `WATER_FLOAT_DEPTH_LO`, they do not float.
+    #[test]
+    fn fast_in_deep_water_the_tyres_float() {
+        let Some((mut race, start)) = water_start() else { return };
+        let run = |race: &crate::session::Race, v: f32, inp: Input, frames: usize| {
+            let mut c = start.clone();
+            c.vel.z = v;
+            let mut float = 0.0f32;
+            for _ in 0..frames {
+                c.step_frame(1.0 / 60.0, inp, &race.world);
+                float = float.max(c.wheel_float.iter().copied().fold(0.0, f32::max));
+            }
+            (c.vel.z, c.rot.z_axis.dot(start.rot.x_axis), float)
+        };
+        let (brake, steer) = (Input { brake: 1.0, ..Default::default() }, Input { steer: 1.0, ..Default::default() });
+        let effects = |race: &crate::session::Race| {
+            let coast = run(race, 40.0, Input::default(), 12);
+            let braked = run(race, 40.0, brake, 12);
+            let turned = run(race, 40.0, steer, 12);
+            (coast.0 - braked.0, (turned.1 - coast.1).abs(), coast.2)
+        };
+        let road = effects(&race);
+        let (m, s) = pool(&start, 0.03, |a, side| (-5.0..60.0).contains(&a) && side.abs() < 10.0);
+        (race.world.water, race.world.water_state) = (Some(m), s);
+        let deep = effects(&race);
+        assert!(deep.2 > 0.9, "the tyres float: {}", deep.2);
+        assert!(deep.0 < road.0 * 0.9, "the brakes go light: {} m/s off, the road {}", deep.0, road.0);
+        assert!(deep.1 < road.1 * 0.9, "the steering goes light: {} turned, the road {}", deep.1, road.1);
+        assert_eq!(run(&race, 10.0, Input::default(), 12).2, 0.0, "slow: no float");
+        let (m, s) = pool(&start, 0.0025, |a, side| (-5.0..60.0).contains(&a) && side.abs() < 10.0);
+        (race.world.water, race.world.water_state) = (Some(m), s);
+        assert_eq!(run(&race, 40.0, Input::default(), 12).2, 0.0, "a film: no float");
     }
 
     #[test]

@@ -61,6 +61,8 @@ struct U {
     cloud_n: vec4<f32>,
     // REMASTER Dynamic sky light (#439 phase 3): shader.wgsl `Globals.sky_shade` (the cloud shadow map's place)
     sky_shade: array<vec4<f32>, 2>,
+    // REMASTER headlight beam shape (#777), shader.wgsl `Globals.head_beam`
+    head_beam: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> u: U;
 // the cloud shadow map (render.rs `Gpu::cloud_shade`): the inject pass samples it with binding 12, the apply pass
@@ -154,11 +156,12 @@ fn slice_z(k: f32) -> f32 {
 // shader.wgsl `headlight` (REMASTER low-beam cookie), x right, y up: tan of the angle off the beam axis
 fn headlight(x: f32, y: f32) -> f32 {
     let yc = y + 0.05;
-    let e = (x * x) / (0.6 * 0.6) + (yc * yc) / (0.25 * 0.25);
+    let b = u.head_beam;
+    let e = (x * x) / (b.x * b.x) + (yc * yc) / (b.y * b.y);
     let pool = 1.0 - smoothstep(0.4, 1.0, e);
     let hot = exp(-(x * x) / 0.05 - (yc * yc) / 0.0015);
-    let cut = mix(0.12, 1.0, 1.0 - smoothstep(-0.02, 0.03, y));
-    return (0.5 * pool + 0.8 * hot) * cut;
+    let cut = mix(b.w, 1.0, 1.0 - smoothstep(-0.02, 0.03, y));
+    return (0.5 * pool + b.z * hot) * cut;
 }
 
 // REMASTER fog-only beam core (#755) [design choice]: a narrow round shaft per headlight on top of the surfaces' wide flat

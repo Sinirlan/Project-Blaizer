@@ -4,13 +4,12 @@
 //! comment, unknown keys are ignored, a bad line is reported and skipped, a missing file is no fill.
 //!
 //! ```text
-//! Piece ground Texture GRAS1 UvScale 8 Point x z [y] ...    # polygon; y omitted = drape
+//! Piece ground Texture GRAS1 UvScale 8 Point x z [y] ... [Face i j k ...] ...   # polygon; y omitted = drape; Face = a mesh face by Point index (none: one face of all points, #791)
 //! Piece block  Texture WALL3 Roof ROOF1 Centre x y z Size w h d Yaw deg [Pitch deg] [Roll deg]   # y = base; angles in degrees, applied as roll, pitch, yaw
 //! Piece wall   Texture WALL3 From x y z To x y z Height h
 //! Piece hill   Texture ROCK1 Point x z [y] ... Height h Width w [Base d]   # ridge along a polyline; y omitted = crest at ground + h; d = feet above the ground
 //! Piece cliff  Texture ROCK1 [Top GRAS1] Point x z [y] ... Height h [Base d] [Depth m] [Talus t | Talus t0 t1 ...] [Seed n] [Rough k] [Strata n] [Rubble k] [RubbleSize k] [Tint r g b] [Taper m] [Flip]   # REMASTER mesa wall (#725, 12.22)
 //! Piece patch  Texture ... Vertex x y z ...                    # 3 or 4 vertices
-//! Piece skirt  Texture ... Radius r Drop d                     # meshed by the automatic pass (phase 2)
 //! Piece plant  Species tree|pine|bush|rock Texture LEAF Trunk BARK Centre x y z Scale s Variant n [Yaw deg]   # low-poly tree, bush or rock; y = base; Texture = foliage / stone
 //! Piece model  Name Tree-01-2 Centre x y z Scale s Yaw deg      # a model of the tree pack (trees.rs, #390); y = base, Scale 1 = the model's own size
 //! Piece cloud  Centre x y z Size w h d [Yaw deg] Density k      # REMASTER local fog (#470); y = the middle, Density = extinction per 100 m at the centre
@@ -42,8 +41,9 @@ const DEFAULT_UV_SCALE: f32 = 4.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Shape {
-    /// polygon in XZ; `None` height = drape onto the world
-    Ground { points: Vec<([f32; 2], Option<f32>)> },
+    /// polygon or mesh in XZ; `None` height = drape onto the world. `faces` are indices into `points` (each face 3 or more,
+    /// in order round it), written as `Face` words (#791); empty = one face of all the points in order (an outline)
+    Ground { points: Vec<([f32; 2], Option<f32>)>, faces: Vec<Vec<u32>> },
     /// `centre.y` is the base; the block rises `size[1]`
     /// `yaw` about +Y, `pitch` about the block's X and `roll` about its Z (degrees; see `block_rotation`)
     Block { centre: [f32; 3], size: [f32; 3], yaw: f32, pitch: f32, roll: f32, roof: Option<String> },
@@ -59,7 +59,6 @@ pub enum Shape {
     Cliff { points: Vec<([f32; 2], Option<f32>)>, height: f32, base: f32, look: CliffLook },
     /// 3 or 4 vertices
     Patch { verts: Vec<[f32; 3]> },
-    Skirt { radius: f32, drop: f32 },
     /// Low-poly vegetation or a rock standing on `centre` (base). `scale` 1 is a tree of about 10 m;
     /// `variant` seeds the shape jitter; `yaw` turns it about +Y in degrees (0 = as generated; the editor's random
     /// rotation and the rotate gizmo set it); `trunk` is the trunk texture (None: the piece's texture).
@@ -671,8 +670,7 @@ struct Fields {
     base: f32,
     points: Vec<Vec<f32>>,
     verts: Vec<[f32; 3]>,
-    radius: f32,
-    drop: f32,
+    faces: Vec<Vec<f32>>,
     species: Option<Species>,
     name: Option<String>,
     trunk: Option<String>,
@@ -770,8 +768,7 @@ fn fields(toks: &[&str]) -> Result<Fields, String> {
             "Base" => { need(1)?; f.base = v[0] }
             "Point" => { need(2)?; f.points.push(v) }
             "Vertex" => { need(3)?; f.verts.push([v[0], v[1], v[2]]) }
-            "Radius" => { need(1)?; f.radius = v[0] }
-            "Drop" => { need(1)?; f.drop = v[0] }
+            "Face" => { need(3)?; f.faces.push(v) }
             "Scale" => { need(1)?; f.scale = Some(v[0]) }
             "Variant" => { need(1)?; f.variant = v[0] as u32 }
             "Density" => { need(1)?; f.density = Some(v[0]) }
@@ -803,7 +800,15 @@ fn piece_of(kind: &str, f: Fields) -> Result<Piece, String> {
     let shape = match kind {
         "ground" => {
             if f.points.len() < 3 { return Err("ground needs 3 Point".into()) }
-            Shape::Ground { points: f.points.iter().map(|p| ([p[0], p[1]], p.get(2).copied())).collect() }
+            let n = f.points.len();
+            let mut faces = Vec::with_capacity(f.faces.len());
+            for face in &f.faces {
+                if face.iter().any(|&i| i < 0.0 || i.fract() != 0.0 || i as usize >= n) {
+                    return Err(format!("ground Face wants whole numbers below {n} (the Point count)"));
+                }
+                faces.push(face.iter().map(|&i| i as u32).collect());
+            }
+            Shape::Ground { points: f.points.iter().map(|p| ([p[0], p[1]], p.get(2).copied())).collect(), faces }
         }
         "block" => Shape::Block {
             centre: f.centre.ok_or("block needs Centre")?,
@@ -848,7 +853,6 @@ fn piece_of(kind: &str, f: Fields) -> Result<Piece, String> {
             if !(3..=4).contains(&f.verts.len()) { return Err("patch needs 3 or 4 Vertex".into()) }
             Shape::Patch { verts: f.verts }
         }
-        "skirt" => Shape::Skirt { radius: f.radius, drop: f.drop },
         "plant" => Shape::Plant {
             species: f.species.ok_or("plant needs Species")?,
             centre: f.centre.ok_or("plant needs Centre")?,
@@ -936,12 +940,16 @@ pub fn to_text(f: &FillFile) -> String {
             l.push_str(&format!(" UvScale {}", p.uv_scale));
         };
         match &p.shape {
-            Shape::Ground { points } => {
+            Shape::Ground { points, faces } => {
                 l.push_str("ground");
                 tex(&mut l);
                 for (xz, y) in points {
                     l.push_str(&format!(" Point {} {}", xz[0], xz[1]));
                     if let Some(y) = y { l.push_str(&format!(" {y}")) }
+                }
+                for face in faces {
+                    l.push_str(" Face");
+                    for i in face { l.push_str(&format!(" {i}")) }
                 }
             }
             Shape::Block { centre, size, yaw, pitch, roll, roof } => {
@@ -1007,11 +1015,6 @@ pub fn to_text(f: &FillFile) -> String {
                 l.push_str("patch");
                 tex(&mut l);
                 for q in verts { l.push_str(&v3("Vertex", q)) }
-            }
-            Shape::Skirt { radius, drop } => {
-                l.push_str("skirt");
-                tex(&mut l);
-                l.push_str(&format!(" Radius {radius} Drop {drop}"));
             }
             Shape::Plant { species, centre, scale, variant, yaw, trunk } => {
                 l.push_str(&format!("plant Species {}", species.name()));
@@ -1104,6 +1107,15 @@ pub fn to_text(f: &FillFile) -> String {
     t
 }
 
+/// The faces of a ground piece of `n` points as point indices: `faces` as written, or, with none (an outline), the one
+/// face of all the points in order (#791). A face with an index past `n` or fewer than 3 corners is left out.
+pub fn ground_faces(n: usize, faces: &[Vec<u32>]) -> Vec<Vec<usize>> {
+    if faces.is_empty() {
+        return vec![(0..n).collect()];
+    }
+    faces.iter().filter(|f| f.len() >= 3 && f.iter().all(|&i| (i as usize) < n)).map(|f| f.iter().map(|&i| i as usize).collect()).collect()
+}
+
 /// Ear clipping of a simple polygon (either winding): triangles as index triples.
 pub fn triangulate(p: &[[f32; 2]]) -> Vec<[usize; 3]> {
     let n = p.len();
@@ -1152,8 +1164,6 @@ struct World<'a> {
     look: &'a Look,
     cells: HashMap<(i32, i32), Vec<Sample>>,
     all: &'a [Vertex],
-    /// meshed skirt: ground past the world edge follows it
-    skirt: Option<Skirt>,
     /// the scene has a light split (`Scene::world_shares`): the fallback colour then gets its shares too
     split: bool,
 }
@@ -1168,7 +1178,7 @@ impl<'a> World<'a> {
             let (color, share) = s.corner(i);
             cells.entry(Self::cell(v.pos[0], v.pos[2])).or_default().push(Sample { pos: Vec3::from(v.pos), color, normal: Vec3::from(v.normal), share });
         }
-        World { look: &s.look, cells, all: &s.tris, skirt: None, split }
+        World { look: &s.look, cells, all: &s.tris, split }
     }
     fn cell(x: f32, z: f32) -> (i32, i32) {
         ((x / CELL).floor() as i32, (z / CELL).floor() as i32)
@@ -1178,14 +1188,11 @@ impl<'a> World<'a> {
         (-n..=n).flat_map(move |dx| (-n..=n).map(move |dz| (dx, dz))).flat_map(move |(dx, dz)| self.cells.get(&(cx + dx, cz + dz)).into_iter().flatten())
     }
     /// APPROX: the lowest world vertex within 6 m (not a roof above the ground); beyond the
-    /// world the nearest vertex of all.
+    /// world the nearest vertex of all (#791: the skirt that used to answer there is gone).
     fn ground(&self, x: f32, z: f32) -> f32 {
         let lo = self.near(x, z, 2).filter(|s| (s.pos.x - x).powi(2) + (s.pos.z - z).powi(2) <= 36.0).map(|s| s.pos.y).fold(f32::MAX, f32::min);
         if lo < f32::MAX {
             return lo;
-        }
-        if let Some(k) = &self.skirt {
-            return k.height(x, z);
         }
         self.all.iter().min_by(|a, b| {
             let d = |v: &&Vertex| (v.pos[0] - x).powi(2) + (v.pos[2] - z).powi(2);
@@ -1294,6 +1301,12 @@ fn carried((c, light): ([f32; 4], CopyLight), verts: &[Vertex]) -> Vec<CopyLight
 
 fn key(name: &str) -> String {
     name.split('.').next().unwrap_or("").to_ascii_lowercase()
+}
+
+/// Whether two texture names are the same picture the way the mesher matches them (`key`: the part before the dot, case
+/// blind); an empty name is none (#795).
+pub fn same_texture(a: &str, b: &str) -> bool {
+    !a.is_empty() && key(a) == key(b)
 }
 
 /// REMASTER the fraction added to a fill piece's texture layer: its UVs tile, so the shaders sample it wrapping even
@@ -1793,10 +1806,10 @@ struct Mesher<'a> {
     /// the track's own trees measured against it (None: no tree cards on this track)
     light: Option<GroundLight>,
     tree_match: Option<super::trees::Match>,
-    /// the meshed skirt's centre (view space) and the world's lowest y
-    skirt: Option<(Vec3, f32)>,
     /// the ridge heights of the hill meshed last (pinned or draped), for the editor's handles
     crest: Vec<f32>,
+    /// the scree marks of the cliff meshed last (#726)
+    scree: Vec<ScreeMark>,
     /// a turn applied to every triangle while a plant is meshed: (pivot, rotation), view space
     turn: Option<(Vec3, Quat)>,
     /// REMASTER rocks: one light colour for the whole rock (the ground's under its base), shaded per face by its
@@ -2008,12 +2021,17 @@ impl Mesher<'_> {
         let layer = if matches!(p.shape, Shape::Model { .. } | Shape::Cloud { .. } | Shape::Hide { .. } | Shape::Cover { .. } | Shape::Object { .. } | Shape::Stamp { .. } | Shape::Lamp { .. }) { -1.0 } else { self.layer(&p.texture) };
         let view = |v: [f32; 3]| Vec3::new(v[0], v[1], -v[2]);
         match &p.shape {
-            Shape::Ground { points } => {
+            Shape::Ground { points, faces } => {
                 let pts: Vec<Vec3> = points.iter().map(|&([x, z], y)| Vec3::new(x, y.unwrap_or_else(|| self.w.ground(x, -z)), -z)).collect();
-                let flat: Vec<[f32; 2]> = pts.iter().map(|v| [v.x, v.z]).collect();
-                for t in triangulate(&flat) {
-                    let v = t.map(|i| pts[i]);
-                    self.tri(v, v.map(|q| Self::flat(q, s)), layer, Some(Vec3::Y));
+                // #791: the editor's Edit Mesh shows a draped point at this height
+                self.crest = pts.iter().map(|v| v.y).collect();
+                for face in ground_faces(pts.len(), faces) {
+                    let corners: Vec<Vec3> = face.iter().map(|&i| pts[i]).collect();
+                    let flat: Vec<[f32; 2]> = corners.iter().map(|v| [v.x, v.z]).collect();
+                    for t in triangulate(&flat) {
+                        let v = t.map(|i| corners[i]);
+                        self.tri(v, v.map(|q| Self::flat(q, s)), layer, Some(Vec3::Y));
+                    }
                 }
             }
             Shape::Block { centre, size, yaw, pitch, roll, roof } => {
@@ -2178,24 +2196,6 @@ impl Mesher<'_> {
                 place_stamp(local, Vec3::from(*centre), *scale, *yaw, &mut self.out);
                 self.shares.extend_from_slice(shares);
             }
-            Shape::Skirt { radius, drop } => {
-                let (o, c) = outline(self.w.all);
-                if o.len() < 3 {
-                    return;
-                }
-                let min_y = self.w.all.iter().map(|v| v.pos[1]).fold(f32::MAX, f32::min);
-                let k = Skirt::new(o, c, *radius, *drop, min_y);
-                let rings = k.rings();
-                for i in 0..rings.len() {
-                    let (a, b) = (&rings[i], &rings[(i + 1) % rings.len()]);
-                    for r in 0..3 {
-                        let q = [a[r], b[r], b[r + 1], a[r + 1]];
-                        self.quad(q, q.map(|v| Self::flat(v, s)), layer, Some(Vec3::Y));
-                    }
-                }
-                self.skirt = Some((k.centre, min_y));
-                self.w.skirt = Some(k);
-            }
             // drawn by the fog shaders, not meshed
             Shape::Cloud { .. } | Shape::Hide { .. } | Shape::Cover { .. } => {}
             Shape::Lamp { centre, yaw, height, .. } => {
@@ -2250,18 +2250,26 @@ fn hull_area(pts: &[Vec3]) -> f32 {
 }
 
 /// Edges used by one triangle only, owned by a near-horizontal face (view space). In the order the edges are first
-/// met (triangle order), never in hash order: the World Editor's overlay draw order, the start of `largest_loop` (so
-/// the skirt) and the headless shots stay repeatable from run to run (#729).
+/// met (triangle order), never in hash order: the World Editor's overlay draw order, the start of `largest_loop` and the
+/// headless shots stay repeatable from run to run (#729).
 pub fn open_edges(tris: &[Vertex]) -> Vec<[Vec3; 2]> {
+    open_edges_sided(tris, true).into_iter().map(|(e, _)| e).collect()
+}
+
+/// `open_edges` with each edge's outward side (#791 phase 4): the unit XZ perpendicular pointing away from the third
+/// vertex of the one triangle that owns it (view space, y 0). `flat_only` false: the edges of steep faces too (the world
+/// editor's edge graph: track 2's rim runs over steep hillsides, and the flat ones alone break it into 59 open chains,
+/// all of them close it into one loop [O]).
+pub fn open_edges_sided(tris: &[Vertex], flat_only: bool) -> Vec<([Vec3; 2], Vec3)> {
     let mut ids: HashMap<(i32, i32, i32), u32> = HashMap::new();
     let mut pos: Vec<Vec3> = Vec::new();
     let mut index: HashMap<(u32, u32), usize> = HashMap::new();
-    // per edge, first met first: (a, b, triangles using it, owned by a flat face)
-    let mut edges: Vec<(u32, u32, u32, bool)> = Vec::new();
+    // per edge, first met first: (a, b, triangles using it, owned by a flat face, the first owner's third vertex)
+    let mut edges: Vec<(u32, u32, u32, bool, Vec3)> = Vec::new();
     for t in tris.as_chunks::<3>().0.iter() {
         let p = [0, 1, 2].map(|k| Vec3::from(t[k].pos));
         let n = (p[1] - p[0]).cross(p[2] - p[0]).normalize_or_zero();
-        let flat = n.y.abs() > 0.7;
+        let flat = n.y.abs() > 0.7 || !flat_only;
         let id = [0, 1, 2].map(|k| *ids.entry(weld(t[k].pos)).or_insert_with(|| { pos.push(p[k]); pos.len() as u32 - 1 }));
         for k in 0..3 {
             let (a, b) = (id[k], id[(k + 1) % 3]);
@@ -2270,31 +2278,48 @@ pub fn open_edges(tris: &[Vertex]) -> Vec<[Vec3; 2]> {
             }
             let key = (a.min(b), a.max(b));
             let e = *index.entry(key).or_insert_with(|| {
-                edges.push((key.0, key.1, 0, false));
+                edges.push((key.0, key.1, 0, false, p[(k + 2) % 3]));
                 edges.len() - 1
             });
             edges[e].2 += 1;
             edges[e].3 |= flat;
         }
     }
-    edges.into_iter().filter(|&(_, _, n, flat)| n == 1 && flat).map(|(a, b, _, _)| [pos[a as usize], pos[b as usize]]).collect()
+    edges
+        .into_iter()
+        .filter(|&(_, _, n, flat, _)| n == 1 && flat)
+        .map(|(a, b, _, _, c)| {
+            let (a, b) = (pos[a as usize], pos[b as usize]);
+            let side = Vec3::new(b.z - a.z, 0.0, a.x - b.x).normalize_or_zero();
+            let out = if side.dot((c - a).with_y(0.0)) > 0.0 { -side } else { side };
+            ([a, b], out)
+        })
+        .collect()
+}
+
+/// The open edges welded into a graph (#791 phase 4, shared by `largest_loop` and `worldedge::EdgeGraph`): the points
+/// (first met first), each edge's two point ids, and each point's neighbours in edge order.
+pub(crate) fn weld_graph(edges: &[[Vec3; 2]]) -> (Vec<Vec3>, Vec<[usize; 2]>, Vec<Vec<usize>>) {
+    let mut ids: HashMap<(i32, i32, i32), usize> = HashMap::new();
+    let mut pts: Vec<Vec3> = Vec::new();
+    let mut adj: Vec<Vec<usize>> = Vec::new();
+    let mut ends = Vec::with_capacity(edges.len());
+    for e in edges {
+        let id = e.map(|p| *ids.entry(weld(p.into())).or_insert_with(|| { pts.push(p); adj.push(Vec::new()); pts.len() - 1 }));
+        adj[id[0]].push(id[1]);
+        adj[id[1]].push(id[0]);
+        ends.push(id);
+    }
+    (pts, ends, adj)
 }
 
 /// The largest closed loop of open edges.
 fn largest_loop(edges: &[[Vec3; 2]]) -> Vec<Vec3> {
-    let mut ids: HashMap<(i32, i32, i32), usize> = HashMap::new();
-    let mut pts: Vec<Vec3> = Vec::new();
-    let mut adj: HashMap<usize, Vec<usize>> = HashMap::new();
-    for e in edges {
-        let id = e.map(|p| *ids.entry(weld(p.into())).or_insert_with(|| { pts.push(p); pts.len() - 1 }));
-        adj.entry(id[0]).or_default().push(id[1]);
-        adj.entry(id[1]).or_default().push(id[0]);
-    }
+    let (pts, ends, adj) = weld_graph(edges);
     let mut used: HashSet<(usize, usize)> = HashSet::new();
     let mut best: Vec<Vec3> = Vec::new();
     let mut best_area = 0.0;
-    for e in edges {
-        let (s, mut cur) = (ids[&weld(e[0].into())], ids[&weld(e[1].into())]);
+    for &[s, mut cur] in &ends {
         if used.contains(&(s.min(cur), s.max(cur))) {
             continue;
         }
@@ -2302,7 +2327,7 @@ fn largest_loop(edges: &[[Vec3; 2]]) -> Vec<Vec3> {
         let (mut path, mut prev) = (vec![s], s);
         while cur != s {
             path.push(cur);
-            let next = adj[&cur].iter().copied().find(|&n| n != prev && !used.contains(&(n.min(cur), n.max(cur))));
+            let next = adj[cur].iter().copied().find(|&n| n != prev && !used.contains(&(n.min(cur), n.max(cur))));
             let Some(n) = next else { break };
             used.insert((n.min(cur), n.max(cur)));
             (prev, cur) = (cur, n);
@@ -2380,52 +2405,6 @@ pub fn outline(tris: &[Vertex]) -> (Vec<Vec3>, Vec3) {
     (o, Vec3::new(c.x, centre.y, c.z))
 }
 
-/// The skirt: the outline fanned out to `radius` from `centre`, sinking to `floor`.
-pub struct Skirt {
-    pub outline: Vec<Vec3>,
-    pub centre: Vec3,
-    pub radius: f32,
-    pub floor: f32,
-}
-
-const RING_T: [f32; 4] = [0.0, 0.05, 0.3, 1.0];
-
-fn smooth(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
-impl Skirt {
-    pub fn new(outline: Vec<Vec3>, centre: Vec3, radius: f32, drop: f32, min_y: f32) -> Skirt {
-        Skirt { outline, centre, radius, floor: min_y - drop }
-    }
-    fn reach(&self, p: Vec3) -> f32 {
-        (self.radius - (p - self.centre).with_y(0.0).length()).max(1.0)
-    }
-    /// Height of the skirt surface at `(x, z)`, from the nearest outline point.
-    pub fn height(&self, x: f32, z: f32) -> f32 {
-        let Some(p) = self.outline.iter().min_by(|a, b| {
-            let d = |p: &&Vec3| (p.x - x).powi(2) + (p.z - z).powi(2);
-            d(a).total_cmp(&d(b))
-        }) else { return self.floor };
-        let d = (p.x - x).hypot(p.z - z);
-        let s = smooth(d / self.reach(*p));
-        (p.y - 0.05) * (1.0 - s) + self.floor.min(p.y) * s
-    }
-    /// Per outline point: the four ring positions (view space), inner to outer.
-    fn rings(&self) -> Vec<[Vec3; 4]> {
-        self.outline.iter().map(|&p| {
-            let dir = (p - self.centre).with_y(0.0).normalize_or_zero();
-            let ext = self.reach(p);
-            RING_T.map(|t| {
-                let s = smooth(t);
-                let q = p + dir * ext * t;
-                Vec3::new(q.x, (p.y - 0.05) * (1.0 - s) + self.floor.min(p.y) * s, q.z)
-            })
-        }).collect()
-    }
-}
-
 /// Point in polygon (even-odd) in XZ.
 pub fn inside(poly: &[Vec3], x: f32, z: f32) -> bool {
     let mut c = false;
@@ -2501,8 +2480,8 @@ pub fn usage(s: &Scene, outline: &[Vec3]) -> Usage {
     Usage { ground, wall, roof, city }
 }
 
-/// The automatic pass: a skirt over the void past the world edge and a seeded skyline ring, as
-/// ordinary pieces to edit or delete (12.4). Empty when the scene has no world.
+/// The automatic pass: a seeded skyline ring (blocks or hills past the world edge), as ordinary pieces to edit or
+/// delete (12.4). The skirt it used to make is gone (#791): cover the void with ground pieces. Empty when the scene has no world.
 pub fn auto(s: &Scene, seed: u32) -> FillFile {
     let (o, c) = outline(&s.tris);
     if o.is_empty() {
@@ -2512,17 +2491,14 @@ pub fn auto(s: &Scene, seed: u32) -> FillFile {
     log::info!(target: "render", "fill auto: {} (ground {}, wall {}, roof {})", if u.city { "city" } else { "open" }, u.ground, u.wall, u.roof);
     let reach = o.iter().map(|p| (*p - c).with_y(0.0).length()).fold(0.0, f32::max);
     let radius = (s.view_distance * crate::render::View::MAX_DISTANCE + 200.0).max(reach + 200.0);
-    let min_y = s.tris.iter().map(|v| v.pos[1]).fold(f32::MAX, f32::min);
-    let drop = 30.0;
-    log::info!(target: "render", "fill auto: outline {} points, centre ({:.0}, {:.0}, {:.0}), reach {reach:.0} m, skirt radius {radius:.0} m", o.len(), c.x, c.y, -c.z);
-    let skirt = Skirt::new(o, c, radius, drop, min_y);
-    let mut pieces = vec![Piece { shape: Shape::Skirt { radius, drop }, texture: u.ground.clone(), uv_scale: 16.0, solid: false }];
+    log::info!(target: "render", "fill auto: outline {} points, centre ({:.0}, {:.0}, {:.0}), reach {reach:.0} m, skyline radius {radius:.0} m", o.len(), c.x, c.y, -c.z);
+    let mut pieces = Vec::new();
     let mut rng = Rng(seed.wrapping_mul(2_654_435_761).max(1));
     let game = |v: Vec3, y: f32| [v.x, y, -v.z];
     // skyline stays outside the world and beyond the track's own view distance, so it never shows
     // at the original range (the world may be thin or concave: a ring about the centre can cross it)
     let gap = s.view_distance.max(40.0);
-    let near_edge = |x: f32, z: f32| inside(&skirt.outline, x, z) || skirt.outline.iter().any(|p| (p.x - x).hypot(p.z - z) < gap);
+    let near_edge = |x: f32, z: f32| inside(&o, x, z) || o.iter().any(|p| (p.x - x).hypot(p.z - z) < gap);
     if u.city {
         for f in [0.62, 0.74, 0.86] {
             let mut a = rng.range(0.0, 1.0);
@@ -2534,7 +2510,9 @@ pub fn auto(s: &Scene, seed: u32) -> FillFile {
                 if near_edge(p.x, p.z) {
                     continue;
                 }
-                let base = skirt.height(p.x, p.z) - 2.0;
+                // the height of the nearest world edge point [design choice, #791: the skirt's sunken floor is gone]
+                let edge = o.iter().min_by(|a, b| (a.x - p.x).hypot(a.z - p.z).total_cmp(&(b.x - p.x).hypot(b.z - p.z))).map_or(c.y, |e| e.y);
+                let base = edge - 2.0;
                 let gz = -p.z;
                 let yaw = (p.x - c.x).atan2(gz + c.z).to_degrees() + rng.range(-15.0, 15.0);
                 let size = [rng.range(20.0, 60.0), rng.range(25.0, 120.0), rng.range(20.0, 60.0)];
@@ -2627,10 +2605,24 @@ pub struct FillMesh {
     pub shares: Vec<CopyLight>,
     /// per piece (index into `FillFile::pieces`): its vertex range in `verts`
     pub pieces: Vec<(usize, std::ops::Range<usize>)>,
-    /// the skirt's centre (view space) and the world's lowest y; None without a skirt piece
-    pub skirt: Option<(Vec3, f32)>,
-    /// per hill or cliff piece (index into `FillFile::pieces`): the ridge (wall top) height at each of its points, pinned or draped
+    /// per hill, cliff or ground piece (index into `FillFile::pieces`): the ridge (wall top) height at each of its points, pinned
+    /// or draped; a ground piece's point heights (#791)
     pub hills: Vec<(usize, Vec<f32>)>,
+    /// per cliff piece (index into `FillFile::pieces`): a scree mark at each of its points (#726)
+    pub scree: Vec<(usize, Vec<ScreeMark>)>,
+}
+
+/// REMASTER where a cliff's scree reaches at one of its points, for the editor's scree handle (#726, 12-world-fill 12.22).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScreeMark {
+    /// the scree's top at the point's column as meshed (the wall's lowest vertex there, in front of the drawn line),
+    /// game space
+    pub top: [f32; 3],
+    /// the ground height at the wall's foot (smoothed along the curve)
+    pub foot: f32,
+    /// the wall's height over `foot` up to the point's crest, before the end taper: the scree at talus t reaches
+    /// `foot + t * wall`
+    pub wall: f32,
 }
 
 /// Texture name (`key`) -> layer: the track's textures from the world's own triangles, and the embedded cliff rock and
@@ -2677,22 +2669,24 @@ pub fn match_tint(scene: &Scene, name: &str) -> Option<[f32; 3]> {
 
 pub fn mesh_pieces(f: &FillFile, s: &Scene) -> FillMesh {
     if f.pieces.is_empty() {
-        return FillMesh { verts: Vec::new(), shares: Vec::new(), pieces: Vec::new(), skirt: None, hills: Vec::new() };
+        return FillMesh { verts: Vec::new(), shares: Vec::new(), pieces: Vec::new(), hills: Vec::new(), scree: Vec::new() };
     }
     let layers = texture_layers(s);
-    let mut m = Mesher { w: World::new(s), scene: s, stamps: &f.stamps, cut: HashMap::new(), layers, missing: HashSet::new(), out: Vec::new(), shares: Vec::new(), pack_layer: s.tree_pack_layer, light: None, tree_match: None, skirt: None, crest: Vec::new(), turn: None, tint: None, mat: s.cliff_layer, sunlit: None };
-    // skirts first: draped pieces outside the world sit on them; models last: they take the light of the
-    // ground pieces under them
-    let (skirts, rest): (Vec<_>, Vec<_>) = f.pieces.iter().enumerate().partition(|(_, p)| matches!(p.shape, Shape::Skirt { .. }));
-    let (models, rest): (Vec<_>, Vec<_>) = rest.into_iter().partition(|(_, p)| matches!(p.shape, Shape::Model { .. }));
+    let mut m = Mesher { w: World::new(s), scene: s, stamps: &f.stamps, cut: HashMap::new(), layers, missing: HashSet::new(), out: Vec::new(), shares: Vec::new(), pack_layer: s.tree_pack_layer, light: None, tree_match: None, crest: Vec::new(), scree: Vec::new(), turn: None, tint: None, mat: s.cliff_layer, sunlit: None };
+    // models last: they take the light of the ground pieces under them
+    let (models, rest): (Vec<_>, Vec<_>) = f.pieces.iter().enumerate().partition(|(_, p)| matches!(p.shape, Shape::Model { .. }));
     let mut pieces = Vec::with_capacity(f.pieces.len());
     let mut hills = Vec::new();
-    for (i, p) in skirts.into_iter().chain(rest) {
+    let mut scree = Vec::new();
+    for (i, p) in rest {
         let start = m.out.len();
         m.piece(p);
         m.shares.resize(m.out.len(), NO_COPY);
-        if matches!(p.shape, Shape::Hill { .. } | Shape::Cliff { .. }) {
+        if matches!(p.shape, Shape::Hill { .. } | Shape::Cliff { .. } | Shape::Ground { .. }) {
             hills.push((i, std::mem::take(&mut m.crest)));
+        }
+        if matches!(p.shape, Shape::Cliff { .. }) {
+            scree.push((i, std::mem::take(&mut m.scree)));
         }
         pieces.push((i, start..m.out.len()));
     }
@@ -2715,7 +2709,7 @@ pub fn mesh_pieces(f: &FillFile, s: &Scene) -> FillMesh {
         m.shares.resize(m.out.len(), NO_COPY);
         pieces.push((i, start..m.out.len()));
     }
-    FillMesh { verts: m.out, shares: m.shares, pieces, skirt: m.skirt, hills }
+    FillMesh { verts: m.out, shares: m.shares, pieces, hills, scree }
 }
 
 /// The vertices of `mesh` without the pieces `hidden` names (by index into `FillFile::pieces`), and their ranges re-based to
@@ -2779,7 +2773,6 @@ mod tests {
         Piece wall Texture WALL3 From 0 0 0 To 5 0 5 Height 3\n\
         Piece hill Texture ROCK1 Point 0 0 Point 5 5 Height 4 Width 6\n\
         Piece patch Texture WALL3 Vertex 0 0 0 Vertex 1 0 0 Vertex 1 1 0\n\
-        Piece skirt Texture GRAS1 Radius 900 Drop 20\n\
         Piece plant Species pine Texture LEAF Trunk BARK Centre 1 2 3 Scale 1.5 Variant 4 Yaw 40\n\
         Piece model Name Tree-01-2 Centre 4 5 6 Scale 1.25 Yaw 90\n\
         Grass Texture Gras1+Grasokk Style verge Height 0.25 Tip 1 1.1 0.8\n\
@@ -2789,9 +2782,9 @@ mod tests {
     fn round_trip() {
         let (f, w) = from_text(SAMPLE);
         assert!(w.is_empty(), "{w:?}");
-        assert_eq!(f.pieces.len(), 8);
-        assert_eq!(f.pieces[7].shape, Shape::Model { name: "Tree-01-2".into(), centre: [4.0, 5.0, 6.0], scale: 1.25, yaw: 90.0 });
-        assert!(matches!(f.pieces[6].shape, Shape::Plant { yaw, variant: 4, .. } if yaw == 40.0));
+        assert_eq!(f.pieces.len(), 7);
+        assert_eq!(f.pieces[6].shape, Shape::Model { name: "Tree-01-2".into(), centre: [4.0, 5.0, 6.0], scale: 1.25, yaw: 90.0 });
+        assert!(matches!(f.pieces[5].shape, Shape::Plant { yaw, variant: 4, .. } if yaw == 40.0));
         assert!(to_text(&f).contains("Variant 4 Yaw 40"));
         // an unturned plant writes no Yaw, an old file reads as 0
         let (old, _) = from_text("Piece plant Species tree Texture A Centre 1 2 3 Scale 1 Variant 2\n");
@@ -2807,9 +2800,39 @@ mod tests {
     }
 
     #[test]
+    fn ground_faces_round_trip_and_an_outline_writes_none() {
+        // #791: no Face word = one face of all the points, written back without any
+        let line = "Piece ground Texture GRAS1 UvScale 8 Point 0 0 Point 10 0 2 Point 10 10 Point 0 10\n";
+        let (f, w) = from_text(line);
+        assert!(w.is_empty(), "{w:?}");
+        assert!(matches!(&f.pieces[0].shape, Shape::Ground { points, faces } if points.len() == 4 && faces.is_empty()));
+        assert_eq!(ground_faces(4, &[]), vec![vec![0, 1, 2, 3]]);
+        let text = to_text(&f);
+        assert!(text.contains("Point 0 0 Point 10 0 2 Point 10 10 Point 0 10\n") && !text.contains("Face"), "{text}");
+        // a mesh: two triangles sharing an edge
+        let m = "Piece ground Texture GRAS1 UvScale 8 Point 0 0 Point 10 0 Point 10 10 Point 0 10 Face 0 1 2 Face 0 2 3\n";
+        let (f, w) = from_text(m);
+        assert!(w.is_empty(), "{w:?}");
+        assert!(matches!(&f.pieces[0].shape, Shape::Ground { faces, .. } if *faces == vec![vec![0, 1, 2], vec![0, 2, 3]]));
+        assert!(to_text(&f).contains(" Face 0 1 2 Face 0 2 3"));
+        assert_eq!(from_text(&to_text(&f)).0, f);
+    }
+
+    #[test]
+    fn a_bad_ground_face_and_an_old_skirt_line_are_reported_and_skipped() {
+        for bad in ["Face 0 1 4", "Face 0 1 -1", "Face 0 1 1.5", "Face 0 1"] {
+            let (f, w) = from_text(&format!("Piece ground Texture A Point 0 0 Point 1 0 Point 1 1 Point 0 1 {bad}\n"));
+            assert!(f.pieces.is_empty() && w.len() == 1, "{bad}: {w:?}");
+        }
+        let (f, w) = from_text("Piece skirt Texture GRAS1 Radius 900 Drop 20\nPiece wall Texture A From 0 0 0 To 1 0 1 Height 2\n");
+        assert_eq!((f.pieces.len(), w.len()), (1, 1), "{w:?}");
+        assert!(w[0].contains("unknown piece 'skirt'"), "{w:?}");
+    }
+
+    #[test]
     fn hidden_pieces_leave_the_mesh_and_the_ranges_close_up() {
         let v = |x: f32| test_vertex([x, 0.0, 0.0]);
-        let mesh = FillMesh { verts: (0..9).map(|n| v(n as f32)).collect(), shares: Vec::new(), pieces: vec![(4, 0..3), (1, 3..6), (7, 6..9)], skirt: None, hills: Vec::new() };
+        let mesh = FillMesh { verts: (0..9).map(|n| v(n as f32)).collect(), shares: Vec::new(), pieces: vec![(4, 0..3), (1, 3..6), (7, 6..9)], hills: Vec::new(), scree: Vec::new() };
         let (verts, _, pieces) = without_hidden(&mesh, &|i| i == 1);
         assert_eq!(pieces, vec![(4, 0..3), (7, 3..6)]);
         assert_eq!(verts.iter().map(|p| p.pos[0]).collect::<Vec<_>>(), [0.0, 1.0, 2.0, 6.0, 7.0, 8.0]);
@@ -3178,6 +3201,13 @@ mod tests {
         assert_ne!(pos(&a), pos(&mesh_pieces(&file(" Seed 2"), &scene)));
         assert_eq!(a.hills.len(), 1);
         assert_eq!(a.hills[0].1.len(), 4);
+        // #726: a scree mark per point; away from the tapered ends it is the mesh's scree top (talus 0.3, 25 m)
+        let marks = &a.scree[0].1;
+        assert_eq!(marks.len(), 4);
+        for m in &marks[1..3] {
+            assert!((m.top[1] - (m.foot + 0.3 * m.wall)).abs() < 1e-3, "{m:?}");
+        }
+        assert!(marks[0].top[1] < marks[0].foot + 0.3 * marks[0].wall, "{:?}", marks[0]);
         // the scree's mean height (the vertices low in front of the wall): more talus, a higher scree
         let low = |m: &FillMesh| {
             let ys: Vec<f32> = m.verts.iter().map(|v| v.pos[1]).collect();
@@ -3523,19 +3553,6 @@ mod tests {
             assert_eq!(open_edges(&g), open_edges(&g), "open edges, hole {hole}");
             assert_eq!(outline(&g), outline(&g), "outline, hole {hole}");
         }
-    }
-
-    #[test]
-    fn skirt_never_rises_and_reaches_radius() {
-        let (o, c) = outline(&grid(10, false));
-        let k = Skirt::new(o, c, 500.0, 20.0, 0.0);
-        for ring in k.rings() {
-            assert!(ring.iter().all(|p| p.y <= 0.0));
-            assert!(((ring[3] - c).with_y(0.0).length() - 500.0).abs() < 1.0);
-            assert!((ring[3].y + 20.0).abs() < 1e-3);
-        }
-        assert!(k.height(200.0, 25.0) < -1.0);
-        assert!(k.height(52.0, 25.0) <= 0.0);
     }
 
     #[test]

@@ -259,7 +259,7 @@ mod tests {
 
     fn titan(side: f32) -> WheelSpec {
         let sample = |y: f32, z: f32| [(5.0 * (y.atan2(z) - 0.3)).cos().max(0.0); 3];
-        let look = analyse(0.353, &sample, None);
+        let look = analyse(0.353, &sample, &sample, None);
         let face = WheelFace { layer: 0.0, fit: [[1.0, 0.0, 0.5], [0.0, 1.0, 0.5]], colour: [0.4, 0.4, 0.4, 1.0], lip: [0.3, 0.3, 0.3, 1.0] };
         WheelSpec { radius: 0.353, half_width: 0.153, side, face: Some(face), rim: Some(Rim { style: rim_style(10).unwrap(), look }), scale: [1.0; 3], tyre: None }
     }

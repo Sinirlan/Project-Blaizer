@@ -10,9 +10,10 @@ use motor_net::daily::{store, DailyCfg};
 use motor_net::fake::{DailyPlan, FakePlan, FakeRacer, FakeStage};
 use motor_net::limit::{Limits, Rate};
 use motor_net::proto::*;
-use motor_net::server::{spawn, Admin, Server, ServerConfig};
+use motor_net::server::{spawn, Admin, PlayerFiles, Server, ServerConfig};
 use motor_net::session::Timing;
 use motor_net::transport::{self, Conditioner, Datagram, Link, LinkOptions, MemNet, RECV_BUF};
+use motor_net::upload;
 use motor_net::wire::Rng;
 
 /// A server at node 0 and fake players at nodes 1.., all on one clock.
@@ -849,6 +850,49 @@ fn the_start_waits_for_a_player_who_went_quiet() {
     check_results(&w, 2);
 }
 
+/// #788: a game that builds its shaders at the loading barrier says so and then sends nothing for 45 s (its frame blocks,
+/// it is not even polled): longer than the seat timeout. The room shows it compiling, the server keeps it up to the load
+/// timeout, and it takes the start; its own client, polled again, carries on too.
+#[test]
+fn a_game_that_builds_its_shaders_keeps_its_seat_at_the_barrier() {
+    let mut w = World::new(cfg());
+    w.add(plan(0, 2), LinkOptions::default());
+    w.add(FakePlan { compile_ms: Some(45_000), ..plan(1, 2) }, LinkOptions::default());
+    assert!(w.run_until(20_000, |w| w.racers[1].stage == FakeStage::Loading));
+    let loading_at = w.now;
+    // 10 s into the freeze: P1 has loaded, P2 is flagged as compiling and as not heard from
+    assert!(w.run_until(20_000, |w| w.now >= loading_at + 10_000));
+    let room = w.racers[0].client.room().unwrap().clone();
+    let p = &room.players;
+    assert_eq!((room.phase, p[0].loaded(), p[0].compiling(), p[1].loaded(), p[1].compiling(), p[1].away()), (Phase::Loading, true, false, false, true, true), "{room:?}");
+    // past the seat timeout: still in
+    assert!(w.run_until(60_000, |w| w.now >= loading_at + 40_000));
+    assert_eq!(w.stages(), [FakeStage::Loading, FakeStage::Loading]);
+    assert!(w.run_until(90_000, |w| w.racers.iter().all(FakeRacer::done)), "{:?}", w.stages());
+    check_results(&w, 2);
+    let go = w.racers[0].go_ms.unwrap();
+    assert!(go > loading_at + 45_000, "GO waited for P2: {go}, loading at {loading_at}");
+    assert_eq!(w.server.snapshot(w.now).counters.timeouts, 0);
+    let log = w.log();
+    assert!(log.contains("P2 builds its shaders: it may go quiet, the loading barrier waits up to 60 s for it") && log.contains("P2 loaded after 45."), "{log}");
+}
+
+/// #788: the load timeout still ends the wait: a freeze longer than it sits the race out, and its connection, silent past
+/// the seat timeout, is dropped.
+#[test]
+fn a_shader_build_longer_than_the_load_timeout_sits_the_race_out() {
+    let mut w = World::new(ServerConfig { timing: Timing { min_lap_ms: 0, load_timeout_ms: 40_000, ..Timing::default() }, ..cfg() });
+    w.add(plan(0, 2), LinkOptions::default());
+    w.add(FakePlan { compile_ms: Some(45_000), ..plan(1, 2) }, LinkOptions::default());
+    assert!(w.run_until(120_000, |w| w.racers.iter().all(FakeRacer::done)), "{:?}", w.stages());
+    assert_eq!(w.stages(), [FakeStage::Done, FakeStage::Gone(Reason::Timeout)]);
+    let rows = w.racers[0].results.clone().unwrap();
+    assert_eq!(rows.iter().map(|r| (r.name.as_str(), r.outcome)).collect::<Vec<_>>(), [("P1", Outcome::Finished), ("P2", Outcome::Left)]);
+    assert_eq!(w.server.snapshot(w.now).counters.timeouts, 1);
+    let log = w.log();
+    assert!(log.contains("P2 did not load in time and sits the race out"), "{log}");
+}
+
 #[test]
 fn the_owner_can_kick_and_the_kicked_stay_out() {
     let mut w = World::new(ServerConfig { limits: many_joins(), ..cfg() });
@@ -1523,6 +1567,48 @@ fn weekly_runs_share_the_track_from_their_own_starts() {
     }
 }
 
+/// #835 phase 4: with `Upload On` and a pinned reference, each official weekly lap becomes one report of its own
+/// (`weekly`, one row, one lap, the lap's tape as the recording), with the profile the game sent; a game that sent none
+/// (Bob, a bot) is not reported, and the log says so.
+#[test]
+fn official_weekly_laps_become_reports() {
+    let mut cfg = weekly(10, None);
+    (cfg.name, cfg.upload, cfg.upload_dir) = ("Test srv".into(), true, Some("outbox".into()));
+    let mut w = World::new(cfg);
+    w.utc = at("2026-11-18") + 10 * 3_600_000;
+    let profile = Profile { team: "ABC".into(), manual: true, controller: Controller::Pad, paint: [[1, 2, 3], [4, 5, 6], [7, 8, 9]] };
+    let later = DailyPlan { start_at_ms: 3000, quit_after_laps: Some(4), ..DailyPlan::default() };
+    let ann = w.add_as(keyed("Ann", 1), FakePlan { profile: Some(profile), ..runner(3000, later) });
+    let bob = w.add_as(keyed("Bob", 2), runner(3100, DailyPlan { quit_after_laps: Some(3), ..later }));
+    assert!(w.run_until(2500, |w| w.racers.iter().all(|r| r.player.is_some())));
+    let pin = w.racers[ann].player.unwrap();
+    assert!(w.server.admin(w.now, Admin::DailyPin(pin)).is_ok());
+    let mut jobs = Vec::new();
+    assert!(
+        w.run_until(90_000, |w| w.racers[ann].done() && w.racers[bob].done() && !w.racers[ann].runs_over.is_empty() && !w.racers[bob].runs_over.is_empty()),
+        "{:?}",
+        w.stages()
+    );
+    w.run(200);
+    jobs.extend(w.server.drain_uploads());
+    let track = w.racers[ann].card.as_ref().unwrap().track;
+    let reports: Vec<_> = jobs.iter().map(|j| &j.0).collect();
+    assert_eq!(reports.len(), 3, "Ann's 3 attempts (out during the 4th), none of Bob's: {reports:?}");
+    for r in &reports {
+        assert_eq!((r.server.as_str(), r.mode, r.laps, r.track, r.rows.len()), ("Test srv", upload::Mode::Weekly, 1, track, 1));
+        let row = &r.rows[0];
+        assert_eq!((row.position, row.name.as_str(), row.team.as_str(), row.gearbox.as_str(), row.controller.as_str()), (1, "Ann", "ABC", "manual", "gamepad"));
+        assert_eq!((row.status, row.race_ms, row.best_lap_ms, row.best_lap_start_ms, row.car_colours[2]), (upload::Status::Finished, 3000, 3000, 0, [7, 8, 9]));
+        let tape = motor_net::tape::Tape::decode(r.recording.as_deref().expect("the lap's tape")).unwrap();
+        assert_eq!((tape.laps, tape.race, tape.cars.len(), tape.cars[0].name.as_str()), (1, 3000, 1, "Ann"));
+        assert!(tape.cars[0].states.len() > 10);
+        assert!(r.render().contains(r#""mode":"weekly","#));
+    }
+    assert_eq!(reports.iter().map(|r| r.id.as_str()).collect::<std::collections::BTreeSet<_>>().len(), 3, "a fresh id each");
+    let log = w.log();
+    assert!(log.contains("upload: weekly lap of Bob not reported: its game sent no profile"), "{log}");
+}
+
 /// A player's 10 attempts of a day last over two visits, also across a restart of the server from its files: 4 used
 /// (the 4th left halfway), 6 the next time, then none. Another key cannot take the name.
 #[test]
@@ -1607,7 +1693,18 @@ fn the_ninth_driver_waits_and_the_admin_has_the_weekly_commands() {
     assert!(w.server.admin(w.now, Admin::DailyReroll).unwrap_err().starts_with("too late"));
     // P2's files are the reference from now on
     let p2 = w.racers[1].player.unwrap();
+    // #838: before the pin the Files column has nothing to compare with; after it every game with the same files matches
+    let files = |w: &World| w.server.snapshot(w.now).players.iter().find(|p| p.id == p2).map(|p| p.files);
+    assert_eq!((files(&w), w.server.snapshot(w.now).daily.unwrap().pinned), (Some(PlayerFiles::NotPinned), None));
+    assert!(w.server.admin(w.now, Admin::DailyUnpin).unwrap_err().contains("no files are pinned"));
     assert!(w.server.admin(w.now, Admin::DailyPin(p2)).unwrap().contains(&format!("pinned from P2's game ({p2})")));
+    assert_eq!(files(&w), Some(PlayerFiles::Same));
+    assert_eq!(w.server.snapshot(w.now).daily.unwrap().pinned.map(|(name, _)| name), Some("P2".to_owned()));
+    // #838: unpinned again: back to nothing pinned, and a second unpin has nothing to do
+    assert!(w.server.admin(w.now, Admin::DailyUnpin).unwrap().contains("are gone"));
+    assert_eq!((files(&w), w.server.snapshot(w.now).daily.unwrap().pinned), (Some(PlayerFiles::NotPinned), None));
+    assert!(w.server.admin(w.now, Admin::DailyUnpin).is_err());
+    assert!(w.server.admin(w.now, Admin::DailyPin(p2)).is_ok());
     assert!(w.server.admin(w.now, Admin::DailyPin(999)).unwrap_err().contains("no player 999"));
     assert!(w.server.admin(w.now, Admin::DailyRelease("P9".into())).is_ok());
     assert!(w.server.admin(w.now, Admin::DailyRelease("P9".into())).is_err(), "free already");

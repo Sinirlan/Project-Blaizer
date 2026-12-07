@@ -491,8 +491,9 @@ mod tests {
             .iter()
             .filter_map(|t| {
                 let (lo, hi) = motor_tune::doc_range(t.meta().doc)?;
+                // compared as f32: an f32 default on a range edge (0.005) widens to just outside it as f64
                 let d = t.default_f64();
-                (d < lo || d > hi).then(|| format!("{} = {d} outside {lo}..{hi}", t.meta().key()))
+                ((d as f32) < (lo as f32) || (d as f32) > (hi as f32)).then(|| format!("{} = {d} outside {lo}..{hi}", t.meta().key()))
             })
             .collect();
         assert!(bad.is_empty(), "defaults outside their range: {bad:?}");

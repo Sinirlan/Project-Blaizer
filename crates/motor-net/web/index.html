@@ -4,6 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Motorhead server</title>
+<link rel="icon" href="favicon.ico" sizes="any">
+<link rel="apple-touch-icon" href="icon.png">
 <link rel="stylesheet" href="style.css">
 <script src="app.js" defer></script>
 </head>
@@ -76,6 +78,7 @@
   <div class="card">
     <div class="room-head"><span id="daily-track" class="room-name"></span><span id="daily-week" class="chip"></span><span id="daily-weather" class="chip racing" hidden></span><span id="daily-blind" class="chip orange" hidden>blind sunday</span></div>
     <div id="daily-meta" class="meta"></div>
+    <div id="daily-pin" class="meta"></div>
     <div id="daily-live" class="meta" hidden></div>
     <div class="two">
       <div><h2>This week</h2><div class="scroll"><table id="daily-week-table"></table></div></div>
@@ -139,8 +142,16 @@
   <h2>Counters</h2>
   <div id="counters" class="card counters"></div>
   <section id="log-box">
-    <h2>Log</h2>
-    <div class="card"><pre id="log" class="log"></pre></div>
+    <h2 id="log-title">Log</h2>
+    <div class="card">
+      <pre id="log" class="log"></pre>
+      <form id="console-form" class="row console" hidden>
+        <span class="prompt" aria-hidden="true">&gt;</span>
+        <input id="console-input" placeholder="Command (help lists them)" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="220" aria-label="Console command">
+        <button class="btn" type="submit">Run</button>
+      </form>
+      <pre id="console-out" class="log out" hidden></pre>
+    </div>
   </section>
 </section>
 

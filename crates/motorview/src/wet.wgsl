@@ -7,7 +7,8 @@
 // kept (a), for the blend `src + dst * src_alpha`: the road darkens, loses the light it now reflects, and mirrors the
 // sky (the HDRI, or the Dynamic capture with its clouds), the scene where the screen-space ray finds it (`wet_ssr`)
 // and glints of the sun, the street lamps and the car lights, stretched along the road as wet asphalt does.
-// Flat stretches carry puddles (value noise), which mirror sharply. `g.weather`: x wet, y puddles.
+// Puddles and streams come from the sim's water map (#744 phase 2, `wet_pool`): puddles mirror sharply, streams run
+// along the road edge and down slopes with ripples. `g.weather`: x wet, z intensity, w the rain (mm/h).
 // APPROX: the fog already in the pixel is darkened with the road (by the part of the road that shows through it).
 // ---------------------------------------------------------------------------------------------
 
@@ -17,20 +18,31 @@ const WET_PUDDLE_DARKEN: f32 = 0.55;
 // the film's and a puddle's roughness, the film's mirror strength and Fresnel at normal incidence are live: render.rs
 // `WET_ROUGH`, `WET_PUDDLE_ROUGH`, `WET_SPEC`, `WET_F0` (F11 Constants, Graphics/Rain), read here as `g.wet_look` (#201 phase 4g;
 // they were consts here: 0.2 / 0.1 / 0.9 / 0.02, and 0.4 / 0.1 / 0.6 / 0.02 from phase 4f)
-// puddle noise: the large and the small scale (m), the small one's share, and the least n.y of a puddle's ground
-const WET_PUDDLE_SCALE: f32 = 3.0;
-const WET_PUDDLE_DETAIL: f32 = 0.7;
-const WET_PUDDLE_MIX: f32 = 0.25;
-const WET_PUDDLE_FLAT: f32 = 0.97;
-// the puddle mask's soft edge (the width of its ramp in noise value; #201 phase 4e: 0.05 gave hard-edged blobs)
-const WET_PUDDLE_EDGE: f32 = 0.3;
-// bands along the road (#201 phase 4e): on the road the noise is laid out in road coordinates (procgen/road.rs: share of
-// the lap, metres across the line), WET_BAND_STRETCH times longer along the road than across, its cells wrapping with the
-// lap so the finish line shows no cut. It gives way to the world-space noise between WET_BAND_NEAR and WET_BAND_FAR metres
-// from the line (pits, car parks).
-const WET_BAND_STRETCH: f32 = 8.0;
-const WET_BAND_NEAR: f32 = 10.0;
-const WET_BAND_FAR: f32 = 18.0;
+// REMASTER rain (#744 phase 2): puddles and streams from the sim's water map (`motor_sim::water`; roadwater.rs, render.rs
+// `Gpu::road_water_pass`). The depth of the water is drawn as a puddle from WET_POOL_LO m, a full one from WET_POOL_HI (roadwater.rs
+// `pool_ramp` reads both: the front wheels' spray). A map cell is the pixel's when its bed lies within WET_POOL_LAYER m of
+// the pixel (another is a deck over the road or the road under one). The map's water fades out over the window's outer
+// WET_POOL_EDGE (share of its side).
+const WET_POOL_LO: f32 = 0.003;
+const WET_POOL_HI: f32 = 0.008;
+const WET_POOL_LAYER: f32 = 0.5;
+const WET_POOL_EDGE: f32 = 0.08;
+// streams: a cell with `acc` m² of road draining through it at `g.weather.w` mm/h runs as strong as acc x rain over the
+// ramp WET_STREAM_LO .. WET_STREAM_HI (m² mm/h; heavy rain's 20 mm/h: 75 .. 400 m², about the top 2 % of the road's
+// cells), and only where the road slopes (its grade over WET_STREAM_GRADE .. 2 x that: on a flat the water spreads, and the
+// flood's paths across it are no streams); a full stream counts WET_STREAM_SHARE as much as a puddle (mirror, roughness, darkening). Its ripples run
+// downhill at WET_STREAM_SPEED (m/s), WET_STREAM_WAVE apart (m), tilting the normal by up to WET_STREAM_SLOPE, broken up by
+// noise WET_STREAM_PATCH m across that moves with them; they fade out from WET_STREAM_NEAR to WET_STREAM_FAR m.
+const WET_STREAM_LO: f32 = 1500.0;
+const WET_STREAM_HI: f32 = 8000.0;
+const WET_STREAM_GRADE: f32 = 0.006;
+const WET_STREAM_SHARE: f32 = 0.4;
+const WET_STREAM_SPEED: f32 = 0.8;
+const WET_STREAM_WAVE: f32 = 0.15;
+const WET_STREAM_SLOPE: f32 = 0.25;
+const WET_STREAM_PATCH: f32 = 0.6;
+const WET_STREAM_NEAR: f32 = 8.0;
+const WET_STREAM_FAR: f32 = 40.0;
 // the dome's mip at roughness 1
 const WET_SKY_LOD: f32 = 7.0;
 // glints: the lobe's width (|l - r| at the film's roughness), its length over its width (the streak along the road), the gains
@@ -109,10 +121,19 @@ const WET_RT_VIS_REL: f32 = 0.01;
 const WET_RT_CONE: f32 = 0.12;
 // DEBUG views instead of the wet look: 1 the screen-space hits (red..green by trust, blue a miss), 2 the mirror's
 // strength (Fresnel x spec, grey), 3 the colour mirrored (sky or scene), 4 the puddle mask, 5 how much of the road shows
-// through the fog, 6 the traced mirror's source (green the screen copy, red traced, blue a miss, black not traced)
+// through the fog, 6 the traced mirror's source (green the screen copy, red traced, blue a miss, black not traced),
+// 7 the water map (#744 phase 2: blue the depth, 1 at 2 cm; green the stream drawn; a dim red a road cell of the window)
 const WET_DEBUG: f32 = 0.0;
 
 @group(3) @binding(6) var w_film: texture_2d<f32>;
+// REMASTER rain (#744 phase 2): the water map's window (`roadwater::Window`: per cell the bed's f32 bits, the basin word,
+// the flow word) and each basin's water level (game y)
+@group(3) @binding(7) var<storage, read> w_cells: array<u32>;
+@group(3) @binding(8) var<storage, read> w_levels: array<f32>;
+// roadwater.rs `EMPTY`, `DRY`, `RIM`
+const ROADWATER_EMPTY: u32 = 0xffffffffu;
+const ROADWATER_DRY: u32 = 0xfffffffeu;
+const ROADWATER_RIM: u32 = 0x80000000u;
 
 // how freshly a tyre squeezed the film at `p` (0..1; 0 outside the film window)
 fn wet_film(p: vec3<f32>) -> f32 {
@@ -132,7 +153,7 @@ fn wet_hash(c: vec2<f32>) -> f32 {
 }
 
 // REMASTER rain (#656): the puddle noise's lattice value of the whole cell `c` (0..1), an integer hash (pcg2d, Jarzynski
-// and Olano 2020) that every GPU and the CPU (procgen/road.rs `puddle_at`, the spray) compute alike: `wet_hash`'s
+// and Olano 2020) that every GPU and the CPU (`motor_sim::water::hash_cell`: the water map's micro-relief, #744) compute alike: `wet_hash`'s
 // sin(x) differs between drivers at large x, so the spray could not find the puddles drawn
 fn wet_hash_cell(c: vec2<f32>) -> f32 {
     var v = bitcast<vec2<u32>>(vec2<i32>(c));
@@ -157,42 +178,78 @@ fn wet_noise(p: vec2<f32>) -> f32 {
     return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
 }
 
-// `wet_noise` whose cells along x wrap after `n` (whole cells): x n is cell 0 again
-fn wet_noise_lap(q: vec2<f32>, n: f32) -> f32 {
-    let i = floor(q);
-    let f = fract(q);
-    let u = f * f * (3.0 - 2.0 * f);
-    let x0 = i.x - n * floor(i.x / n);
-    let x1 = select(x0 + 1.0, 0.0, x0 + 1.0 >= n);
-    let a = wet_hash_cell(vec2<f32>(x0, i.y));
-    let b = wet_hash_cell(vec2<f32>(x1, i.y));
-    let c = wet_hash_cell(vec2<f32>(x0, i.y + 1.0));
-    let d = wet_hash_cell(vec2<f32>(x1, i.y + 1.0));
-    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
-}
-
-// how much of `p` stands in a puddle (0..1): flat ground only, more of it with `g.weather.y`. `road`: the road coordinates
-// (share of the lap, metres across the line; procgen/road.rs), used when `g.weather.w` (the lap, m) is set. Its CPU copy is
-// procgen/road.rs `puddle_at` (#656, the front wheels' spray): a change here goes there too
-fn wet_puddle(p: vec3<f32>, n: vec3<f32>, road: vec2<f32>) -> f32 {
-    if (g.weather.y <= 0.0) {
-        return 0.0;
+// REMASTER rain (#744 phase 2): the water of the sim's map at `p` (view space): x its depth (m; below 0 on the bank
+// beside a puddle), y how strong a stream runs there (0..1), zw the way it runs (view xz, not normalised), each faded
+// out at the window's edge. All 0 off the map, on another layer and without map water (`g.road_water.w` 0).
+fn wet_pool(p: vec3<f32>) -> vec4<f32> {
+    let rw = g.road_water;
+    if (rw.w <= 0.0) {
+        return vec4<f32>(0.0);
     }
-    var v = mix(wet_noise(p.xz / WET_PUDDLE_SCALE), wet_noise(p.xz / WET_PUDDLE_DETAIL + vec2<f32>(17.3, 5.1)), WET_PUDDLE_MIX);
-    let lap = g.weather.w;
-    if (lap > 0.0) {
-        let on = 1.0 - smoothstep(WET_BAND_NEAR, WET_BAND_FAR, abs(road.y));
-        if (on > 0.0) {
-            let n1 = max(round(lap / (WET_PUDDLE_SCALE * WET_BAND_STRETCH)), 1.0);
-            let n2 = max(round(lap / (WET_PUDDLE_DETAIL * WET_BAND_STRETCH)), 1.0);
-            let b1 = wet_noise_lap(vec2<f32>(road.x * n1, road.y / WET_PUDDLE_SCALE), n1);
-            let b2 = wet_noise_lap(vec2<f32>(road.x * n2, road.y / WET_PUDDLE_DETAIL + 5.1), n2);
-            v = mix(v, mix(b1, b2, WET_PUDDLE_MIX), on);
+    let n = u32(rw.w + 0.5);
+    let side = f32(n) - 1.0;
+    // the cell coordinates, from the cells' centres (game x, z: view z negated)
+    let q = (vec2<f32>(p.x, -p.z) - rw.xy) * rw.z - 0.5;
+    let fade = smoothstep(0.0, WET_POOL_EDGE, min(min(q.x, q.y), min(side - q.x, side - q.y)) / side);
+    if (fade <= 0.0) {
+        return vec4<f32>(0.0);
+    }
+    let base = vec2<u32>(floor(q));
+    let t = fract(q);
+    var depth = 0.0;
+    var dw = 0.0;
+    var acc = 0.0;
+    var aw = 0.0;
+    var dir = vec2<f32>(0.0);
+    for (var k = 0u; k < 4u; k++) {
+        let o = vec2<u32>(k & 1u, k >> 1u);
+        let c = base + o;
+        let wgt = select(1.0 - t.x, t.x, o.x == 1u) * select(1.0 - t.y, t.y, o.y == 1u);
+        let i = (c.y * n + c.x) * 3u;
+        let b = w_cells[i + 1u];
+        if (b == ROADWATER_EMPTY) {
+            continue;
+        }
+        let bed = bitcast<f32>(w_cells[i]);
+        if (abs(p.y - bed) > WET_POOL_LAYER) {
+            continue;
+        }
+        // the flow: its direction two i8 (game x, z), the road draining through it in quarter m²
+        let f = w_cells[i + 2u];
+        acc += f32(f >> 16u) * 0.25 * wgt;
+        aw += wgt;
+        dir += vec2<f32>(f32(bitcast<i32>(f << 24u) >> 24u), -f32(bitcast<i32>(f << 16u) >> 24u)) * wgt;
+        if (b != ROADWATER_DRY) {
+            var d = w_levels[b & ~ROADWATER_RIM] - bed;
+            if ((b & ROADWATER_RIM) != 0u) {
+                d = min(d, 0.0);
+            }
+            depth += d * wgt;
+            dw += wgt;
         }
     }
-    // (the ramp centred where the old 0.05 one was, so about as much of the road is a puddle)
-    let th = 1.0 - 0.5 * clamp(g.weather.y, 0.0, 1.0) + 0.025;
-    return smoothstep(th - 0.5 * WET_PUDDLE_EDGE, th + 0.5 * WET_PUDDLE_EDGE, v) * smoothstep(WET_PUDDLE_FLAT, 0.995, n.y);
+    if (aw <= 0.0) {
+        return vec4<f32>(0.0);
+    }
+    // (cells off the road or on another layer left out: a puddle against a wall keeps its depth up to the wall)
+    let d = select(0.0, depth / dw, dw > 0.0);
+    let stream = smoothstep(WET_STREAM_LO, WET_STREAM_HI, (acc / aw) * max(g.weather.w, 0.0));
+    return vec4<f32>(d * fade, stream * fade, dir / 127.0);
+}
+
+// REMASTER rain (#744 phase 2): the slope (view x, z) the ripples of a stream running along `dir` give the ground at `p`
+// (xz, m) at `t` (s): bands across the flow moving downhill, broken up by noise that moves with them; peak 1
+fn wet_flow_ripples(p: vec2<f32>, dir: vec2<f32>, t: f32) -> vec2<f32> {
+    let l = length(dir);
+    if (l < 0.1) {
+        return vec2<f32>(0.0);
+    }
+    let d = dir / l;
+    let along = dot(p, d) - WET_STREAM_SPEED * t;
+    let across = dot(p, vec2<f32>(-d.y, d.x));
+    let blot = wet_noise(vec2<f32>(across, along * 0.4) / WET_STREAM_PATCH);
+    let k = 6.2831853 / WET_STREAM_WAVE;
+    return d * (cos(k * along + 6.2831853 * blot) * smoothstep(0.25, 0.75, blot));
 }
 
 // the slope (x, z) the rings of the rain give the ground at `p` (xz, m) at `t` (s); `intensity` 0..1
@@ -415,7 +472,10 @@ fn fs_wet(i: VsOut) -> @location(0) vec4<f32> {
     let core = smoothstep(WET_FILM_CORE_LO, WET_FILM_CORE_HI, film);
     let bank = smoothstep(WET_FILM_BANK_LO, WET_FILM_BANK_HI, film) * (1.0 - core);
     let soak = 1.0 - WET_FILM_CUT * core;
-    let puddle = wet_puddle(p, n, i.uv) * soak;
+    // REMASTER rain (#744 phase 2): the water of the sim's map: puddles by its depth, streams where much road drains
+    let pool = wet_pool(p);
+    let stream = pool.y * soak * smoothstep(WET_STREAM_GRADE, 2.0 * WET_STREAM_GRADE, sqrt(max(1.0 - n.y * n.y, 0.0)));
+    let puddle = max(smoothstep(WET_POOL_LO, WET_POOL_HI, pool.x) * soak, stream * WET_STREAM_SHARE);
     // the rings of the rain tilt the normal the mirror ray is taken from (flat ground, within reach)
     var nr = n;
     if (g.weather.z > 0.0 && n.y > 0.8) {
@@ -423,6 +483,14 @@ fn fs_wet(i: VsOut) -> @location(0) vec4<f32> {
         if (near > 0.0) {
             let rip = wet_ripples(p.xz, g.water_t.x, g.weather.z) * (near * wet * soak * mix(WET_RIPPLE_FILM, 1.0, puddle));
             nr = normalize(n + vec3<f32>(rip.x, 0.0, rip.y));
+        }
+    }
+    // a stream's ripples running downhill
+    if (stream > 0.0 && n.y > 0.8) {
+        let near = 1.0 - smoothstep(WET_STREAM_NEAR, WET_STREAM_FAR, dist);
+        if (near > 0.0) {
+            let fl = wet_flow_ripples(p.xz, pool.zw, g.water_t.x) * (WET_STREAM_SLOPE * near * wet * stream);
+            nr = normalize(nr + vec3<f32>(fl.x, 0.0, fl.y));
         }
     }
     let r = reflect(-v, nr);
@@ -445,6 +513,9 @@ fn fs_wet(i: VsOut) -> @location(0) vec4<f32> {
     }
     if (WET_DEBUG > 3.5 && WET_DEBUG < 4.5) {
         return vec4<f32>(vec3<f32>(puddle), 0.0);
+    }
+    if (WET_DEBUG > 6.5) {
+        return vec4<f32>(select(0.0, 0.05, length(pool.zw) > 0.0), stream, clamp(pool.x / 0.02, 0.0, 1.0), 0.0);
     }
     let traced = flag(RT_REFL_FLAG) && rt_available();
     if (traced && mirror > WET_SSR_MIN) {

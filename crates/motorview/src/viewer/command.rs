@@ -2,18 +2,18 @@
 //! finds every key action (`BINDS`, with its key cap), the held keys, the tracks and cars, the tool shelf's groups, the
 //! dock pages and the Constants page's entries; and, harvested the pass the box opens (`harvest`), every toolbar item
 //! (Enter opens its tab and flyout) and every dock section and property (Enter opens its page searched for it). Typing ranks the rows (`score`), the arrows pick, Enter runs the
-//! picked row (`Run`, applied by main.rs `App::command_run`), Esc closes. The picks of this session come first. Help >
+//! picked row (`Run`, applied by viewer.rs `App::command_run`), Esc closes. The picks of this session come first. Help >
 //! Shortcuts opens the same box. The game does not use it.
 
 use super::ribbon::{car_ids, car_names, groups, RTab, TRACKS};
-use super::{Act, Ctx, BINDS, HELD_FREE, HELD_RACE};
+use super::{Act, Ctx, Profile, BINDS, HELD_FREE, HELD_RACE};
 use egui::{Color32, Context, Id, Key, Modifiers, RichText, Vec2};
-use motorview::consts::CATALOG;
-use motorview::icons as ic;
-use motorview::tune::Page;
-use motorview::world_edit::Kind;
-use motorview::glass_ui::{self, Harvested};
-use motorview::theme;
+use crate::consts::CATALOG;
+use crate::icons as ic;
+use crate::tune::Page;
+use crate::world_edit::Kind;
+use crate::glass_ui::{self, Harvested};
+use crate::theme;
 use std::collections::VecDeque;
 
 /// What a row does when it is run.
@@ -60,14 +60,16 @@ fn ctx_name(c: Ctx) -> &'static str {
         Ctx::Race => "race camera",
         Ctx::Free => "free camera",
         Ctx::World => "world editor",
+        Ctx::Mesh => "edit mesh",
     }
 }
 
 /// Every row, in the order an empty search lists them: key actions, held keys, tracks, cars, the shelf's groups, the
-/// dock pages, the constants (`CONST_FROM` on, listed only when searched).
-pub(crate) fn entries() -> Vec<Entry> {
+/// dock pages, the constants (`CONST_FROM` on, listed only when searched). Only what `profile`'s program has (#793).
+pub(crate) fn entries(profile: Profile) -> Vec<Entry> {
+    let dev = profile == Profile::Dev;
     let mut v = Vec::new();
-    for b in BINDS.iter().filter(|b| b.act != Act::Command) {
+    for b in BINDS.iter().filter(|b| b.act != Act::Command && profile.lists(b.act)) {
         let hint = ctx_name(b.ctx);
         match b.act {
             // one row per key of a range bind
@@ -86,22 +88,26 @@ pub(crate) fn entries() -> Vec<Entry> {
         }
     }
     for (title, keys) in [("free camera, held", HELD_FREE), ("race camera, held", HELD_RACE)] {
-        for &(k, what) in keys {
+        // motorworld: no race camera, no rewind (the race stays paused)
+        for &(k, what) in keys.iter().filter(|(k, _)| dev || (keys == HELD_FREE && *k != ", /")) {
             v.push(Entry::new(ic::KEYBOARD, what, title, k, Ctx::Any, Run::Held));
         }
     }
-    for (i, (id, c)) in car_ids().iter().zip(car_names()).enumerate() {
-        v.push(Entry::new(ic::CAR, format!("car {id:02} {c}"), "switch car", "", Ctx::Any, Run::Act(Act::Car, i)));
+    if profile.lists(Act::Car) {
+        for (i, (id, c)) in car_ids().iter().zip(car_names()).enumerate() {
+            v.push(Entry::new(ic::CAR, format!("car {id:02} {c}"), "switch car", "", Ctx::Any, Run::Act(Act::Car, i)));
+        }
     }
-    for tab in RTab::ALL {
-        for (gi, g) in groups(tab).iter().enumerate() {
+    for &tab in profile.tabs() {
+        for (gi, g) in groups(tab, profile).iter().enumerate() {
             v.push(Entry::new(tab.icon(), g.name, format!("toolbar · {} tab", tab.name()), "", Ctx::Any, Run::Toolbar(tab, gi)));
         }
     }
-    for p in Page::ALL {
+    for &p in profile.pages() {
         v.push(Entry::new(p.icon(), format!("{} page", p.name()), "dock", "", Ctx::Any, Run::Dock(p, String::new())));
     }
-    for e in CATALOG {
+    // the Constants page's entries (motorview's only)
+    for e in CATALOG.iter().filter(|_| dev) {
         let (a, s) = e.area();
         v.push(Entry::new(ic::SLIDERS, e.name, format!("constant · {a} / {s}"), "", Ctx::Any, Run::Const(e.name)));
     }
@@ -115,11 +121,11 @@ fn bare(title: &str) -> &str {
 
 /// The rows of a harvest (`Ribbon::harvest`, `Tune::harvest`): the toolbar items, the dock sections and properties.
 /// A row seen twice (a page's lamps share their labels) is listed once, as the first one.
-pub(crate) fn harvested(bar: &[(RTab, usize, Harvested)], dock: &[(Page, Harvested)]) -> Vec<Entry> {
+pub(crate) fn harvested(bar: &[(RTab, usize, Harvested)], dock: &[(Page, Harvested)], profile: Profile) -> Vec<Entry> {
     let mut seen = std::collections::HashSet::new();
     let mut v = Vec::new();
     for (tab, gi, h) in bar {
-        let hint = format!("toolbar · {} / {}", tab.name(), groups(*tab)[*gi].name);
+        let hint = format!("toolbar · {} / {}", tab.name(), groups(*tab, profile)[*gi].name);
         if seen.insert((h.label.clone(), hint.clone())) {
             v.push(Entry::new(tab.icon(), h.label.clone(), hint, h.key.clone(), Ctx::Any, Run::Toolbar(*tab, *gi)));
         }
@@ -187,6 +193,8 @@ pub(crate) fn score(e: &Entry, q: &str) -> Option<i32> {
 pub(crate) struct Now {
     pub free: bool,
     pub world: bool,
+    /// #791 Edit Mesh of a ground is on
+    pub mesh: bool,
 }
 
 impl Now {
@@ -196,6 +204,7 @@ impl Now {
             Ctx::Race if self.free => Err("needs the race camera (Tab)"),
             Ctx::Free if !self.free => Err("needs the free camera (Tab)"),
             Ctx::World if !self.world => Err("needs the world editor (Ctrl+E)"),
+            Ctx::Mesh if !self.mesh => Err("needs Edit Mesh (Tab on a selected ground piece)"),
             _ => Ok(()),
         }
     }
@@ -223,6 +232,8 @@ pub(crate) struct CommandBox {
     recent: VecDeque<(String, String)>,
     /// the text the list was ranked for, and the ranked indices
     ranked: Option<(String, Vec<usize>)>,
+    /// the program the rows are listed for (#793)
+    pub(crate) profile: Profile,
 }
 
 impl CommandBox {
@@ -246,14 +257,14 @@ impl CommandBox {
     pub(crate) fn harvest(&mut self, bar: &[(RTab, usize, Harvested)], dock: &[(Page, Harvested)]) {
         self.statics();
         self.all.truncate(self.statics);
-        self.all.extend(harvested(bar, dock));
+        self.all.extend(harvested(bar, dock, self.profile));
         self.harvested = true;
         self.ranked = None;
     }
 
     fn statics(&mut self) {
         if self.all.is_empty() {
-            self.all = entries();
+            self.all = entries(self.profile);
             self.statics = self.all.len();
         }
     }
@@ -272,9 +283,14 @@ impl CommandBox {
         }
     }
 
-    /// The box open on `text` (`--command`).
-    pub(crate) fn shot(text: &str) -> CommandBox {
-        CommandBox { open: true, text: text.to_string(), ..Default::default() }
+    /// A closed box listing `profile`'s rows.
+    pub(crate) fn new(profile: Profile) -> CommandBox {
+        CommandBox { profile, ..Default::default() }
+    }
+
+    /// The box open on `text` (`--command`), listing `profile`'s rows.
+    pub(crate) fn shot(text: &str, profile: Profile) -> CommandBox {
+        CommandBox { open: true, text: text.to_string(), profile, ..Default::default() }
     }
 
     /// The rows the search lists, best first (`recent` true for the picks of the session).
@@ -336,19 +352,25 @@ impl CommandBox {
                 run = Some(hits[self.sel]);
             }
         }
-        let frame = egui::Frame::new()
-            .fill(Color32::from_rgba_unmultiplied(16, 28, 45, 247))
-            .stroke(egui::Stroke::new(1.0, theme::line(0.5)))
-            .corner_radius(14)
-            .shadow(egui::epaint::Shadow { offset: [0, 18], blur: 48, spread: 0, color: Color32::from_black_alpha(153) })
-            .inner_margin(egui::Margin::same(12));
+        let frame = if glass_ui::flat(ctx) {
+            // motorworld (#793): a flat popup panel
+            glass_ui::glass_frame(ctx).inner_margin(egui::Margin::same(8))
+        } else {
+            egui::Frame::new()
+                .fill(Color32::from_rgba_unmultiplied(16, 28, 45, 247))
+                .stroke(egui::Stroke::new(1.0, theme::line(0.5)))
+                .corner_radius(14)
+                .shadow(egui::epaint::Shadow { offset: [0, 18], blur: 48, spread: 0, color: Color32::from_black_alpha(153) })
+                .inner_margin(egui::Margin::same(12))
+        };
         let id = Id::unique("motorview-command");
         let top = ctx.content_rect().height() * 0.16;
         let area = egui::Modal::default_area(id).anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, top));
         let width = (ctx.content_rect().width() - 48.0).clamp(320.0, 640.0);
         let m = egui::Modal::new(id).area(area).frame(frame).backdrop_color(Color32::from_rgba_unmultiplied(2, 5, 10, 110)).show(ctx, |ui| {
             ui.set_width(width);
-            let r = glass_ui::search(ui, &mut self.text, "search actions, keys, toolbar, dock pages and constants");
+            let hint = if self.profile == Profile::Dev { "search actions, keys, toolbar, dock pages and constants" } else { "search actions, keys, toolbar and dock pages" };
+            let r = glass_ui::search(ui, &mut self.text, hint);
             r.request_focus();
             ui.add_space(8.0);
             if n == 0 {
@@ -412,7 +434,7 @@ mod tests {
 
     #[test]
     fn ranking() {
-        let all = entries();
+        let all = entries(Profile::Dev);
         // a name that starts with the word wins over one that holds it
         assert_eq!(find(&all, "fog")[0], "fog");
         // a key cap finds its action
@@ -432,7 +454,7 @@ mod tests {
         let h = |section: &str, label: &str, key: &str| Harvested { section: section.into(), label: label.into(), key: key.into() };
         let bar = [(RTab::Remaster, 3, h("", "Bloom", "")), (RTab::Remaster, 3, h("", "Bloom", "B"))];
         let dock = [(Page::Sim, h("Race (8 cars, 3 laps)", "", "")), (Page::Sim, h("Race (8 cars, 3 laps)", "Race clock", "")), (Page::Lamps, h("Head", "gain", "")), (Page::Lamps, h("Tail", "gain", ""))];
-        let v = harvested(&bar, &dock);
+        let v = harvested(&bar, &dock, Profile::Dev);
         let names: Vec<(&str, &str)> = v.iter().map(|e| (e.name.as_str(), e.hint.as_str())).collect();
         // a row seen twice is listed once (the first); a section loses its live count
         assert_eq!(names, [("Bloom", "toolbar · Remaster / HDR"), ("Race", "dock · sim section"), ("Race clock", "dock · sim / Race"), ("gain", "dock · lamps / Head"), ("gain", "dock · lamps / Tail")]);
@@ -441,10 +463,10 @@ mod tests {
 
     #[test]
     fn contexts() {
-        let race = Now { free: false, world: false };
+        let race = Now { free: false, world: false, mesh: false };
         assert!(race.runs(Ctx::Any).is_ok() && race.runs(Ctx::Race).is_ok());
         assert!(race.runs(Ctx::Free).is_err() && race.runs(Ctx::World).is_err());
-        assert!(Now { free: true, world: true }.runs(Ctx::World).is_ok());
+        assert!(Now { free: true, world: true, mesh: false }.runs(Ctx::World).is_ok());
     }
 
     #[test]

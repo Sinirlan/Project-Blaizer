@@ -1,7 +1,7 @@
 name: release
 
 # A pushed tag vX.Y.Z[-stage] builds the Linux and Windows packages (the game; the installer, the viewer and the
-# multiplayer server as their own downloads) and creates a GitHub Release.
+# multiplayer server as their own downloads) and the multiplayer server for FreeBSD, and creates a GitHub Release.
 # "Run workflow" (workflow_dispatch) does the same build and checks, keeps the packages as
 # workflow artifacts and creates no Release.
 on:
@@ -54,12 +54,13 @@ jobs:
             echo "PKG=motorhead-$tag-${{ matrix.platform }}"
             echo "INSTALLER=motorinstall-$tag-${{ matrix.platform }}"
             echo "VIEWER=motorview-$tag-${{ matrix.platform }}"
+            echo "WORLD=motorworld-$tag-${{ matrix.platform }}"
             echo "SERVER=motorhead-server-$tag-${{ matrix.platform }}"
             echo "MOTOR_GIT_HASH=${GITHUB_SHA::7}"
           } >> "$GITHUB_ENV"
 
       - name: Build
-        run: cargo build --release --locked --bin motorhead --bin motorinstall --bin motorview --bin motorhead-server
+        run: cargo build --release --locked --bin motorhead --bin motorinstall --bin motorview --bin motorworld --bin motorhead-server
 
       - name: Stage the package (allowlist)
         run: |
@@ -101,15 +102,17 @@ jobs:
           }
           stage motorinstall "$INSTALLER" INSTALLER_FILE
           stage motorview "$VIEWER" VIEWER_FILE
+          stage motorworld "$WORLD" WORLD_FILE
 
       - name: Stage the server package (separate download)
         run: |
           # The multiplayer server for people who host one: the program, the hosting guide (docs/server.md) as its
-          # README, the settings file, and for Linux the systemd service file. It has no game data either.
+          # README (and the leaderboard API it links), the settings file, and for Linux the systemd service file. It has
+          # no game data either.
           rm -rf "$SERVER" && mkdir "$SERVER"
           cp "target/release/motorhead-server${{ matrix.exe }}" LICENSE "$SERVER/"
           cp docs/server.md "$SERVER/README.md"
-          cp docs/server/motorhead-server.cfg "$SERVER/"
+          cp docs/records-api.md docs/server/motorhead-server.cfg "$SERVER/"
           if [[ "${{ matrix.archive }}" == tar.gz ]]; then
             cp docs/server/motorhead-server.service "$SERVER/"
             tar -czf "$SERVER.tar.gz" "$SERVER"
@@ -140,8 +143,8 @@ jobs:
           echo "package: $kb KB"
           if [[ ${{ matrix.archive }} == tar.gz ]]; then max=204800; else max=102400; fi
           (( kb < max )) || { echo "package is over $((max / 1024)) MB" >&2; exit 1; }
-          # 4. The tool downloads: present, not empty, and of a sane size (installer 50 MB, viewer 150 MB, server 20 MB).
-          for f in "$INSTALLER_FILE:51200" "$VIEWER_FILE:153600" "$SERVER_FILE:20480"; do
+          # 4. The tool downloads: present, not empty, and of a sane size (installer 50 MB, viewer and world editor 150 MB each, server 20 MB).
+          for f in "$INSTALLER_FILE:51200" "$VIEWER_FILE:153600" "$WORLD_FILE:153600" "$SERVER_FILE:20480"; do
             file=${f%:*}; max=${f#*:}
             [[ -s $file ]] || { echo "$file is missing or empty" >&2; exit 1; }
             kb=$(du -k "$file" | cut -f1)
@@ -156,7 +159,7 @@ jobs:
           if [[ $VERSION == *-* ]]; then
             [[ $out == *" ${GITHUB_SHA::7} "* ]] || { echo "server --version does not show the commit ${GITHUB_SHA::7}" >&2; exit 1; }
           fi
-          want="LICENSE README.md motorhead-server.cfg motorhead-server${{ matrix.exe }}"
+          want="LICENSE README.md records-api.md motorhead-server.cfg motorhead-server${{ matrix.exe }}"
           if [[ ${{ matrix.archive }} == tar.gz ]]; then want="$want motorhead-server.service"; fi
           want=$(printf '%s\n' $want | sort)
           have=$(cd "$SERVER" && find . -type f | sed 's|^\./||' | sort)
@@ -176,7 +179,7 @@ jobs:
           # 6. No build-machine paths in the programs. The source tree is already audited by the export
           #    script, so only paths of the build environment can add anything (the runner's own are fine).
           if grep -raPl -- '/home/(?!runner)[a-z]|[A-Za-z]:[\\/]Users[\\/](?!runneradmin)' \
-              "$PKG/motorhead${{ matrix.exe }}" "target/release/motorinstall${{ matrix.exe }}" "target/release/motorview${{ matrix.exe }}" "$SERVER/motorhead-server${{ matrix.exe }}"; then
+              "$PKG/motorhead${{ matrix.exe }}" "target/release/motorinstall${{ matrix.exe }}" "target/release/motorview${{ matrix.exe }}" "target/release/motorworld${{ matrix.exe }}" "$SERVER/motorhead-server${{ matrix.exe }}"; then
             echo "user home paths in the programs" >&2; exit 1
           fi
 
@@ -187,7 +190,7 @@ jobs:
           else
             7z a -tzip "$PKG.zip" "$PKG" >/dev/null
           fi
-          ls -l "$PKG.${{ matrix.archive }}" "$INSTALLER_FILE" "$VIEWER_FILE" "$SERVER_FILE"
+          ls -l "$PKG.${{ matrix.archive }}" "$INSTALLER_FILE" "$VIEWER_FILE" "$WORLD_FILE" "$SERVER_FILE"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ env.PKG }}
@@ -195,11 +198,85 @@ jobs:
             ${{ env.PKG }}.${{ matrix.archive }}
             ${{ env.INSTALLER_FILE }}
             ${{ env.VIEWER_FILE }}
+            ${{ env.WORLD_FILE }}
             ${{ env.SERVER_FILE }}
           if-no-files-found: error
 
+  # The multiplayer server for FreeBSD (x86_64), cross-compiled on Linux. A job of its own: the runner cannot run a
+  # FreeBSD program, so the checks here only look at the files.
+  package-freebsd:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cross-build tools
+        run: sudo apt-get update && sudo apt-get install -y clang lld libarchive-tools
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-freebsd
+
+      - name: Version and package name
+        run: |
+          ver=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          if [[ $GITHUB_REF == refs/tags/* ]]; then
+            tag=$GITHUB_REF_NAME
+            [[ $tag == "v$ver" ]] || { echo "tag $tag does not match Cargo.toml version $ver" >&2; exit 1; }
+          else
+            tag=test-${GITHUB_SHA::7}
+          fi
+          {
+            echo "VERSION=$ver"
+            echo "TAG_NAME=$tag"
+            echo "SERVER=motorhead-server-$tag-freebsd-x86_64"
+            echo "MOTOR_GIT_HASH=${GITHUB_SHA::7}"
+          } >> "$GITHUB_ENV"
+
+      - name: Build and package
+        run: bash .github/build-freebsd-server.sh --arch amd64 --tag "$TAG_NAME"
+
+      - name: Checks (file list, size, program, version, leaks)
+        run: |
+          set -euo pipefail
+          file=target/freebsd/$SERVER.tar.gz
+          # 1. Present and of a sane size (20 MB), with exactly the allowlisted files.
+          [[ -s $file ]] || { echo "$file is missing or empty" >&2; exit 1; }
+          kb=$(du -k "$file" | cut -f1)
+          echo "$file: $kb KB"
+          (( kb < 20480 )) || { echo "$file is over 20 MB" >&2; exit 1; }
+          mkdir unpacked && tar -xzf "$file" -C unpacked
+          want=$(printf '%s\n' LICENSE README.md records-api.md motorhead-server motorhead-server.cfg motorhead_server.rc | sort)
+          have=$(cd "unpacked/$SERVER" && find . -type f | sed 's|^\./||' | sort)
+          [[ $want == "$have" ]] || { echo "server package content differs from the allowlist:" >&2; echo "$have" >&2; exit 1; }
+          bin=unpacked/$SERVER/motorhead-server
+          [[ -x $bin ]] || { echo "the server program is not executable" >&2; exit 1; }
+          # 2. A FreeBSD x86-64 program that needs only libraries of the base system.
+          head=$(readelf -h "$bin")
+          grep -E 'OS/ABI|Machine' <<<"$head"
+          grep -qE 'OS/ABI:.*FreeBSD' <<<"$head" && grep -qE 'Machine:.*X86-64' <<<"$head" \
+            || { echo "not a FreeBSD x86-64 program" >&2; exit 1; }
+          needed=$(readelf -d "$bin" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p')
+          echo "$needed"
+          [[ -n $needed ]] || { echo "no NEEDED libraries found" >&2; exit 1; }
+          if grep -vxE 'libc\.so\.7|libm\.so\.5|libthr\.so\.3|libgcc_s\.so\.1' <<<"$needed"; then
+            echo "libraries outside the FreeBSD base system" >&2; exit 1
+          fi
+          # 3. The version of the tag is in the program (alpha/beta/rc together with the commit).
+          shown=$VERSION
+          if [[ $VERSION == *-* ]]; then shown="$VERSION ${GITHUB_SHA::7}"; fi
+          grep -aqF -- "$shown" "$bin" || { echo "the program does not hold the version '$shown'" >&2; exit 1; }
+          # 4. No build-machine paths (as in the `package` job).
+          if grep -aqP -- '/home/(?!runner)[a-z]|[A-Za-z]:[\\/]Users[\\/](?!runneradmin)' "$bin"; then
+            echo "user home paths in the program" >&2; exit 1
+          fi
+          mv "$file" .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.SERVER }}
+          path: ${{ env.SERVER }}.tar.gz
+          if-no-files-found: error
+
   release:
-    needs: package
+    needs: [package, package-freebsd]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -232,11 +309,11 @@ jobs:
             on { print }' CHANGELOG.md | sed '/./,$!d' > changes.md
           [[ -n $(tr -d '[:space:]' < changes.md) ]] || { echo "CHANGELOG.md has no section for $TAG" >&2; exit 1; }
           cat > notes.md <<EOF
-          Motorhead $TAG for Linux (x86_64) and Windows (x86_64).
+          Motorhead $TAG for Linux (x86_64) and Windows (x86_64); the multiplayer server also for FreeBSD (x86_64).
 
           ${pre}The packages contain the programs only and **no game data**: you need your own copy of Motorhead (\`motorinstall\` builds the install folder from your CD image). \`SHA256SUMS\` lists the checksums.
 
-          Downloads: \`motorhead-$TAG-<platform>\` is the game; \`motorinstall-$TAG-<platform>\` is the installer (only needed to build the game folder from your CD image); \`motorview-$TAG-<platform>\` is the developer viewer (optional: free camera, tuning pages, screenshots); \`motorhead-server-$TAG-<platform>\` is the multiplayer server for people who host one (optional: a hosting guide and settings file come with it; players need the same version); \`motorhead-remaster-$TAG.zip\` is the optional Remaster data (unzip it over the install folder; it is added a few minutes after the release is created, with its own \`.sha256\` file).
+          Downloads: \`motorhead-$TAG-<platform>\` is the game; \`motorinstall-$TAG-<platform>\` is the installer (only needed to build the game folder from your CD image); \`motorview-$TAG-<platform>\` is the developer viewer (optional: free camera, tuning pages, screenshots); \`motorworld-$TAG-<platform>\` is the World Editor (optional: places Remaster scenery round a track and saves \`remaster/fill/trackNN.fill\` in your game folder, which the game reads in Remaster mode); \`motorhead-server-$TAG-<platform>\` is the multiplayer server for people who host one (optional: a hosting guide and settings file come with it; players need the same version); \`motorhead-remaster-$TAG.zip\` is the optional Remaster data (unzip it over the install folder; it is added a few minutes after the release is created, with its own \`.sha256\` file).
 
           Source: these programs were built from the commit tagged \`$TAG\` in this repository (GNU AGPL-3.0-or-later).
           EOF

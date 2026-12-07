@@ -283,6 +283,267 @@ pub fn triangles(v: &[Vertex]) -> Vec<Vertex> {
     v.as_chunks::<3>().0.iter().filter(|t| is_glass(t[0].env)).flatten().copied().collect()
 }
 
+/// REMASTER glass glare (#798 phase 2, 09-remaster 9.53.12): vec4 rows per mirror in the shader's globals (`Mirror::packed`)
+pub const MIRROR_ROWS: usize = 4;
+/// two glass faces lie in one mirror when their normals are within this cosine (about 1 degree) ...
+const MIRROR_COS: f32 = 0.99985;
+/// ... and their planes within this many metres
+const MIRROR_PLANE: f32 = 0.05;
+
+/// REMASTER glass glare (#798 phase 2) [design choice]: one flat piece of glass, the glass faces of one style that lie in
+/// one plane and touch (shared corners): its centre, its unit normal (the face's own, the side the world is drawn from),
+/// the in-plane axes `u` (horizontal; x on flat glass) and `v`, and its half extents along them. The rectangle bounds the
+/// piece; the shader traces to find the panes inside it (render.rs `pack_mirrors`, shader.wgsl `rt_glare`).
+/// (#800 phase 2) A car window's mirror (`car_mirrors`) carries the car's slot in `car` (set per frame, the traced car
+/// instance's id) and its bulge in `curve` (1/m, convex > 0); a world mirror has None and 0.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Mirror {
+    pub centre: Vec3,
+    pub normal: Vec3,
+    pub u: Vec3,
+    pub v: Vec3,
+    pub half: [f32; 2],
+    pub style: usize,
+    pub car: Option<u32>,
+    pub curve: f32,
+}
+
+impl Mirror {
+    /// the radius of the circle round the rectangle (m)
+    pub fn radius(&self) -> f32 {
+        (self.half[0] * self.half[0] + self.half[1] * self.half[1]).sqrt()
+    }
+
+    /// The rectangle's corners (#798 phase 3)
+    pub fn corners(&self) -> [Vec3; 4] {
+        let (a, b) = (self.u * self.half[0], self.v * self.half[1]);
+        [self.centre - a - b, self.centre + a - b, self.centre + a + b, self.centre - a + b]
+    }
+
+    /// The point of the rectangle nearest `p` (#798 phase 3)
+    pub fn closest(&self, p: Vec3) -> Vec3 {
+        let q = p - self.centre;
+        self.centre + self.u * q.dot(self.u).clamp(-self.half[0], self.half[0]) + self.v * q.dot(self.v).clamp(-self.half[1], self.half[1])
+    }
+
+    /// The rows in the globals: (centre, style), (normal, 0), (u, half u), (v, half v); (#800 phase 2) a car window's:
+    /// (centre, -(slot + 1)), (normal, curve)
+    pub fn packed(&self) -> [[f32; 4]; MIRROR_ROWS] {
+        let r = |a: Vec3, w: f32| [a.x, a.y, a.z, w];
+        let w0 = match self.car {
+            Some(slot) => -(slot as f32 + 1.0),
+            None => self.style as f32,
+        };
+        [r(self.centre, w0), r(self.normal, self.curve), r(self.u, self.half[0]), r(self.v, self.half[1])]
+    }
+
+    /// (#800 phase 2) This mirror moved by a car's `model` (car space to render space) and given the car's `slot`
+    pub fn placed(&self, model: glam::Mat4, slot: u32) -> Mirror {
+        let (u, v) = (model.transform_vector3(self.u), model.transform_vector3(self.v));
+        let (lu, lv) = (u.length().max(1e-6), v.length().max(1e-6));
+        Mirror {
+            centre: model.transform_point3(self.centre),
+            normal: model.transform_vector3(self.normal).normalize_or_zero(),
+            u: u / lu,
+            v: v / lv,
+            half: [self.half[0] * lu, self.half[1] * lv],
+            car: Some(slot),
+            ..*self
+        }
+    }
+}
+
+/// The flat mirrors of the glass in the non-indexed list `v` (render space, as `Vertex::pos`): the glass triangles grouped by
+/// style and plane, each group split into its connected pieces, so two towers in one plane stay two mirrors (#798 phase 2).
+pub fn mirrors(v: &[Vertex]) -> Vec<Mirror> {
+    struct Group {
+        style: usize,
+        n: Vec3,
+        d: f32,
+        tris: Vec<[Vec3; 3]>,
+    }
+    let mut groups: Vec<Group> = Vec::new();
+    for t in v.as_chunks::<3>().0 {
+        if !is_glass(t[0].env) {
+            continue;
+        }
+        let p = t.map(|c| Vec3::from(c.pos));
+        let cross = (p[1] - p[0]).cross(p[2] - p[0]);
+        if cross.length_squared() < 1e-10 {
+            continue;
+        }
+        // (the plane normal the world carries tells the drawn side; the winding where it has none)
+        let vn = Vec3::from(t[0].normal);
+        let mut n = cross.normalize();
+        if vn.length_squared() > 0.25 && n.dot(vn) < 0.0 {
+            n = -n;
+        }
+        let style = ((t[0].env - GLASS_ENV) * STYLE_STEP).round().max(0.0) as usize;
+        let d = n.dot(p[0]);
+        match groups.iter_mut().find(|g| g.style == style && g.n.dot(n) > MIRROR_COS && (g.d - d).abs() < MIRROR_PLANE) {
+            Some(g) => g.tris.push(p),
+            None => groups.push(Group { style, n, d, tris: vec![p] }),
+        }
+    }
+    let mut out = Vec::new();
+    for g in groups {
+        // connected pieces: triangles that share a corner (mm grid)
+        let mut parent: Vec<usize> = (0..g.tris.len()).collect();
+        fn root(p: &mut [usize], mut i: usize) -> usize {
+            while p[i] != i {
+                p[i] = p[p[i]];
+                i = p[i];
+            }
+            i
+        }
+        let mut seen: std::collections::HashMap<[i32; 3], usize> = std::collections::HashMap::new();
+        for (k, t) in g.tris.iter().enumerate() {
+            for c in t {
+                let key = (*c * 1000.0).round().as_ivec3().to_array();
+                match seen.get(&key) {
+                    Some(&j) => {
+                        let (a, b) = (root(&mut parent, j), root(&mut parent, k));
+                        parent[a] = b;
+                    }
+                    None => {
+                        seen.insert(key, k);
+                    }
+                }
+            }
+        }
+        let n = g.n;
+        let u = if n.y.abs() > 0.95 { (Vec3::X - n * n.x).normalize() } else { Vec3::Y.cross(n).normalize() };
+        let w = n.cross(u);
+        let mut bounds: std::collections::BTreeMap<usize, [f32; 4]> = std::collections::BTreeMap::new();
+        for (k, t) in g.tris.iter().enumerate() {
+            let r = root(&mut parent, k);
+            let b = bounds.entry(r).or_insert([f32::MAX, f32::MAX, f32::MIN, f32::MIN]);
+            for c in t {
+                let (a, e) = (c.dot(u), c.dot(w));
+                *b = [b[0].min(a), b[1].min(e), b[2].max(a), b[3].max(e)];
+            }
+        }
+        for b in bounds.values() {
+            let centre = n * g.d + u * (0.5 * (b[0] + b[2])) + w * (0.5 * (b[1] + b[3]));
+            out.push(Mirror { centre, normal: n, u, v: w, half: [0.5 * (b[2] - b[0]), 0.5 * (b[3] - b[1])], style: g.style, car: None, curve: 0.0 });
+        }
+    }
+    out
+}
+
+/// REMASTER car window glare (#800 phase 2) [design choice]: two glass faces of a car body lie in one mirror when their
+/// normals are within this cosine of the region's first (largest) face's (12 degrees: a side window bends into two or
+/// three, a wrap-round windscreen into a few more)
+const CAR_MIRROR_COS: f32 = 0.978;
+/// a car window mirror smaller than this (m²) is left out (slivers along a frame, the tiny quarter lights)
+const CAR_MIRROR_MIN_AREA: f32 = 0.02;
+/// the most bulge a car window mirror keeps (1/m: a 0.5 m radius)
+const CAR_MIRROR_CURVE_MAX: f32 = 2.0;
+/// the most mirrors one car body keeps (the largest)
+pub const CAR_MIRRORS_MAX: usize = 16;
+
+/// REMASTER car window glare (#800 phase 2, 09-remaster 9.53.12): the mirrors of a car body's window glass (the
+/// non-indexed list `v`, car space; faces tagged `scene::CAR_GLASS_ENV`). Unlike the world's flat fronts a car's glass
+/// bends, so each window is grown into regions from its largest face over shared corners (mm grid) while a face's
+/// normal stays within `CAR_MIRROR_COS` of that first face's. Per region: the area-weighted normal (the side the vertex
+/// normals give; a region facing the body's centre, an inner face, is left out), the plane through the area-weighted
+/// centre, the rectangle round its corners (axes as `mirrors`), and its bulge: the least-squares slope of the vertex
+/// normals' tilt against their offset along each axis, averaged and kept in 0..`CAR_MIRROR_CURVE_MAX` (APPROX: one
+/// curvature for both axes, the row has one free slot). At most `CAR_MIRRORS_MAX`, largest first; `car` None (set per
+/// frame by `Mirror::placed`).
+pub fn car_mirrors(v: &[Vertex]) -> Vec<Mirror> {
+    struct Tri {
+        p: [Vec3; 3],
+        vn: [Vec3; 3],
+        n: Vec3,
+        area: f32,
+    }
+    let glass = |e: f32| (e - crate::scene::CAR_GLASS_ENV).abs() < 0.01;
+    let (lo, hi) = v.iter().fold((Vec3::MAX, Vec3::MIN), |(lo, hi), c| (lo.min(Vec3::from(c.pos)), hi.max(Vec3::from(c.pos))));
+    let body_centre = 0.5 * (lo + hi);
+    let mut tris: Vec<Tri> = Vec::new();
+    for t in v.as_chunks::<3>().0 {
+        if !glass(t[0].env) {
+            continue;
+        }
+        let p = t.map(|c| Vec3::from(c.pos));
+        let cross = (p[1] - p[0]).cross(p[2] - p[0]);
+        if cross.length_squared() < 1e-12 {
+            continue;
+        }
+        let vn = t.map(|c| Vec3::from(c.normal));
+        let mut n = cross.normalize();
+        let vs = vn[0] + vn[1] + vn[2];
+        if vs.length_squared() > 0.25 && n.dot(vs) < 0.0 {
+            n = -n;
+        }
+        let vn = vn.map(|x| if x.length_squared() > 0.25 { x.normalize() } else { n });
+        tris.push(Tri { p, vn, n, area: 0.5 * cross.length() });
+    }
+    // the faces round each corner (mm grid)
+    let key = |c: Vec3| (c * 1000.0).round().as_ivec3().to_array();
+    let mut at: std::collections::HashMap<[i32; 3], Vec<usize>> = std::collections::HashMap::new();
+    for (k, t) in tris.iter().enumerate() {
+        for c in t.p {
+            at.entry(key(c)).or_default().push(k);
+        }
+    }
+    let mut order: Vec<usize> = (0..tris.len()).collect();
+    order.sort_by(|&a, &b| tris[b].area.total_cmp(&tris[a].area).then(a.cmp(&b)));
+    let mut seen = vec![false; tris.len()];
+    let mut out: Vec<(f32, Mirror)> = Vec::new();
+    for &seed in &order {
+        if seen[seed] {
+            continue;
+        }
+        seen[seed] = true;
+        let n0 = tris[seed].n;
+        let mut region = vec![seed];
+        let mut k = 0;
+        while k < region.len() {
+            let t = region[k];
+            k += 1;
+            for c in tris[t].p {
+                for &j in &at[&key(c)] {
+                    if !seen[j] && tris[j].n.dot(n0) > CAR_MIRROR_COS {
+                        seen[j] = true;
+                        region.push(j);
+                    }
+                }
+            }
+        }
+        let area: f32 = region.iter().map(|&t| tris[t].area).sum();
+        if area < CAR_MIRROR_MIN_AREA {
+            continue;
+        }
+        let n = region.iter().map(|&t| tris[t].n * tris[t].area).sum::<Vec3>().normalize_or_zero();
+        let c = region.iter().map(|&t| (tris[t].p[0] + tris[t].p[1] + tris[t].p[2]) / 3.0 * tris[t].area).sum::<Vec3>() / area;
+        if n == Vec3::ZERO || (c - body_centre).dot(n) <= 0.0 {
+            continue;
+        }
+        let u = if n.y.abs() > 0.95 { (Vec3::X - n * n.x).normalize() } else { Vec3::Y.cross(n).normalize() };
+        let w = n.cross(u);
+        let mut b = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+        // the bulge: normal tilt against offset, per axis (sums of x t and x x)
+        let mut fit = [0.0f32; 4];
+        for &t in &region {
+            for (p, vn) in tris[t].p.iter().zip(tris[t].vn) {
+                let (a, e) = ((*p - c).dot(u), (*p - c).dot(w));
+                b = [b[0].min(a), b[1].min(e), b[2].max(a), b[3].max(e)];
+                fit = [fit[0] + a * vn.dot(u), fit[1] + a * a, fit[2] + e * vn.dot(w), fit[3] + e * e];
+            }
+        }
+        let slope = |xt: f32, xx: f32| if xx > 1e-6 { xt / xx } else { 0.0 };
+        let curve = (0.5 * (slope(fit[0], fit[1]) + slope(fit[2], fit[3]))).clamp(0.0, CAR_MIRROR_CURVE_MAX);
+        // (offsets from `c`, which lies on the plane)
+        let centre = c + u * (0.5 * (b[0] + b[2])) + w * (0.5 * (b[1] + b[3]));
+        out.push((area, Mirror { centre, normal: n, u, v: w, half: [0.5 * (b[2] - b[0]), 0.5 * (b[3] - b[1])], style: 0, car: None, curve }));
+    }
+    // (largest first; `order` made them so)
+    out.truncate(CAR_MIRRORS_MAX);
+    out.into_iter().map(|(_, m)| m).collect()
+}
+
 /// The vertex indices (whole triangles, in order) of the non-indexed list `v` that are see-through glass under the
 /// styles' rows `params` (`Style::packed`: a frameless style with `see` above 0, as the shader's `glass_hole` reads
 /// them): the see-through pass draws these again with the world's light split (#694 phase 2, render.rs `GlassSee`).
@@ -382,6 +643,46 @@ mod tests {
         assert!(s.tris.iter().map(|v| v.env).eq(env0.iter().copied()), "env not restored");
     }
 
+    /// #800 phase 2: a bent window (a 1.5 m radius cylinder strip over 40 degrees, its axis along z, on the +x side of a
+    /// box body) makes a few mirrors facing out, bulging about 1/(2R) (the two axes' mean); the same strip facing in (an inner face) makes none
+    #[test]
+    fn car_window_mirrors() {
+        let r = 1.5f32;
+        let vert = |p: Vec3, n: Vec3, env: f32| Vertex { pos: p.to_array(), normal: n.to_array(), env, ..bytemuck::Zeroable::zeroed() };
+        let strip = |inward: bool| {
+            let mut v = Vec::new();
+            let steps = 16;
+            for k in 0..steps {
+                let (a0, a1) = ((-20.0f32 + 40.0 * k as f32 / steps as f32).to_radians(), (-20.0f32 + 40.0 * (k + 1) as f32 / steps as f32).to_radians());
+                let at = |a: f32, z: f32| Vec3::new(r * a.cos(), r * a.sin() + 1.0, z);
+                let nrm = |a: f32| if inward { -Vec3::new(a.cos(), a.sin(), 0.0) } else { Vec3::new(a.cos(), a.sin(), 0.0) };
+                let q = [(a0, -0.6), (a1, -0.6), (a1, 0.6), (a0, 0.6)];
+                for t in [[0, 1, 2], [0, 2, 3]] {
+                    let t = if inward { [t[0], t[2], t[1]] } else { t };
+                    v.extend(t.map(|i| vert(at(q[i].0, q[i].1), nrm(q[i].0), crate::scene::CAR_GLASS_ENV)));
+                }
+            }
+            // the body round it (not glass): its centre near the cylinder's axis
+            v.extend([Vec3::new(-1.0, 0.0, -2.0), Vec3::new(1.6, 2.0, 2.0), Vec3::new(-1.0, 2.0, 2.0)].map(|p| vert(p, Vec3::Y, 0.0)));
+            v
+        };
+        let m = car_mirrors(&strip(false));
+        assert!((2..=5).contains(&m.len()), "{} mirrors", m.len());
+        for x in &m {
+            assert!(x.normal.x > 0.7 && x.car.is_none(), "{x:?}");
+            // (bent along one axis only: the mean of 1/R and 0)
+            assert!((x.curve - 0.5 / r).abs() < 0.1, "curve {}", x.curve);
+            assert!((x.half[1] - 0.6).abs() < 0.01 || (x.half[0] - 0.6).abs() < 0.01, "{x:?}");
+        }
+        assert!(car_mirrors(&strip(true)).is_empty());
+        // a world mirror's rows do not change; a placed car mirror carries its slot and bulge
+        let w = Mirror { centre: Vec3::ONE, normal: Vec3::Z, u: Vec3::X, v: Vec3::Y, half: [1.0, 2.0], style: 3, car: None, curve: 0.0 };
+        assert_eq!(w.packed(), [[1.0, 1.0, 1.0, 3.0], [0.0, 0.0, 1.0, 0.0], [1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 2.0]]);
+        let p = m[0].placed(glam::Mat4::from_translation(Vec3::new(10.0, 0.0, 0.0)), 4);
+        assert_eq!((p.packed()[0][3], p.packed()[1][3]), (-5.0, m[0].curve));
+        assert!((p.centre - m[0].centre - Vec3::new(10.0, 0.0, 0.0)).length() < 1e-5);
+    }
+
     #[test]
     fn max_round_trips() {
         let s = parse(&words("Texture untextured Piece 1 2 3 Grid 4 4 Max 120")).unwrap();
@@ -419,6 +720,36 @@ mod tests {
         }
         retag(&[], &mut s);
         assert!(s.tris.iter().zip(&before).all(|(a, b)| a.env == b.env && a.uv == b.uv), "not restored");
+    }
+
+    /// #798 phase 2: glass faces become flat mirrors: one per style, plane and connected piece; other faces are left out
+    #[test]
+    fn mirrors_group_by_plane_piece_and_style() {
+        let tag = |k: usize| GLASS_ENV + k as f32 / STYLE_STEP;
+        // a quad in the plane z = z0 facing +z, x0..x0 + 4, y 0..3, as two triangles
+        let quad = |x0: f32, z0: f32, env: f32| -> Vec<Vertex> {
+            let c = |x: f32, y: f32| Vertex { pos: [x, y, z0], normal: [0.0, 0.0, 1.0], env, ..bytemuck::Zeroable::zeroed() };
+            vec![c(x0, 0.0), c(x0 + 4.0, 0.0), c(x0 + 4.0, 3.0), c(x0, 0.0), c(x0 + 4.0, 3.0), c(x0, 3.0)]
+        };
+        let one = mirrors(&quad(0.0, 5.0, tag(0)));
+        assert_eq!(one.len(), 1);
+        let m = one[0];
+        assert!((m.centre - Vec3::new(2.0, 1.5, 5.0)).length() < 1e-4, "{:?}", m.centre);
+        assert!((m.normal - Vec3::Z).length() < 1e-5 && m.u.y.abs() < 1e-5 && m.v.y > 0.99);
+        assert!((m.half[0] - 2.0).abs() < 1e-4 && (m.half[1] - 1.5).abs() < 1e-4 && m.style == 0);
+        assert_eq!(m.packed()[0][3], 0.0);
+        // two quads touching: one mirror; apart in one plane: two; another style on the same plane: its own
+        assert_eq!(mirrors(&[quad(0.0, 5.0, tag(0)), quad(4.0, 5.0, tag(0))].concat()).len(), 1);
+        assert_eq!(mirrors(&[quad(0.0, 5.0, tag(0)), quad(10.0, 5.0, tag(0))].concat()).len(), 2);
+        let two = mirrors(&[quad(0.0, 5.0, tag(0)), quad(4.0, 5.0, tag(3))].concat());
+        assert_eq!(two.iter().map(|m| m.style).collect::<Vec<_>>(), [0, 3]);
+        // another plane: its own; not glass: none
+        assert_eq!(mirrors(&[quad(0.0, 5.0, tag(0)), quad(4.0, 6.0, tag(0))].concat()).len(), 2);
+        assert!(mirrors(&quad(0.0, 5.0, 0.0)).is_empty());
+        // the world's normal picks the side, whatever the winding
+        let mut back = quad(0.0, 5.0, tag(0));
+        back.iter_mut().for_each(|v| v.normal = [0.0, 0.0, -1.0]);
+        assert!((mirrors(&back)[0].normal + Vec3::Z).length() < 1e-5);
     }
 
     #[test]

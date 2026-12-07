@@ -14,7 +14,7 @@ use crate::cine::{self, fade_at, speed_at, Director, RaceDef, Sequence};
 use crate::drive::{CamMode, Session};
 use crate::inspect::Passes;
 use crate::race_audio::{CineEar, Ear, RaceAudio, MASTER};
-use crate::render::{Frame, Gpu, Readback, RenderMode, View};
+use crate::render::{check_shaders, Frame, Gpu, Readback, RenderMode, View};
 use crate::scene;
 use crate::{device, instance, png};
 use motor_sim::replay::Recording;
@@ -32,6 +32,9 @@ pub enum Codec {
     Hevc,
     Nvenc,
     Png,
+    /// #614: footage for an editor (Kdenlive): x264 at higher quality with a key frame every half second, so a cut or
+    /// a seek anywhere is quick
+    Edit,
 }
 
 impl Codec {
@@ -41,6 +44,7 @@ impl Codec {
             "hevc" => Codec::Hevc,
             "nvenc" => Codec::Nvenc,
             "png" => Codec::Png,
+            "edit" => Codec::Edit,
             _ => return None,
         })
     }
@@ -50,6 +54,7 @@ impl Codec {
             Codec::H264 | Codec::Png => &["-c:v", "libx264", "-preset", "medium", "-crf", "18"],
             Codec::Hevc => &["-c:v", "libx265", "-crf", "20", "-tag:v", "hvc1"],
             Codec::Nvenc => &["-c:v", "h264_nvenc", "-cq", "19"],
+            Codec::Edit => &["-c:v", "libx264", "-preset", "medium", "-crf", "16", "-g", "30", "-keyint_min", "30", "-sc_threshold", "0"],
         }
     }
 }
@@ -106,7 +111,8 @@ fn frames_dir(out: &Path) -> PathBuf {
     }
 }
 
-enum Sink {
+/// A video being written (also the game's `--film`, #614): ffmpeg's stdin, or a PNG sequence.
+pub enum Sink {
     /// ffmpeg writing the video to `tmp` (when sound is muxed in at the end) or straight to `out`
     Ffmpeg { child: Child, tmp: PathBuf, out: PathBuf },
     Png(PathBuf),
@@ -121,24 +127,24 @@ fn silent_path(out: &Path) -> PathBuf {
 
 impl Sink {
     /// `audio`: the sound is muxed in at `finish`, so the video goes to a temporary file first.
-    fn open(out: &Path, o: &RenderOpts, audio: bool) -> Result<Sink, String> {
+    pub fn open(out: &Path, size: (u32, u32), fps: u32, codec: Codec, audio: bool) -> Result<Sink, String> {
         let png = |why: &str| -> Result<Sink, String> {
             let dir = frames_dir(out);
             std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
             eprintln!("cine: {why}: writing a PNG sequence to {}", dir.display());
             Ok(Sink::Png(dir))
         };
-        if o.codec == Codec::Png || out.extension().is_none() {
+        if codec == Codec::Png || out.extension().is_none() {
             return png("PNG output");
         }
         if let Some(d) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
         }
-        let (w, h) = o.size;
+        let (w, h) = size;
         let tmp = if audio { silent_path(out) } else { out.to_path_buf() };
         let mut cmd = Command::new("ffmpeg");
-        cmd.args(["-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", &format!("{w}x{h}"), "-r", &o.fps.to_string(), "-i", "-"])
-            .args(o.codec.args())
+        cmd.args(["-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", &format!("{w}x{h}"), "-r", &fps.to_string(), "-i", "-"])
+            .args(codec.args())
             .args(["-pix_fmt", "yuv420p", "-movflags", "+faststart"])
             .arg(&tmp)
             .stdin(Stdio::piped());
@@ -149,7 +155,8 @@ impl Sink {
         }
     }
 
-    fn write(&mut self, n: usize, size: (u32, u32), px: &[u8]) -> Result<(), String> {
+    /// Frame `n` (its PNG's number), RGBA rows of `size`.
+    pub fn write(&mut self, n: usize, size: (u32, u32), px: &[u8]) -> Result<(), String> {
         match self {
             Sink::Ffmpeg { child: c, .. } => c.stdin.as_mut().ok_or("ffmpeg stdin closed")?.write_all(px).map_err(|e| format!("ffmpeg stopped: {e}")),
             Sink::Png(dir) => png::write(&dir.join(format!("{n:06}.png")), size.0, size.1, px).map_err(|e| e.to_string()),
@@ -158,7 +165,7 @@ impl Sink {
 
     /// Close the video and add the sound: `pcm` (16-bit stereo at `AUDIO_RATE`) is muxed into the
     /// video, or written as `audio.wav` beside a PNG sequence; None leaves the video silent.
-    fn finish(self, pcm: Option<&[i16]>) -> Result<(), String> {
+    pub fn finish(self, pcm: Option<&[i16]>) -> Result<(), String> {
         match self {
             Sink::Ffmpeg { child: mut c, tmp, out } => {
                 drop(c.stdin.take());
@@ -294,7 +301,7 @@ pub fn race(root: &Path, r: &mut RaceDef, fps: u32, remaster: bool) -> Result<(s
         let gloss: Vec<_> = sess.driver_paints().into_iter().map(|(i, c)| (i, scene::CarPaint::gloss(c))).collect();
         let mut s = scene::load(root, r.track, &r.cars, &gloss).map_err(|e| format!("track {}: {e}", r.track))?;
         // #201: a wet recording renders wet (`for_recording` wet the race)
-        s.set_weather(root, r.track, rec.header.weather, Some(&sess.race.world), Some(&sess.race.line));
+        s.set_weather(root, r.track, rec.header.weather, Some(&sess.race.world));
         println!("{}", s.stats);
         let secs = sess.timeline.as_ref().map_or(0.0, |t| t.span().2);
         println!("recording {}: {} {} laps, {} cars, {secs:.1} s from time 0", path.display(), rec.header.track_name, rec.header.laps, rec.header.cars.len());
@@ -312,7 +319,7 @@ pub fn race(root: &Path, r: &mut RaceDef, fps: u32, remaster: bool) -> Result<(s
     let mut sess = Session::with_options(root, r.track, &r.cars, None, r.difficulty, r.laps, r.catchup)?;
     // #201: `--weather` wets the race (grip) and the scene (look, wet road), as `main::load` does
     sess.race.set_weather(r.weather);
-    s.set_weather(root, r.track, r.weather, Some(&sess.race.world), Some(&sess.race.line));
+    s.set_weather(root, r.track, r.weather, Some(&sess.race.world));
     sess.set_wheels(&s);
     // the director owns the cameras: no start fly-by (time 0 is the "3" of the countdown), no session camera
     sess.skip_intro();
@@ -419,6 +426,10 @@ pub fn render(root: &Path, o: &RenderOpts, seq: &Sequence, out: Out) -> Result<(
     let inst = instance();
     let adapter = pollster::block_on(inst.request_adapter(&Default::default())).map_err(|e| format!("no GPU adapter: {e}"))?;
     let (dev, queue) = pollster::block_on(device(&adapter, o.rt))?;
+    // DEBUG: overridden shader values (`--wgsl`, tune.cfg) are compiled once here, so a bad one is an error, not a panic
+    if !motor_tune::wgsl::all().is_empty() {
+        check_shaders(&dev)?;
+    }
     let mut gpu = Gpu::new(&adapter, dev, queue, wgpu::TextureFormat::Rgba8Unorm);
     // REMASTER local light: the whole probe bake before the first frame, as in `--shot` (#83)
     gpu.wait_local_light(true);
@@ -443,7 +454,7 @@ pub fn render(root: &Path, o: &RenderOpts, seq: &Sequence, out: Out) -> Result<(
     };
     let mut sound = (o.audio && seq.audio.on && matches!(out, Out::Video(_))).then(|| Sound::new(root, seq, &sess, fps));
     let sink = match out {
-        Out::Video(p) => Some(Sink::open(p, o, sound.is_some())?),
+        Out::Video(p) => Some(Sink::open(p, o.size, o.fps, o.codec, sound.is_some())?),
         Out::Still(_) => None,
     };
     let mut dir = Director::new(seq);

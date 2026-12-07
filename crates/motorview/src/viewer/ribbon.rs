@@ -8,22 +8,22 @@
 //! row (`Look::Shelf`) and as the flyout's rows (`Look::Fly`); `It::hide` keeps an item out of the shelf. The game does
 //! not use any of it.
 
-use super::{key_name, Act, DebugState, TIME_SCALES};
+use super::{key_name, Act, DebugState, Profile, TIME_SCALES};
 use egui::emath::Numeric;
 use egui::{Align, Context, Frame, Id, Layout, Rect, Response, RichText, ScrollArea, Sense, Ui, Vec2};
-use motorview::cine_edit::{self, CineEdit, Preview, Req};
-use motorview::drive::{CamMode, PoseCam, Session};
-use motorview::fill_gizmo::Mode as GizmoMode;
-use motorview::ghost::{runs, Follow, Sync, ViewerGhost};
-use motorview::gui::{wheel_drag, wheel_slider};
-use motorview::icons as ic;
-use motorview::inspect::{Passes, Tab};
-use motorview::race_audio::EngineSound;
-use motorview::render::{aa_stop, CarShading, CloudQuality, DebugShade, FogStyle, GlassLevel, GrassLevel, LightShadows, PostAaKind, RemasterView, RenderAaKind, RenderMode, ShadowQuality, SkySource, Tonemap, View, AA_STOPS, AA_STOP_STRENGTH};
-use motorview::tune::{Page, Tune, CAM_MODES};
-use motorview::wire::WireStyle;
-use motorview::world_edit::{kind_icon, Cmd, Kind, WorldEdit};
-use motorview::{glass_ui, theme};
+use crate::cine_edit::{self, CineEdit, Preview, Req};
+use crate::drive::{CamMode, PoseCam, Session};
+use crate::fill_gizmo::Mode as GizmoMode;
+use crate::ghost::{runs, Follow, Sync, ViewerGhost};
+use crate::gui::{wheel_drag, wheel_slider};
+use crate::icons as ic;
+use crate::inspect::{Passes, Tab};
+use crate::race_audio::EngineSound;
+use crate::render::{aa_stop, CarShading, CloudQuality, DebugShade, FogStyle, GlassLevel, GrassLevel, LightShadows, PostAaKind, RemasterView, RenderAaKind, RenderMode, ShadowQuality, SkySource, Tonemap, View, AA_STOPS, AA_STOP_STRENGTH};
+use crate::tune::{Page, Tune, CAM_MODES};
+use crate::wire::WireStyle;
+use crate::world_edit::{kind_icon, Cmd, Kind, WorldEdit};
+use crate::{glass_ui, theme};
 use std::ops::RangeInclusive;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,12 +75,16 @@ impl RTab {
         RTab::ALL.into_iter().find(|t| t.name().eq_ignore_ascii_case(s))
     }
 
-    /// The tab `d` places on, wrapping.
-    fn step(self, d: i32) -> RTab {
-        let i = RTab::ALL.iter().position(|t| *t == self).unwrap_or(0) as i32;
-        RTab::ALL[(i + d).rem_euclid(RTab::ALL.len() as i32) as usize]
+    /// The tab `d` places on among `tabs`, wrapping.
+    fn step(self, d: i32, tabs: &[RTab]) -> RTab {
+        let i = tabs.iter().position(|t| *t == self).unwrap_or(0) as i32;
+        tabs[(i + d).rem_euclid(tabs.len() as i32) as usize]
     }
 }
+
+/// The top bar's width (points) that motorworld does not spend on the car dropdown, the F9 cap and switch and the speaker
+/// button (#793): its bar drops things at that much less window width.
+const MW_BAR_ROOM: f32 = 380.0;
 
 /// The game's own track and car names (`TrackName` / `CarName` of `Game/TrackN.trk` / `carNN.car`).
 pub(crate) const TRACKS: [&str; 8] = ["RedRock", "NolbyHills", "NeoCity", "Atlantika", "OkkunSpeedway", "Olympos", "RuhrStadt", "Goldbridge"];
@@ -95,7 +99,7 @@ pub(crate) fn init_cars(root: &std::path::Path) {
     if ids.is_empty() {
         return;
     }
-    let names = ids.iter().map(|&id| &*Box::leak(motorview::scene::car_name(root, id).into_boxed_str())).collect();
+    let names = ids.iter().map(|&id| &*Box::leak(crate::scene::car_name(root, id).into_boxed_str())).collect();
     let _ = CAR_LIST.set((ids, names));
 }
 
@@ -169,14 +173,16 @@ impl Default for RibbonState {
 
 impl RibbonState {
     /// The group of `tab` named `name` as the open flyout (`--ribbon-flyout`).
-    pub fn open_flyout(&mut self, name: &str) -> bool {
-        self.fly = groups(self.tab).iter().position(|g| g.name.eq_ignore_ascii_case(name));
+    pub fn open_flyout(&mut self, name: &str, profile: Profile) -> bool {
+        self.fly = groups(self.tab, profile).iter().position(|g| g.name.eq_ignore_ascii_case(name));
         self.fly.is_some()
     }
 }
 
 /// What the ribbon shows and edits.
 pub struct Ribbon<'a> {
+    /// the program it is drawn for: its tabs, groups and actions (#793)
+    pub profile: Profile,
     pub st: &'a mut RibbonState,
     pub tune: &'a mut Tune,
     pub view: &'a mut View,
@@ -205,7 +211,7 @@ pub struct Ribbon<'a> {
     pub music: bool,
     pub no_sound_device: bool,
     /// the engine sound the speaker button shows (`Act::Engine`)
-    pub engine: motorview::race_audio::EngineSound,
+    pub engine: crate::race_audio::EngineSound,
     /// world editor open
     pub world: Option<&'a mut WorldEdit>,
     /// the loaded ghost, and the ghost window's camera when it is open
@@ -501,9 +507,40 @@ fn cine_is_open(s: &Ribbon<'_>) -> bool {
 macro_rules! bodies {
     ($($n:ident),* $(,)?) => { $( fn $n(s: &mut Ribbon<'_>, ui: &mut Ui, l: Look) { s.$n(ui, l) } )* };
 }
-bodies!(cine_cameras, cine_clock, cine_file, cine_history, cine_preview, cine_render, dbg_gizmos, dbg_inspect, ghost_ghost, ghost_show, ghost_window, help_keys, render_debug, render_effects, render_light, rm_aa, rm_car, rm_fog, rm_grass, rm_hdr, rm_post, rm_rt, rm_shadows, rm_sky, rm_surface, sim_car, sim_physics, sim_playback, sim_race, sim_run_file, view_camera, view_capture, view_show, world_editor, world_file, world_generate, world_history, world_select, world_view);
+bodies!(mw_camera, mw_sky, cine_cameras, cine_clock, cine_file, cine_history, cine_preview, cine_render, dbg_gizmos, dbg_inspect, ghost_ghost, ghost_show, ghost_window, help_keys, render_debug, render_effects, render_light, rm_aa, rm_car, rm_fog, rm_grass, rm_hdr, rm_post, rm_rt, rm_shadows, rm_sky, rm_surface, sim_car, sim_physics, sim_playback, sim_race, sim_run_file, view_camera, view_capture, view_show, world_editor, world_file, world_generate, world_history, world_select, world_view);
 
-pub(crate) fn groups(tab: RTab) -> &'static [Group] {
+/// A menu of motorworld's menu bar (#793 phase 3a): its title and the ribbon groups it draws, as (tab, index in `groups`).
+struct Menu {
+    title: &'static str,
+    groups: &'static [(RTab, usize)],
+}
+
+/// motorworld's menus over `MW_WORLD`, `MW_VIEW` and Help (`groups`): File = File, Generate, Capture; Edit = History,
+/// Select (and Duplicate, Delete, Place in `menu_body`); View = Camera, Sky & weather, the World tab's View; Help = Keys.
+const MENUS: [Menu; 4] = [
+    Menu { title: "File", groups: &[(RTab::World, 0), (RTab::World, 2), (RTab::View, 2)] },
+    Menu { title: "Edit", groups: &[(RTab::World, 1), (RTab::World, 3)] },
+    Menu { title: "View", groups: &[(RTab::View, 0), (RTab::View, 1), (RTab::World, 4)] },
+    Menu { title: "Help", groups: &[(RTab::Help, 0)] },
+];
+
+pub(crate) fn groups(tab: RTab, profile: Profile) -> &'static [Group] {
+    /// motorworld (#793): the camera, time of day and weather on View
+    /// (no Show group: its Toolbar and Solid switches mean nothing with docked panels, phase 3a)
+    const MW_VIEW: [Group; 3] = [g("Camera", Some(Page::Camera), false, mw_camera), g("Sky & weather", Some(Page::Sky), true, mw_sky), g("Capture", None, false, view_capture)];
+    /// motorworld: the World tab without its on / off switch (the editor is always open), its file group opening the World page
+    const MW_WORLD: [Group; 5] = [
+        g("File", Some(Page::World), false, world_file),
+        g("History", None, false, world_history),
+        g("Generate", None, false, world_generate),
+        g("Select", None, false, world_select),
+        g("View", None, false, world_view),
+    ];
+    match (profile, tab) {
+        (Profile::World, RTab::View) => return &MW_VIEW,
+        (Profile::World, RTab::World) => return &MW_WORLD,
+        _ => {}
+    }
     const VIEW: [Group; 3] = [g("Camera", Some(Page::Camera), true, view_camera), g("Show", None, false, view_show), g("Capture", None, false, view_capture)];
     const SIM: [Group; 5] = [
         g("Playback", Some(Page::Sim), true, sim_playback),
@@ -566,7 +603,8 @@ impl Ribbon<'_> {
             _ => String::new(),
         };
         glass_ui::set_held(&ctx, &held);
-        let width = ui.available_width();
+        // (motorworld's bar has no car dropdown, F9 switch or speaker: that room counts as width, #793)
+        let width = ui.available_width() + if self.profile.allows(Act::Car) { 0.0 } else { MW_BAR_ROOM };
         // a narrow window drops things in steps (#438, #728): the version, F9 cap and switch texts, then the dropdowns' names,
         // then the brand's word; the tabs lose their labels by measured fit in `top_bar`, then scroll
         let fit = if width >= 1400.0 { 0 } else if width >= 1180.0 { 1 } else if width >= 1000.0 { 2 } else { 3 };
@@ -594,7 +632,7 @@ impl Ribbon<'_> {
         let tab = self.st.tab;
         let classic_note = tab == RTab::Remaster && self.shown == RenderMode::Classic;
         ctx.data_mut(|dt| dt.insert_temp(muted_id(), classic_note));
-        let defs = groups(tab);
+        let defs = groups(tab, self.profile);
         let mut rects: Vec<Option<Rect>> = vec![None; defs.len()];
         let mut card_rect = Rect::NOTHING;
         if !self.st.minimised {
@@ -674,11 +712,131 @@ impl Ribbon<'_> {
         if hovering && !self.drive_free && !ctx.egui_wants_keyboard_input() {
             let d = ctx.input(|i| i32::from(i.key_pressed(egui::Key::ArrowRight)) - i32::from(i.key_pressed(egui::Key::ArrowLeft)));
             if d != 0 {
-                self.st.tab = self.st.tab.step(d);
+                self.st.tab = self.st.tab.step(d, self.profile.tabs());
                 self.st.fly = None;
             }
         }
         h
+    }
+
+    /// motorworld's menu bar (#793 phase 3a, the mockup's `.menubar`): the brand, the File / Edit / View / Help menus, the
+    /// track dropdown and the version. The menus draw the motorworld ribbon groups' flyout rows (`MENUS`), so they run the
+    /// same actions and the command search's toolbar rows stay as they are; an open flyout (`st.fly`: a command search row,
+    /// `--ribbon-flyout`) opens the menu that holds its group. Its height in points.
+    pub fn menu_bar(&mut self, ui: &mut Ui) -> f32 {
+        let ctx = ui.ctx().clone();
+        let held = match &self.st.pick {
+            Some(Pick::Item(n)) => n.clone(),
+            _ => String::new(),
+        };
+        glass_ui::set_held(&ctx, &held);
+        let want = self.st.fly.take().and_then(|gi| MENUS.iter().position(|m| m.groups.contains(&(self.st.tab, gi))));
+        // #793 3b: the mockup's top bar (`.top`): 26 tall, the brand in orange SemiBold, flat menu titles
+        super::workspace::edge_lines(ui);
+        let r = egui::Panel::top("mw_menu_bar").exact_size(26.0).frame(super::workspace::panel_frame(theme::flat::TOP).inner_margin(egui::Margin::symmetric(6, 0))).show(ui, |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                ui.add_space(4.0);
+                ui.label(RichText::new(format!("M{}", self.profile.brand())).font(theme::inter_semi(12.0)).color(theme::flat::BRAND));
+                ui.add_space(10.0);
+                for (mi, m) in MENUS.iter().enumerate() {
+                    let b = ui.add(egui::Button::new(RichText::new(m.title).font(theme::inter(12.0)).color(egui::Color32::from_rgb(0xd8, 0xd8, 0xd8))).frame_when_inactive(false).min_size(Vec2::new(0.0, 20.0)));
+                    if want == Some(mi) {
+                        egui::Popup::open_id(&ctx, egui::Popup::default_response_id(&b));
+                    }
+                    egui::Popup::menu(&b).width(300.0).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.set_min_width(300.0);
+                        let before = self.acts.len() + self.world.as_ref().map_or(0, |w| w.cmds.len());
+                        self.menu_body(ui, mi);
+                        // an action row closes the menu (the fields, layers and weather rows keep it open)
+                        if self.acts.len() + self.world.as_ref().map_or(0, |w| w.cmds.len()) != before {
+                            ui.close();
+                        }
+                    });
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(motor_version::VERSION).font(theme::inter(12.0)).color(theme::flat::DIM));
+                    ui.add_space(6.0);
+                    let track = (self.track.clamp(1, 8) - 1) as usize;
+                    let names: Vec<String> = TRACKS.iter().enumerate().map(|(i, n)| format!("{} {n}", i + 1)).collect();
+                    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+                    if let Some(i) = glass_ui::choice_dropdown(ui, 150.0, "track", &refs, track).filter(|&i| i != track) {
+                        self.acts.push((Act::Track, i));
+                    }
+                    ui.label(RichText::new("Track").font(theme::inter(12.0)).color(theme::flat::DIM));
+                });
+            });
+        });
+        r.response.rect.height()
+    }
+
+    /// The rows of menu `mi` of `MENUS`: its groups' flyout rows, a hairline between groups, and the menu's own rows.
+    fn menu_body(&mut self, ui: &mut Ui, mi: usize) {
+        let m = &MENUS[mi];
+        for (n, &(tab, gi)) in m.groups.iter().enumerate() {
+            let Some(d) = groups(tab, self.profile).get(gi) else { continue };
+            if n > 0 {
+                ui.separator();
+            }
+            (d.body)(self, ui, Look::Fly);
+        }
+        match m.title {
+            "Edit" => {
+                ui.separator();
+                let sel = self.world.as_ref().is_some_and(|w| w.sel.is_some());
+                let mut cmd = None;
+                ui.add_enabled_ui(sel, |ui| {
+                    if glass_ui::row_action(ui, ic::COPY, "Duplicate", "Ctrl+D") {
+                        cmd = Some(Cmd::Duplicate);
+                    }
+                    if glass_ui::row_action(ui, ic::TRASH, "Delete", "Del") {
+                        cmd = Some(Cmd::Delete);
+                    }
+                });
+                ui.menu_button(RichText::new(format!("{}  Place", ic::PLUS)).font(theme::glass_font(15.0)), |ui| {
+                    ui.set_min_width(260.0);
+                    for k in Kind::ALL {
+                        let key = k.key().map(|d| format!("Ctrl+{d}")).unwrap_or_default();
+                        if glass_ui::row_action(ui, kind_icon(k), k.name(), &key) {
+                            cmd = Some(Cmd::Start(k));
+                        }
+                    }
+                });
+                if let (Some(c), Some(w)) = (cmd, self.world.as_deref_mut()) {
+                    w.cmds.push(c);
+                }
+            }
+            "View" => {
+                // the layer switches (the World tab's shelf cells; its flyout has none)
+                let Some(w) = self.world.as_deref_mut() else { return };
+                ui.menu_button(RichText::new(format!("{}  Layers", ic::LAYERS)).font(theme::glass_font(15.0)), |ui| {
+                    ui.set_min_width(260.0);
+                    let kinds: Vec<Kind> = Kind::ALL.into_iter().filter(|k| !matches!(k, Kind::Water | Kind::Glass)).collect();
+                    let all = kinds.iter().all(|k| !w.hidden[*k as usize]);
+                    if glass_ui::row_check(ui, ic::LAYERS, "All layers", "", all) {
+                        for k in &kinds {
+                            w.hidden[*k as usize] = all;
+                        }
+                        w.dirty_mesh = true;
+                    }
+                    for k in kinds {
+                        if glass_ui::row_check(ui, kind_icon(k), k.name(), "", !w.hidden[k as usize]) {
+                            w.hidden[k as usize] ^= true;
+                            w.dirty_mesh = true;
+                        }
+                    }
+                });
+            }
+            "Help" => {
+                ui.separator();
+                ui.label(RichText::new(format!("Motorhead World Editor {}", motor_version::VERSION)).font(theme::glass_font(13.0)).color(theme::DIM));
+                ui.label(RichText::new("Saves INSTALL/remaster/fill/trackNN.fill; the game reads it at the next track load.").size(12.0).color(theme::DIM));
+            }
+            _ => {}
+        }
     }
 
     /// Every group on the shelf now, of every tab, drawn once as its flyout (`Look::Fly`), unseen and off the screen,
@@ -687,8 +845,8 @@ impl Ribbon<'_> {
     pub fn harvest(&mut self, ui: &mut Ui) -> Vec<(RTab, usize, glass_ui::Harvested)> {
         let off = Rect::from_min_size(egui::pos2(-20000.0, 0.0), Vec2::new(420.0, 100_000.0));
         let mut out = Vec::new();
-        for tab in RTab::ALL {
-            for (gi, d) in groups(tab).iter().enumerate() {
+        for &tab in self.profile.tabs() {
+            for (gi, d) in groups(tab, self.profile).iter().enumerate() {
                 if !(d.shown)(self) {
                     continue;
                 }
@@ -714,9 +872,9 @@ impl Ribbon<'_> {
         }
     }
 
-    /// Open a dock page from a group's ⧉.
+    /// Open a dock page from a group's ⧉ (one the program's dock has).
     fn launch(&mut self, page: Option<Page>) {
-        if let Some(p) = page {
+        if let Some(p) = page.filter(|p| self.profile.pages().contains(p)) {
             self.tune.page = Some(p);
             if p == Page::World && !self.world_open() {
                 self.acts.push((Act::WorldToggle, 0));
@@ -736,7 +894,7 @@ impl Ribbon<'_> {
         let orbitron = egui::FontId::new(15.0, egui::FontFamily::Name(theme::BRAND_FAMILY.into()));
         ui.label(RichText::new("M").font(orbitron.clone()).color(theme::ORANGE));
         if fit < 3 {
-            ui.label(RichText::new("OTORVIEW").font(orbitron).color(theme::PLATE));
+            ui.label(RichText::new(self.profile.brand()).font(orbitron).color(theme::PLATE));
         }
         if !tiny {
             ui.add_space(8.0);
@@ -753,35 +911,42 @@ impl Ribbon<'_> {
             if glass_ui::ibtn(ui, if self.st.minimised { ic::CHEVRON_DOWN } else { ic::CHEVRON_UP }, false).on_hover_text(shelf_tip).clicked() {
                 self.acts.push((Act::MenuBar, 0));
             }
-            self.sound_button(ui);
+            // (motorworld, #793: no race sound, no Classic view, no car to pick)
+            if self.profile.allows(Act::Sound) {
+                self.sound_button(ui);
+            }
             let dock_on = self.tune.page.is_some();
             if glass_ui::ibtn_shape(ui, dock_on, glass_ui::dock_icon).on_hover_text(format!("properties dock  [{}]", key_name(Act::Tune))).clicked() {
                 self.acts.push((Act::Tune, 0));
             }
             glass_ui::vsep(ui, 28.0);
-            if !tiny {
-                glass_ui::kcap(ui, "F9", true);
-            }
-            let remaster = self.view.mode == RenderMode::Remaster;
-            let opts = if tiny {
-                [glass_ui::SegOpt { icon: ic::IMAGE, text: "" }, glass_ui::SegOpt { icon: ic::SPARKLES, text: "" }]
-            } else {
-                [glass_ui::SegOpt { icon: ic::IMAGE, text: "CLASSIC" }, glass_ui::SegOpt { icon: ic::SPARKLES, text: "REMASTER" }]
-            };
-            if let Some(i) = glass_ui::seg(ui, &opts, usize::from(remaster), None) {
-                if (i == 1) != remaster {
-                    self.acts.push((Act::Mode, 0));
+            if self.profile.allows(Act::Mode) {
+                if !tiny {
+                    glass_ui::kcap(ui, "F9", true);
                 }
+                let remaster = self.view.mode == RenderMode::Remaster;
+                let opts = if tiny {
+                    [glass_ui::SegOpt { icon: ic::IMAGE, text: "" }, glass_ui::SegOpt { icon: ic::SPARKLES, text: "" }]
+                } else {
+                    [glass_ui::SegOpt { icon: ic::IMAGE, text: "CLASSIC" }, glass_ui::SegOpt { icon: ic::SPARKLES, text: "REMASTER" }]
+                };
+                if let Some(i) = glass_ui::seg(ui, &opts, usize::from(remaster), None) {
+                    if (i == 1) != remaster {
+                        self.acts.push((Act::Mode, 0));
+                    }
+                }
+                glass_ui::vsep(ui, 28.0);
             }
-            glass_ui::vsep(ui, 28.0);
             let (car_w, track_w) = match fit {
                 0 => (118.0, 134.0),
                 1 => (96.0, 112.0),
                 _ => (20.0, 12.0),
             };
-            let car = car_pos(self.car);
-            if let Some(i) = glass_ui::dropdown(ui, ic::CAR, car_names(), car, 2, car_w, self.st.pick == Some(Pick::Car)) {
-                self.acts.push((Act::Car, i));
+            if self.profile.allows(Act::Car) {
+                let car = car_pos(self.car);
+                if let Some(i) = glass_ui::dropdown(ui, ic::CAR, car_names(), car, 2, car_w, self.st.pick == Some(Pick::Car)) {
+                    self.acts.push((Act::Car, i));
+                }
             }
             let track = (self.track.clamp(1, 8) - 1) as usize;
             if let Some(i) = glass_ui::dropdown(ui, ic::ROUTE, &TRACKS, track, 1, track_w, self.st.pick == Some(Pick::Track)) {
@@ -798,8 +963,9 @@ impl Ribbon<'_> {
     /// not fit the row scrolls sideways (no bar) and the open tab is brought into view when it changes (#728).
     fn tabs(&mut self, ui: &mut Ui, room: f32, unsaved: bool) {
         let open = self.st.tab;
+        let all = self.profile.tabs();
         let width = |ui: &Ui, labels: u8| -> f32 {
-            RTab::ALL
+            all
                 .iter()
                 .map(|&t| {
                     let label = (labels == 2 || (labels == 1 && open == t)).then(|| t.name());
@@ -821,13 +987,13 @@ impl Ribbon<'_> {
         // the open tab changed (or first frame): centre it, set in this frame so a headless shot shows it
         let centre = (scroll && seen != Some(self.st.tab as u8)).then(|| {
             let icon = |t: RTab| glass_ui::tab_width(ui, t.icon(), None, t == RTab::World && unsaved);
-            let before: f32 = RTab::ALL.iter().take_while(|&&t| t != self.st.tab).map(|&t| icon(t)).sum();
-            let total: f32 = RTab::ALL.iter().map(|&t| icon(t)).sum();
+            let before: f32 = all.iter().take_while(|&&t| t != self.st.tab).map(|&t| icon(t)).sum();
+            let total: f32 = all.iter().map(|&t| icon(t)).sum();
             (before + icon(self.st.tab) / 2.0 - room / 2.0).clamp(0.0, (total - room).max(0.0))
         });
         let mut draw = |ui: &mut Ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
-            for t in RTab::ALL {
+            for &t in all {
                 let on = self.st.tab == t;
                 let label = (labels == 2 || (labels == 1 && on)).then(|| t.name());
                 let r = glass_ui::tab(ui, t.icon(), label, on, t == RTab::World && unsaved, 46.0).on_hover_text(if self.st.minimised && on { "double-click: show the tools" } else { t.name() });
@@ -890,15 +1056,21 @@ impl Ribbon<'_> {
         self.world.as_ref().is_some_and(|w| w.open)
     }
 
-    /// A toggle that runs `it.act` (its state is read from the viewer).
+    /// A toggle that runs `it.act` (its state is read from the viewer); not drawn when the program lacks the action.
     fn tog_act(&mut self, ui: &mut Ui, l: Look, it: It, on: bool) {
+        if it.act.is_some_and(|a| !self.profile.allows(a)) {
+            return;
+        }
         if tog(ui, l, &it, on) {
             self.acts.extend(it.act.map(|a| (a, 0)));
         }
     }
 
-    /// A button that runs `it.act`.
+    /// A button that runs `it.act`; not drawn when the program lacks the action.
     fn press_act(&mut self, ui: &mut Ui, l: Look, it: It, enabled: bool) {
+        if it.act.is_some_and(|a| !self.profile.allows(a)) {
+            return;
+        }
         if press(ui, l, &it, enabled) {
             self.acts.extend(it.act.map(|a| (a, 0)));
         }
@@ -931,6 +1103,32 @@ impl Ribbon<'_> {
     fn view_capture(&mut self, ui: &mut Ui, l: Look) {
         self.press_act(ui, l, It::new(ic::CAMERA, "Screenshot", "Shot").act(Act::Screenshot), true);
         self.press_act(ui, l, It::new(ic::EXIT, "Exit", "Exit").act(Act::Escape), true);
+    }
+
+    // ----- motorworld's View (#793) -----
+
+    fn mw_camera(&mut self, ui: &mut Ui, l: Look) {
+        self.press_act(ui, l, It::new(ic::RESET, "Reset camera", "Reset").act(Act::ResetCamera), true);
+    }
+
+    /// The race's weather (switched as the Weather page's Dry / Light / Heavy does) and the Sky and Weather pages, which
+    /// hold the time of day and the rain's look.
+    fn mw_sky(&mut self, ui: &mut Ui, l: Look) {
+        use motor_sim::Weather;
+        /// the Weather page's three, in its order
+        const ALL: [Weather; 3] = [Weather::Dry, Weather::LightRain, Weather::Rain];
+        let now = self.sess.as_ref().map_or(Weather::Dry, |s| s.race.weather());
+        let i = ALL.iter().position(|&w| w == now).unwrap_or(0);
+        if let Some(n) = pick_idx(ui, l, &It::new(ic::CLOUD, "Weather", "Weather"), &["Dry", "Light", "Heavy"], i).filter(|&n| n != i) {
+            self.tune.weather_set = Some(ALL[n]);
+            self.view.remaster.weather_tune = None;
+        }
+        if press(ui, l, &It::new(ic::SUN, "Time of day (Sky page)", "Time"), true) {
+            self.launch(Some(Page::Sky));
+        }
+        if press(ui, l, &It::new(ic::CLOUD, "Rain look (Weather page)", "Rain"), true) {
+            self.launch(Some(Page::Weather));
+        }
     }
 
     // ----- Sim -----
@@ -1037,6 +1235,10 @@ impl Ribbon<'_> {
         flip(ui, l, &It::new(ic::BLEND, "Motion blur", "Blur").hide(), &mut v.motion_blur);
         // REMASTER only: Classic has no lens drops
         ui.add_enabled_ui(v.mode == RenderMode::Remaster, |ui| flip(ui, l, &It::new(ic::DROPLETS, "Camera droplets", "Droplets").hide(), &mut v.remaster.camera_drops));
+        // REMASTER only (#770 phase 5): on = Full (running drops on the near cars), off = Simple (still beads only)
+        ui.add_enabled_ui(v.mode == RenderMode::Remaster, |ui| flip(ui, l, &It::new(ic::UMBRELLA, "Car water: running drops", "Runners").hide(), &mut v.remaster.car_water));
+        // REMASTER only (#774 phase 4): on = Full (distant rain, wet air, splashes), off = Simple (the near drops only)
+        ui.add_enabled_ui(v.mode == RenderMode::Remaster, |ui| flip(ui, l, &It::new(ic::CLOUD_RAIN, "Rain: distant rain, wet air, splashes", "Rain").hide(), &mut v.remaster.rain_full));
     }
 
     fn render_light(&mut self, ui: &mut Ui, l: Look) {
@@ -1086,10 +1288,10 @@ impl Ribbon<'_> {
         flip(ui, l, &It::new(ic::SHADOW, "Car shadows", "Shadows"), &mut r.car_shadows);
         flip(ui, l, &It::new(ic::CAR, "Generated cars", "Gen. cars").hide(), &mut r.generated_cars);
         // REMASTER (#478): which body the cars load, the model file, the recipe or the original (the cars reload)
-        let mut src = motorview::procgen::carmodel::source();
-        pick(ui, l, &It::new(ic::BOX, "Car model", "Model"), &mut src, &motorview::procgen::carmodel::CarSource::ALL, |c| c.name().to_string());
-        if src != motorview::procgen::carmodel::source() {
-            motorview::procgen::carmodel::set_source(src);
+        let mut src = crate::procgen::carmodel::source();
+        pick(ui, l, &It::new(ic::BOX, "Car model", "Model"), &mut src, &crate::procgen::carmodel::CarSource::ALL, |c| c.name().to_string());
+        if src != crate::procgen::carmodel::source() {
+            crate::procgen::carmodel::set_source(src);
             self.acts.push((Act::ReloadCars, 0));
         }
         let (lo, hi) = RemasterView::CAR_LOD_DISTANCE;
@@ -1129,7 +1331,7 @@ impl Ribbon<'_> {
     /// REMASTER ray tracing (#625, #760): the master and the effects under it, only where the GPU traces. The sun's
     /// shadows trace with Car shadows on, the lamps' and car lights' at night with Dynamic lights, the fog beams with those
     /// and the volumetric fog; the ambient occlusion with it above 0. The master only gates them (it never writes their
-    /// switches). Phase 2: the softness (with TAA), the reflection distance and the traced occlusion's reach.
+    /// switches). Phase 2: the softness (with TAA), the reflection distance and the traced occlusion's reach. #798: the glass glare.
     fn rm_rt(&mut self, ui: &mut Ui, l: Look) {
         let r = &mut self.view.remaster;
         flip(ui, l, &It::new(ic::ZAP, "Ray tracing", "RT"), &mut r.rt);
@@ -1138,6 +1340,11 @@ impl Ribbon<'_> {
         flip(ui, l, &It::new(ic::CLOUD, "RT fog beams", "RT fog"), &mut r.rt_fog_beams);
         flip(ui, l, &It::new(ic::GEM, "RT reflections", "RT refl."), &mut r.rt_reflections);
         flip(ui, l, &It::new(ic::CIRCLE_DOT, "RT ambient occlusion", "RT AO"), &mut r.rt_ao);
+        // (#798 phase 2: the sun mirrored by the glass, with Glass on)
+        flip(ui, l, &It::new(ic::GRID, "RT glass glare", "RT glare"), &mut r.rt_glare);
+        flip(ui, l, &It::new(ic::CAR, "RT car glass glare", "RT car glare"), &mut r.rt_car_glare);
+        // (#842: lit windows and neon signs light the scene at night)
+        flip(ui, l, &It::new(ic::BUILDING, "RT sign and window light", "RT signs"), &mut r.rt_emissive);
         let (lo, hi) = RemasterView::RT_SOFTNESS;
         fslider(ui, l, &It::new(ic::SHADOW, "RT shadow softness", "Soft").hide(), &mut r.rt_softness, lo..=hi, pct);
         let (lo, hi) = RemasterView::RT_REFL_DISTANCE;
@@ -1515,4 +1722,23 @@ fn aa_stop_pick(ui: &mut Ui, l: Look, name: &str, strength: &mut u32, on: bool) 
 /// Where the tool shelf's flyout is this pass (Rect::NOTHING when none is open): the telemetry card keeps out of it.
 pub fn fly_rect() -> Rect {
     FLY_RECT.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// motorworld (#793 phase 3a): every ribbon group of its tabs sits in exactly one menu, so a command search row of any
+    /// of them opens a menu; the menus name no group past the end of a tab.
+    #[test]
+    fn motorworld_menus_hold_every_group() {
+        let w = Profile::World;
+        for &tab in w.tabs() {
+            for gi in 0..groups(tab, w).len() {
+                let n = MENUS.iter().filter(|m| m.groups.contains(&(tab, gi))).count();
+                assert_eq!(n, 1, "{} group {} in {n} menus", tab.name(), groups(tab, w)[gi].name);
+            }
+        }
+        assert!(MENUS.iter().flat_map(|m| m.groups).all(|&(t, gi)| w.tabs().contains(&t) && gi < groups(t, w).len()));
+    }
 }

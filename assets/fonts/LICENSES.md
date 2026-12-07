@@ -23,6 +23,14 @@ PromptFont is compiled from `promptfont.sfd` with FontForge (`generate`); needs 
 
 Embedded in `motorview` (not `motorhead`) by crates/motorview/src/theme.rs; codepoints in crates/motorview/src/icons.rs.
 
+## Inter (motorworld's flat Blender-style look, #793)
+
+| File | Font | Author | Licence | Text |
+|---|---|---|---|---|
+| Inter-Regular.ttf, Inter-SemiBold.ttf | Inter Regular and SemiBold 4.1 (static TTFs from the release zip's `extras/ttf/`, https://github.com/rsms/inter), the private-use code points (U+E000-F8FF) removed with fontTools `subset` so Lucide's icons, which use that range, are not shadowed | The Inter Project Authors, 2016 | SIL Open Font License 1.1 (no Reserved Font Name) | OFL-Inter.txt |
+
+Embedded in `motorview` (not `motorhead`) by crates/motorview/src/theme.rs (`apply_flat`).
+
 ## JetBrains Mono (motorview overlays and number fields, DEBUG tools only)
 
 | File | Font | Author | Licence | Text |

@@ -23,6 +23,7 @@
 
 pub mod book;
 pub mod calendar;
+pub mod feed;
 pub mod ghost;
 pub mod reputation;
 pub mod roll;
@@ -37,13 +38,14 @@ use std::sync::Arc;
 
 use book::Book;
 use calendar::{Day, Week};
+use feed::Feed;
 use ghost::{LapTape, Tapes};
 use reputation::{Rep, Reputation, Season, Tier, REPUTATION_FILE};
 use room::{Changes, Event, Member, Plan, Room, RunEnd, RunPhase, RunReport, Spot, MAX_RUN_ATTEMPTS};
 use standings::{Kind, Row, See, Standing, Table};
 use store::{KeyHash, KeyHasher, Loaded, Players, Reference, TapeWrite, WeekRoll, Write, PLAYERS_FILE, WEEKS_KEPT};
 
-use crate::proto::{ClientMsg, DailyCard, DailySpot, Fingerprint, GhostKind, GhostRow, Phase, PlayerId, PlayerKey, Reason, RosterRow, SeatRow, ServerMsg, SessionEntry, TablePage, TableRow, DAILY_ID, DAILY_NAME};
+use crate::proto::{ClientMsg, DailyCard, DailySpot, Fingerprint, GhostKind, GhostRow, Phase, PlayerId, PlayerKey, Profile, Reason, RosterRow, SeatRow, ServerMsg, SessionEntry, TablePage, TableRow, DAILY_ID, DAILY_NAME};
 use crate::session::{Out, Timing};
 use crate::weather::{Weather, RAIN_PERMILLE};
 
@@ -71,11 +73,13 @@ pub struct DailyCfg {
     pub max: usize,
     /// a run that started before midnight or Monday counts for the old day or week this long (`DailyGrace`)
     pub grace_ms: u64,
+    /// #784: the feed's file (`FeedFile`): what happens in the week is appended there as JSON lines, for `motorhead-discord`
+    pub feed: Option<PathBuf>,
 }
 
 impl Default for DailyCfg {
     fn default() -> DailyCfg {
-        DailyCfg { on: false, dir: None, tracks: (1..=8).collect(), cars: (1..=10).collect(), rain: (RAIN_PERMILLE / 10) as u8, attempts: 10, bank: 30, blind: true, tape_bytes: 64 << 20, max: 32, grace_ms: 30 * 60_000 }
+        DailyCfg { on: false, dir: None, tracks: (1..=8).collect(), cars: (1..=10).collect(), rain: (RAIN_PERMILLE / 10) as u8, attempts: 10, bank: 30, blind: true, tape_bytes: 64 << 20, max: 32, grace_ms: 30 * 60_000, feed: None }
     }
 }
 
@@ -193,18 +197,55 @@ pub struct Daily {
     log: Vec<String>,
     /// files to write, one per file (the newest text)
     writes: Vec<Write>,
+    /// #816: the official laps timed since `drain_laps`, for the server's records
+    laps: Vec<WeeklyLap>,
+    /// #835: official laps timed whose tape is still to come, by player and attempt (`Event::LapTaped`; `RunOver` lets
+    /// the rest go without one)
+    pending_uploads: Vec<(PlayerId, u8, WeeklyUpload)>,
+    /// #835: official laps ready for the race report, since `drain_uploads`
+    uploads: Vec<WeeklyUpload>,
+    /// #784: what is told in the feed (`feed`)
+    feed: Feed,
+    /// the week whose blind Sunday was told since the start
+    blind_sent: Option<Week>,
+}
+
+/// #816: an official weekly lap, for the records (`Daily::drain_laps`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WeeklyLap {
+    pub hash: KeyHash,
+    pub name: String,
+    pub track: u8,
+    pub car: u8,
+    pub wet: bool,
+    pub ms: u32,
+    /// ms since 1970, UTC
+    pub at_ms: u64,
+}
+
+/// #835: an official weekly lap for the race report (`Daily::drain_uploads`), with its tape once that is final.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WeeklyUpload {
+    /// `at_ms` is when the lap ended: it started `ms` before
+    pub lap: WeeklyLap,
+    /// the player's colour and profile when the lap ended
+    pub colour: [u8; 3],
+    pub profile: Option<Profile>,
+    /// the lap's ghost tape; none for a lap that was not taped (no states came, or over `ghost::LAP_STATES_MAX`)
+    pub tape: Option<Arc<LapTape>>,
 }
 
 impl Daily {
     /// The weekly challenge as `store::open` read it (a test may start from `Loaded::default()`); `timing` is the
     /// sessions' (`ServerConfig::timing`): load and lap timeouts, the countdown, the lap time checks.
-    pub fn new(cfg: DailyCfg, loaded: Loaded, timing: Timing) -> Daily {
+    pub fn new(cfg: DailyCfg, mut loaded: Loaded, timing: Timing) -> Daily {
         let seed = loaded.seed();
         let books = loaded.books.into_iter().map(|b| (b.week, b)).collect();
         let room = Room::new(timing, cfg.max);
         let tapes = Tapes::new(cfg.tape_bytes, loaded.tapes);
+        let feed = Feed::new(cfg.feed.is_some(), std::mem::take(&mut loaded.feed_seen));
         let log = loaded.skipped.iter().map(|f| format!("weekly: {f} in DailyDir is not a lap tape: left out")).collect();
-        Daily { cfg, hasher: KeyHasher::new(loaded.salt), seed, players: loaded.players, weeks: loaded.weeks, books, rep: loaded.reputation, reference: loaded.reference, tapes, room, run_over: Vec::new(), log, writes: Vec::new() }
+        Daily { cfg, hasher: KeyHasher::new(loaded.salt), seed, players: loaded.players, weeks: loaded.weeks, books, rep: loaded.reputation, reference: loaded.reference, tapes, room, run_over: Vec::new(), log, writes: Vec::new(), laps: Vec::new(), pending_uploads: Vec::new(), uploads: Vec::new(), feed, blind_sent: None }
     }
 
     /// Runs that start from now on are watched by the telemetry, or not (#715, `Telemetry`).
@@ -278,6 +319,19 @@ impl Daily {
         true
     }
 
+    /// #838: the admin's `daily unpin`: no files are pinned any more, so no time is official until the next `daily pin`. `false`
+    /// when nothing was pinned.
+    pub fn unpin(&mut self) -> bool {
+        if self.reference.pinned.is_none() {
+            return false;
+        }
+        self.reference = Reference::default();
+        let w = self.reference.write();
+        self.queue(w);
+        self.log.push("weekly: the pinned track and car files are gone; no time is official until the next pin".into());
+        true
+    }
+
     /// The admin's `daily strike NAME`: the laps of the player holding `name` no longer count this week (the attempts stay
     /// used; a run still on the track goes on, and its later laps count). A day already final gives its points again
     /// without them: the struck player's go, the players who move up get theirs. The answer is a line for the admin.
@@ -329,6 +383,7 @@ impl Daily {
         let weather = roll::weather(week, track, self.cfg.rain, self.seed.rotate_left(17));
         self.weeks[i] = WeekRoll { track, car, weather, rolled_ms: unix_ms / 1000 * 1000, ..old.clone() };
         self.save_week(week);
+        self.feed_roll(unix_ms);
         let text = format!("weekly challenge {week} rerolled: track {track}, car {car}, weather {} (was track {}, car {}, weather {})", weather.name(), old.track, old.car, old.weather.name());
         self.log.push(text.clone());
         Ok(text)
@@ -464,6 +519,7 @@ impl Daily {
         // before the roll, which may drop the oldest week's results
         self.award(unix_ms);
         self.roll(unix_ms);
+        self.feed_blind(unix_ms);
         self.settle(now, unix_ms, out);
         let mut lines = std::mem::take(&mut self.log);
         lines.append(&mut self.room.log);
@@ -494,6 +550,7 @@ impl Daily {
         self.save_week(week);
         let ends = Day::from_unix_ms(week.ends_at_ms());
         self.log.push(format!("weekly challenge {week}: track {track}, car {car}, weather {}, {} attempts a day, until Monday {ends} 00:00 UTC", weather.name(), self.cfg.attempts));
+        self.feed_roll(unix_ms);
     }
 
     /// Runs whose day ended `grace_ms` ago: on this week they count for today from now on, an old week's end.
@@ -533,12 +590,15 @@ impl Daily {
         while next < today && !self.room.runs().any(|(_, r)| r.plan.day == next) {
             let week = Week::of(next);
             let season = self.rep.season;
+            // #784: the tiers before the week's last day gives its points
+            let tiers = if next.weekday() == 6 { self.feed_tiers(week) } else { BTreeMap::new() };
             changed |= self.rep.award(next, self.books.get(&week));
             if season.is_some_and(|s| Some(s) != self.rep.season) {
-                self.log_season(season.unwrap_or(Season::of(week)));
+                self.log_season(season.unwrap_or(Season::of(week)), unix_ms);
             }
             self.log_day(next);
             if next.weekday() == 6 {
+                self.feed_final(week, &tiers, unix_ms);
                 self.finalise_tapes(week);
             }
             next = Day(next.0 + 1);
@@ -546,7 +606,7 @@ impl Daily {
         let season = self.rep.season;
         if self.rep.turn(Season::of_day(next)) {
             changed = true;
-            self.log_season(season.unwrap_or(Season::of_day(next)));
+            self.log_season(season.unwrap_or(Season::of_day(next)), unix_ms);
         }
         if changed {
             let text = self.rep.render();
@@ -579,11 +639,12 @@ impl Daily {
     }
 
     /// A season that ended, for the log.
-    fn log_season(&mut self, season: Season) {
+    fn log_season(&mut self, season: Season, unix_ms: u64) {
         if let Some((s, top)) = self.rep.last_season().filter(|(s, _)| *s == season) {
             let line = format!("weekly: season {s} is over: {}", top.iter().enumerate().map(|(i, h)| format!("{}. {}", i + 1, self.name(h))).collect::<Vec<_>>().join(", "));
             self.log.push(line);
         }
+        self.feed_season(season, unix_ms);
     }
 
     /// Whether blind Sunday hides from `see` the time of `s`, at `place` in a table of `week`.
@@ -836,8 +897,14 @@ impl Daily {
                         self.give_ghosts(seat, &GhostKind::ALL, out);
                     }
                 }
-                Event::LapTaped { player, lap } => {
+                Event::LapTaped { player, n, lap } => {
                     let (week, hash) = (lap.week, lap.hash);
+                    // #835: the report of an official lap waited for this tape
+                    if let Some(i) = self.pending_uploads.iter().position(|(p, k, u)| (*p, *k, u.lap.hash) == (player, n, hash)) {
+                        let (_, _, mut u) = self.pending_uploads.remove(i);
+                        u.tape = Some(Arc::new(lap.clone()));
+                        self.uploads.push(u);
+                    }
                     let top: Vec<KeyHash> = self.books.get(&week).map(standings::week).unwrap_or_default().iter().take(3).map(|s| s.hash).collect();
                     // a new lap of the player's still on the track is its MY BEST at once (its lap started a moment ago)
                     let seat = self.room.runs().find(|(_, r)| r.player == player && r.hash == hash && r.plan.week == week).map(|(s, _)| s);
@@ -845,16 +912,36 @@ impl Daily {
                         self.give_ghosts(seat, &[GhostKind::MyBest], out);
                     }
                 }
-                Event::LapTimed { hash, week, day, attempt, official } => {
+                Event::LapTimed { player, hash, week, day, attempt, official } => {
+                    // #784: the week's standings from before the lap, for the feed
+                    let before = (self.feed.on() && attempt.void.is_none()).then(|| self.books.get(&week).map(standings::week).unwrap_or_default());
                     if attempt.void.is_none() && self.book_mut(week).lap(day, hash, attempt.ms, official, unix_ms) {
                         self.save_week(week);
+                    }
+                    if let Some(before) = before {
+                        self.feed_lap(week, hash, &before, unix_ms);
+                    }
+                    // #816: an official lap is a record, whether or not it is the player's best of the week
+                    let roll = self.weeks.iter().find(|w| w.week == week).map(|w| (w.track, w.car, w.weather));
+                    if let (None, true, Some((track, car, weather))) = (attempt.void, official && self.reference.pinned.is_some(), roll) {
+                        let lap = WeeklyLap { hash, name: self.name(&hash), track, car, wet: weather != Weather::Dry, ms: attempt.ms, at_ms: unix_ms / 1000 * 1000 };
+                        // #835: and a race report, once its tape is final (`LapTaped`, or the run's end)
+                        let (colour, profile) = self.room.member(player).map_or(([0; 3], None), |m| (m.colour, m.profile.clone()));
+                        self.pending_uploads.push((player, attempt.n, WeeklyUpload { lap: lap.clone(), colour, profile, tape: None }));
+                        self.laps.push(lap);
                     }
                     // any lap keeps the name's claim alive
                     if self.players.note_lap(&hash, day) {
                         self.save_players();
                     }
                 }
-                Event::RunOver { player, report, .. } => self.run_over.push((player, report)),
+                Event::RunOver { player, hash, report } => {
+                    // #835: the run's tapes are all out (`Room::end` flushes the recorder first): a lap still waiting has none
+                    let (gone, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_uploads).into_iter().partition(|(p, _, u)| *p == player && u.lap.hash == hash);
+                    self.pending_uploads = keep;
+                    self.uploads.extend(gone.into_iter().map(|(_, _, u)| u));
+                    self.run_over.push((player, report));
+                }
             }
         }
     }
@@ -935,6 +1022,21 @@ impl Daily {
     fn queue(&mut self, w: Write) {
         self.writes.retain(|q| q.file != w.file);
         self.writes.push(w);
+    }
+
+    /// #816: the official laps timed since the last call, for the server's records.
+    pub fn drain_laps(&mut self) -> Vec<WeeklyLap> {
+        std::mem::take(&mut self.laps)
+    }
+
+    /// #835: the official laps whose report can be written since the last call (their tapes final).
+    pub fn drain_uploads(&mut self) -> Vec<WeeklyUpload> {
+        std::mem::take(&mut self.uploads)
+    }
+
+    /// #835: member `player`'s game told its profile (`ClientMsg::Profile`); its next laps' reports carry it.
+    pub fn set_profile(&mut self, player: PlayerId, profile: Profile) {
+        self.room.set_profile(player, profile);
     }
 
     /// The files to write since the last call (at most one per file, its newest text).

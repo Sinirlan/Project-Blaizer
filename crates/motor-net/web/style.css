@@ -85,6 +85,7 @@ input:focus, select:focus { outline: none; border-color: var(--orange); }
 .room-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-bottom: 6px; }
 .room-name { color: var(--white); font-weight: 600; font-size: 15px; overflow-wrap: anywhere; }
 .meta { color: var(--dim); font-size: 12px; margin-bottom: 8px; }
+.meta .warn { color: var(--warn); }
 .chip { display: inline-block; font-size: 11px; letter-spacing: .08em; text-transform: uppercase; border: 1px solid var(--line); border-radius: 99px; padding: 0 8px; color: var(--dim); }
 .chip.racing { color: var(--blue); border-color: var(--blue-glow); background: rgba(74, 168, 255, .15); }
 .chip.warn { color: var(--warn); border-color: var(--warn); }
@@ -116,6 +117,11 @@ td.players { white-space: normal; min-width: 26ch; }
 .log { margin: 0; max-height: 320px; overflow: auto; font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
 .log .w { color: var(--orange-text); }
 .log .t { color: var(--dim); }
+/* #817: the console's command line and its transcript under the log */
+.console { flex-wrap: nowrap; margin-top: 10px; }
+.console .prompt, .console input { font: 13px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.console .prompt { color: var(--orange-text); }
+.log.out { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--line); max-height: 260px; }
 /* #566: who is signed in, the sign-in and password forms, the accounts */
 .me { display: inline-flex; align-items: center; gap: 6px; min-width: 0; overflow-wrap: anywhere; }
 .signin { max-width: 560px; border-color: rgba(255, 154, 60, .45); }

@@ -6,8 +6,10 @@
 //! The look is applied on top of the dry track: the Dynamic sky's clouds (`sky`, through `cumulus::SkyWeather`), the
 //! haze (`fog`: multipliers on the track's own fog, so the fog file stays the dry one), and the overcast light on cars
 //! and props (`render.rs` `sky_look`, `sky_sh`, `fog_colour`). Phase 1 reads `chance`, `overcast`, the cloud and the haze
-//! values; `puddles` and `wet` the wet road (phase 2, `procgen::road`, wet.wgsl through `Globals::weather`); `intensity` the rain
-//! sound now, the streaks later (phase 3); `lightning` the strike rate of heavy rain (phase 7, `lightning.rs`, 0 in light rain).
+//! values; `wet` the wet road (phase 2, `procgen::road`, wet.wgsl through `Globals::weather`; its puddles come from the sim's water
+//! map since #744 phase 2, `roadwater`); `intensity` the rain
+//! sound now, the streaks later (phase 3); `lightning` the strike rate of heavy rain (phase 7, `lightning.rs`, 0 in light rain);
+//! `visibility` and `mist` the wet air (#774 phase 3, rainveil.wgsl).
 
 use crate::cumulus::SkyWeather;
 use crate::render::FogTune;
@@ -47,14 +49,22 @@ motor_tune::tunable! {
     /// range: 0..1
     /// area: Graphics/Rain
     LIGHT_HAZE: f32 = 0.5;
-    /// Light rain: the puddles' share of the road times this [I].
-    /// range: 0..1
-    /// area: Graphics/Rain
-    LIGHT_PUDDLES: f32 = 0.4;
     /// Light rain: the lightning rate times this (0: a bright overcast has no storm; user decision, #201 phase 7).
     /// range: 0..1
     /// area: Graphics/Rain
     LIGHT_LIGHTNING: f32 = 0.0;
+    /// Light rain (#774 phase 3): the visibility in the rain times this (farther than heavy rain's) [I].
+    /// range: 1..10
+    /// area: Graphics/Rain
+    LIGHT_VISIBILITY: f32 = 3.0;
+    /// Light rain (#774 phase 3): the ground mist times this [I].
+    /// range: 0..1
+    /// area: Graphics/Rain
+    LIGHT_MIST: f32 = 0.3;
+    /// Light rain (#778): the cars' lights by day times this (heavy rain's `CarLights` is the track's file) [I].
+    /// range: 0..1
+    /// area: Graphics/Rain
+    LIGHT_CAR_LIGHTS: f32 = 0.75;
 }
 
 /// One track's rain.
@@ -69,8 +79,6 @@ pub struct WeatherLook {
     /// how much of the sun the overcast takes on cars and props under the HDRI and Classic skies, and how grey and flat
     /// it makes the sky ambient (0..1; the Dynamic sky's clouds take the sun themselves)
     pub overcast: f32,
-    /// how much of the road stands in puddles (0..1, the wet road)
-    pub puddles: f32,
     /// how wet the road looks (0..1, the wet road)
     pub wet: f32,
     /// Dynamic sky: the cloud cover in the rain (0..1; never less than the dry sky's)
@@ -91,12 +99,20 @@ pub struct WeatherLook {
     pub sky_haze: f32,
     /// how often lightning strikes, times the default pace (0 none, 1 one every 8-40 s; #201 phase 7, `lightning.rs`)
     pub lightning: f32,
-    /// the wheels' spray drops' opacity, times the default (1 as `SPRAY_DROP_ALPHA` has it; #735: per track, so the sheet a front
-    /// wheel throws in a puddle reads as clearly as on NolbyHills; the rear mist is not touched)
+    /// the opacity of the wheels' spray drops and water sheet (#767), times the default (1 as `SPRAY_DROP_ALPHA` and
+    /// `SHEET_ALPHA` have it; #735: per track, so the fan reads about as clearly as on NolbyHills; the mist is not touched)
     pub spray_alpha: f32,
-    /// the wheels' spray drops' brightness, times the lit colour (1 as lit; #735: the drops follow each track's lighting, so a
-    /// dim or very bright road needs its own)
+    /// the drops' and sheet's brightness, times the lit colour (1 as lit; #735: they follow each track's lighting, so a
+    /// dim or a lamp-lit road needs its own)
     pub spray_bright: f32,
+    /// how far one sees through the rain itself, m (#774 phase 3, rainveil.wgsl): the meteorological visibility, where the
+    /// rain's grey wash leaves 2 % of a thing's contrast; on top of the haze (`fog_density`); 0 = no wash
+    pub visibility: f32,
+    /// how thick the low mist over the road is (#774 phase 3, 0 none .. 1 full, `RAIN_MIST_DENSITY` at the ground)
+    pub mist: f32,
+    /// how strongly the cars' headlights and tail lights burn in this rain on a day track (#778, 0 off .. 1 as on a night
+    /// track); a night track's own darkness is never lowered by it
+    pub car_lights: f32,
 }
 
 impl WeatherLook {
@@ -106,19 +122,21 @@ impl WeatherLook {
         intensity: 0.7,
         wind: 1.5,
         overcast: 0.7,
-        puddles: 0.5,
         wet: 1.0,
         cloud_cover: 0.92,
         cloud_darkness: 0.55,
         cloud_density: 1.0,
         cloud_base: 0.6,
-        fog_density: 1.6,
+        fog_density: 1.25,
         fog_brightness: 0.8,
         fog_grey: 0.6,
         sky_haze: 0.25,
         lightning: 1.0,
         spray_alpha: 1.0,
         spray_bright: 1.0,
+        visibility: 1000.0,
+        mist: 0.5,
+        car_lights: 0.8,
     };
 
     /// The Dynamic sky's clouds in this rain, over the track's recipe: more cover (never less than the dry sky's), darker,
@@ -145,13 +163,12 @@ impl WeatherLook {
 
 impl WeatherLook {
     /// REMASTER light rain (#201 phase 4d) [design choice]: this (heavy) rain, thinned out by the `LIGHT_*` tunables: a
-    /// brighter, higher deck of cloud, thinner haze, fewer drops and puddles. The wetness stays, and so does the grip.
+    /// brighter, higher deck of cloud, thinner haze, fewer drops. The wetness stays, and so does the grip.
     pub fn light(&self) -> WeatherLook {
         let haze = LIGHT_HAZE.get().clamp(0.0, 1.0);
         WeatherLook {
             intensity: self.intensity * LIGHT_INTENSITY.get(),
             overcast: self.overcast * LIGHT_OVERCAST.get(),
-            puddles: self.puddles * LIGHT_PUDDLES.get(),
             cloud_darkness: self.cloud_darkness * LIGHT_CLOUD_DARKNESS.get(),
             cloud_density: self.cloud_density * LIGHT_CLOUD_DENSITY.get(),
             cloud_cover: self.cloud_cover * LIGHT_CLOUD_COVER.get(),
@@ -161,6 +178,9 @@ impl WeatherLook {
             fog_grey: self.fog_grey * haze,
             sky_haze: self.sky_haze * haze,
             lightning: self.lightning * LIGHT_LIGHTNING.get(),
+            visibility: self.visibility * LIGHT_VISIBILITY.get().max(0.0),
+            mist: self.mist * LIGHT_MIST.get(),
+            car_lights: self.car_lights * LIGHT_CAR_LIGHTS.get().clamp(0.0, 1.0),
             ..*self
         }
     }
@@ -172,19 +192,19 @@ impl Default for WeatherLook {
     }
 }
 
-/// The code defaults per track (index = track number - 1). `spray_alpha` / `spray_bright` (#735) are tuned by eye on the wheel
-/// spray in heavy rain, so every track's streaks read about as clearly as NolbyHills' (track 2, 1 / 1: the reference): opacity
-/// where the drops are dim (Olympos, Okkun), brightness where the road is bright (NeoCity, RedRock, RuhrStadt, Goldbridge)
-/// [I: first values 2026-11-29; play check (NolbyHills 10, NeoCity 10 at 1.7 / 2, Atlantika 5 at 1 / 1, RuhrStadt 7 at 1.5 / 1.6, Okkun 7 at 1.3 / 1): those three raised; RedRock, Olympos, Goldbridge not yet rated].
+/// The code defaults per track (index = track number - 1). `spray_alpha` / `spray_bright` (#735, re-rated for #767's drops
+/// and water sheet) are tuned by eye on the wheel spray in heavy rain, so every track's fan reads about as NolbyHills' does
+/// (track 2, 1 / 1: the reference): more on the dark tracks (Atlantika, Okkun, Olympos), less on lamp-lit night roads (RuhrStadt,
+/// Goldbridge), where a factor above 1 turned the fan into solid white beams [I: tuned on stills 2026-12-01, no play check yet].
 const TABLE: [WeatherLook; 8] = [
-    WeatherLook { chance: 0.0, spray_alpha: 1.3, spray_bright: 1.5, ..WeatherLook::BASE }, // 1 RedRock (desert: never wet; bright red road)
+    WeatherLook { chance: 0.0, spray_alpha: 1.1, spray_bright: 1.1, ..WeatherLook::BASE }, // 1 RedRock (desert: never wet)
     WeatherLook::BASE,                                                    // 2 NolbyHills (the spray reference)
-    WeatherLook { fog_brightness: 0.9, spray_alpha: 1.7, spray_bright: 2.0, ..WeatherLook::BASE }, // 3 NeoCity (night: the city glow keeps the haze lit; a lit, bright road)
-    WeatherLook { spray_alpha: 2.0, spray_bright: 1.3, ..WeatherLook::BASE }, // 4 Atlantika (dark: play check 5/10 at 1 / 1)
-    WeatherLook { fog_brightness: 0.9, spray_alpha: 1.8, spray_bright: 1.2, ..WeatherLook::BASE }, // 5 OkkunSpeedway (7/10 at 1.3 / 1)
-    WeatherLook { spray_alpha: 1.8, ..WeatherLook::BASE },                // 6 Olympos (dark: dim drops)
-    WeatherLook { fog_density: 1.3, spray_alpha: 1.9, spray_bright: 2.0, ..WeatherLook::BASE }, // 7 RuhrStadt (already thick; a bright road; 7/10 at 1.5 / 1.6)
-    WeatherLook { cloud_cover: 0.95, fog_density: 1.3, spray_alpha: 1.3, spray_bright: 1.5, ..WeatherLook::BASE }, // 8 Goldbridge (already a deck)
+    WeatherLook { fog_brightness: 0.9, ..WeatherLook::BASE },             // 3 NeoCity (night: the city glow keeps the haze lit)
+    WeatherLook { spray_alpha: 2.0, spray_bright: 1.4, ..WeatherLook::BASE }, // 4 Atlantika (dark: dim drops)
+    WeatherLook { fog_brightness: 0.9, spray_alpha: 1.8, spray_bright: 1.5, ..WeatherLook::BASE }, // 5 OkkunSpeedway (dark)
+    WeatherLook { spray_alpha: 1.9, spray_bright: 1.35, ..WeatherLook::BASE }, // 6 Olympos (dark: dim drops)
+    WeatherLook { fog_density: 1.0, spray_alpha: 0.8, spray_bright: 0.9, ..WeatherLook::BASE }, // 7 RuhrStadt (already thick; lamp-lit road)
+    WeatherLook { cloud_cover: 0.95, fog_density: 1.0, spray_alpha: 0.7, spray_bright: 0.85, ..WeatherLook::BASE }, // 8 Goldbridge (already a deck; lamp-lit road)
 ];
 
 /// The table's values for `track` (the base for an unknown track).
@@ -227,13 +247,12 @@ pub fn chance(root: &Path, track: u32) -> f32 {
 }
 
 /// The `Key value` names, in file order (`to_text`), with their fields.
-fn fields(w: &mut WeatherLook) -> [(&'static str, &mut f32); 17] {
+fn fields(w: &mut WeatherLook) -> [(&'static str, &mut f32); 19] {
     [
         ("Chance", &mut w.chance),
         ("Intensity", &mut w.intensity),
         ("Wind", &mut w.wind),
         ("Overcast", &mut w.overcast),
-        ("Puddles", &mut w.puddles),
         ("Wet", &mut w.wet),
         ("CloudCover", &mut w.cloud_cover),
         ("CloudDarkness", &mut w.cloud_darkness),
@@ -246,6 +265,9 @@ fn fields(w: &mut WeatherLook) -> [(&'static str, &mut f32); 17] {
         ("Lightning", &mut w.lightning),
         ("SprayAlpha", &mut w.spray_alpha),
         ("SprayBright", &mut w.spray_bright),
+        ("Visibility", &mut w.visibility),
+        ("Mist", &mut w.mist),
+        ("CarLights", &mut w.car_lights),
     ]
 }
 
@@ -259,6 +281,10 @@ pub fn from_text(text: &str, base: WeatherLook) -> (WeatherLook, Vec<String>) {
         }
         let mut it = line.split_whitespace();
         let key = it.next().unwrap_or("");
+        // (#744 phase 2: the puddles come from the sim's water map; a file from before keeps its line, unread)
+        if key.eq_ignore_ascii_case("Puddles") {
+            continue;
+        }
         let Some(v) = it.next().and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite()) else {
             warnings.push(format!("line {}: '{line}' needs a number", n + 1));
             continue;
@@ -295,23 +321,36 @@ mod tests {
 
     #[test]
     fn round_trip() {
-        let w = WeatherLook { chance: 0.4, intensity: 0.9, wind: 2.0, overcast: 0.5, puddles: 0.3, wet: 0.8, cloud_cover: 0.85, cloud_darkness: 0.7, cloud_density: 0.8, cloud_base: 0.5, fog_density: 2.0, fog_brightness: 0.7, fog_grey: 0.4, sky_haze: 0.1, lightning: 1.5, spray_alpha: 1.6, spray_bright: 2.2 };
+        let w = WeatherLook { chance: 0.4, intensity: 0.9, wind: 2.0, overcast: 0.5, wet: 0.8, cloud_cover: 0.85, cloud_darkness: 0.7, cloud_density: 0.8, cloud_base: 0.5, fog_density: 2.0, fog_brightness: 0.7, fog_grey: 0.4, sky_haze: 0.1, lightning: 1.5, spray_alpha: 1.6, spray_bright: 2.2, visibility: 450.0, mist: 0.8, car_lights: 0.6 };
         let (g, m) = from_text(&to_text(&w), WeatherLook::default());
         assert!(m.is_empty(), "{m:?}");
         assert_eq!(g, w);
         // keys in any case, the rest kept, problems named
-        let (g, m) = from_text("chance 0.5\nFOGGREY 1\nRain 3\nWind\n", w);
+        let (g, m) = from_text("chance 0.5\nFOGGREY 1\nRain 3\nWind\nPuddles 0.4\n", w);
         assert_eq!((g.chance, g.fog_grey, g.wind), (0.5, 1.0, 2.0));
         assert_eq!(m.len(), 2, "{m:?}");
     }
 
-    /// #735: a rain file from before the two spray values keeps the base's (the track's table values), the keys set them.
+    /// #778: light rain keeps `LIGHT_CAR_LIGHTS` of heavy rain's car lights; an older file keeps the base's.
+    #[test]
+    fn light_rain_dims_the_car_lights() {
+        let heavy = WeatherLook { car_lights: 0.8, ..WeatherLook::BASE };
+        assert!((heavy.light().car_lights - 0.8 * LIGHT_CAR_LIGHTS.get()).abs() < 1e-6);
+        assert!(heavy.light().car_lights < heavy.car_lights);
+        let (g, m) = from_text("Wet 0.9\n", heavy);
+        assert!(m.is_empty(), "{m:?}");
+        assert_eq!(g.car_lights, 0.8);
+        assert_eq!(from_text("carlights 0.3\n", heavy).0.car_lights, 0.3);
+    }
+
+    /// #735: a rain file from before the two spray values keeps the base's (the track's table values), the keys set them;
+    /// so do the wet air's (#774 phase 3).
     #[test]
     fn older_files_keep_the_spray_values() {
-        let base = WeatherLook { spray_alpha: 1.5, spray_bright: 2.0, ..WeatherLook::BASE };
+        let base = WeatherLook { spray_alpha: 1.5, spray_bright: 2.0, visibility: 300.0, mist: 0.2, ..WeatherLook::BASE };
         let (g, m) = from_text("Chance 0.3\nWet 0.9\n", base);
         assert!(m.is_empty(), "{m:?}");
-        assert_eq!((g.spray_alpha, g.spray_bright), (1.5, 2.0));
+        assert_eq!((g.spray_alpha, g.spray_bright, g.visibility, g.mist), (1.5, 2.0, 300.0, 0.2));
         let (g, _) = from_text("sprayalpha 0.5\nSprayBright 3\n", base);
         assert_eq!((g.spray_alpha, g.spray_bright), (0.5, 3.0));
     }
@@ -346,9 +385,11 @@ mod tests {
     fn light_rain_is_thinner_than_heavy() {
         let h = WeatherLook::BASE;
         let l = h.light();
-        assert!(l.intensity < h.intensity && l.cloud_darkness < h.cloud_darkness && l.overcast < h.overcast && l.puddles < h.puddles);
+        assert!(l.intensity < h.intensity && l.cloud_darkness < h.cloud_darkness && l.overcast < h.overcast);
         assert!(l.fog_density > 1.0 && l.fog_density < h.fog_density && l.fog_brightness < 1.0 && l.fog_brightness > h.fog_brightness);
         assert!(l.fog_grey < h.fog_grey && l.sky_haze < h.sky_haze);
+        // (#774 phase 3) one sees farther through it, with less mist over the road
+        assert!(l.visibility > h.visibility && l.mist < h.mist);
         // a bright overcast has no storm: no lightning in light rain, whatever the track's file says (#201 phase 7)
         assert!(h.lightning > 0.0 && l.lightning == 0.0);
         // the wetness, the wind and the roll stay

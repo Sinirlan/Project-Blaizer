@@ -13,6 +13,8 @@
 //! A network race (#552, mockup `loadingHTML` of reference_materials/ui-overhaul/multi-overhaul/lobby.html): the event
 //! card becomes the players card (`PLAYERS \u{b7} n OF N LOADED`, a tick or a loader per player), the stage line reads
 //! WAITING FOR PLAYERS (then EVERYBODY IS HERE) once this game's own load is done, and the hint LEAVE THE RACE.
+//! (#786: "done" includes the rehearsal frames drawn under this screen, `Game::rehearse`: a cold shader cache can
+//! hold this screen for seconds there, while the others wait at the barrier instead of racing.)
 //! Deviations: the stage word keeps the loading screen's 25 px (the mockup's 21 px is its stand-in); "THE SERVER WAITS
 //! FOR THEM" instead of "UP TO 60 S" (the game does not know the server's `LoadTimeout`); the still-loading names are
 //! cut at three plus `+N`; a player who left the race gets a dim X and no longer counts.
@@ -110,17 +112,20 @@ pub(crate) struct LoadRow {
     pub(crate) me: bool,
 }
 
-/// The wait at the loading barrier (#552): who has loaded and who is still at it.
+/// The wait at the loading barrier (#552): who has loaded and who is still at it (#788: and how many of them build their
+/// shaders).
 struct Wait {
     loaded: usize,
     total: usize,
     still: Vec<String>,
+    compiling: usize,
 }
 
 impl Wait {
     fn of(rows: &[LoadRow]) -> Wait {
         let live = || rows.iter().filter(|r| r.mark != LoadMark::Gone);
-        Wait { loaded: live().filter(|r| r.mark == LoadMark::Loaded).count(), total: live().count(), still: live().filter(|r| r.mark == LoadMark::Loading).map(|r| r.name.to_uppercase()).collect() }
+        let still = live().filter(|r| matches!(r.mark, LoadMark::Loading | LoadMark::Compiling));
+        Wait { loaded: live().filter(|r| r.mark == LoadMark::Loaded).count(), total: live().count(), still: still.clone().map(|r| r.name.to_uppercase()).collect(), compiling: still.filter(|r| r.mark == LoadMark::Compiling).count() }
     }
 }
 
@@ -243,16 +248,30 @@ impl Game {
     /// (`--multi-state loading[:K]`) has `DEMO_PLAYERS`, the first K of them loaded, "Sin" (the second) as this game.
     pub(crate) fn load_roster(&self) -> Option<Vec<LoadRow>> {
         if let Some(k) = self.load_demo {
-            let rows = DEMO_PLAYERS.iter().enumerate().map(|(i, (name, colour))| LoadRow { name: (*name).into(), colour: *colour, mark: if i < k { LoadMark::Loaded } else { LoadMark::Loading }, me: i == 1 });
+            let cold = self.shader_demo.is_some_and(|s| s.cold);
+            let mark = |i: usize| match i {
+                1 if cold => LoadMark::Compiling,
+                _ if i < k && !(i == 1 && self.shader_demo.is_some()) => LoadMark::Loaded,
+                _ if i == k && self.load_demo_compiling => LoadMark::Compiling,
+                _ => LoadMark::Loading,
+            };
+            let rows = DEMO_PLAYERS.iter().enumerate().map(|(i, (name, colour))| LoadRow { name: (*name).into(), colour: *colour, mark: mark(i), me: i == 1 });
             return Some(rows.collect());
         }
         let n = self.net.as_ref().filter(|_| self.multi())?;
         let l = n.load.as_ref()?;
         let marks = n.player.load_marks();
-        let ready = self.load_ready();
+        let ready = self.load_ready() && self.shader_wait().is_none();
+        // #788 this game's own compile, as its shader line says it (the room's flag comes back only between its frames)
+        let cold = self.shader_wait().is_some_and(|s| s.cold);
         let rows = l.names.iter().enumerate().map(|(i, (name, colour))| {
             let me = i == l.me;
-            LoadRow { name: name.clone(), colour: *colour, mark: if me && ready { LoadMark::Loaded } else { marks.get(i).copied().unwrap_or(LoadMark::Loading) }, me }
+            let mark = match marks.get(i).copied().unwrap_or(LoadMark::Loading) {
+                _ if me && ready => LoadMark::Loaded,
+                LoadMark::Loading if me && cold => LoadMark::Compiling,
+                m => m,
+            };
+            LoadRow { name: name.clone(), colour: *colour, mark, me }
         });
         Some(rows.collect())
     }
@@ -260,6 +279,10 @@ impl Game {
     /// The bar as drawn: the stage, the share of the bar (0..1) and READY (the scene is on the GPU). Without a
     /// load (the shots) `--load-progress` sets the share.
     fn load_shown(&self) -> (Stage, f32, bool) {
+        // #788 the scene is up but its shaders are not built yet: the full bar, not READY
+        if self.shader_wait().is_some() {
+            return (Stage::Grid, 1.0, false);
+        }
         match self.load_progress() {
             Some(_) if self.load_ready() => (Stage::Grid, 1.0, true),
             Some((st, p)) => (st, p, false),
@@ -319,7 +342,7 @@ impl Game {
             None => Self::loading_event(b, dc, f),
         }
         Self::loading_name(b, dc, f, tr, self.tracks.len());
-        Self::loading_progress(b, dc, f, tr, (stage, p, ready), wait.as_ref(), rejoin);
+        Self::loading_progress(b, dc, f, tr, (stage, p, ready), wait.as_ref(), rejoin, self.shader_wait());
         // a network race is left for good (#552): the hint stays while it waits for the others
         if roster.is_some() {
             Self::glass_hints_at(b, d, self.controls.last, &[(&[3], "LEAVE THE RACE")], (640.0, 670.0), 0.8, 20.0);
@@ -550,7 +573,8 @@ impl Game {
 
     /// The players card of a network race in the event card's place (#552, `loadingHTML`): `PLAYERS \u{b7} n OF N LOADED`
     /// and the players in two columns of four (x 16 / 156, 28 px apart from y 34), each a tick (loaded) or a loader
-    /// (still at it) or a dim X (left the race), the colour bar and the name (white for this game).
+    /// (still at it) or an hourglass (building its shaders, #788) or a dim X (left the race), the colour bar and the name
+    /// (white for this game).
     fn loading_players(b: &mut Batch, d: Glass, rows: &[LoadRow]) {
         let (x, y, w, h) = (d.l(CARD.0), d.y(CARD.1), d.d(CARD.2), d.d(CARD.3));
         let mut m = Mesh::default();
@@ -565,6 +589,8 @@ impl Game {
             let (icon, col) = match r.mark {
                 LoadMark::Loaded => (ui_font::icon::CHECK, hex(super::league_load::GAIN, 1.0)),
                 LoadMark::Loading => (ui_font::icon::LOADER, hex(G_ORANGE, 1.0)),
+                // #788: building its shaders, which can take a minute the first time
+                LoadMark::Compiling => (ui_font::icon::HOURGLASS, hex(G_ORANGE, 1.0)),
                 LoadMark::Gone => (ui_font::icon::X, hex(G_DIM, 0.7)),
             };
             Self::glass_icon(b, icon, cx, cy + d.d(1.5), d.d(15.0), col);
@@ -665,43 +691,9 @@ impl Game {
         b.font_text(HudFont::Glass, name, x, y, &st);
     }
 
-    /// The stage line (name, `k OF 7 · detail`), the percentage, the stage labels and the bar with its stage ticks.
-    fn loading_progress(b: &mut Batch, d: Glass, f: &LoadFacts, tr: &TrackInfo, (stage, p, ready): (Stage, f32, bool), wait: Option<&Wait>, rejoin: bool) {
+    /// The bar's percentage at its right end.
+    fn loading_percent(b: &mut Batch, d: Glass, p: f32) {
         let dim = hex(G_DIM, 1.0);
-        // the stage line, both runs on one baseline
-        let (x, top) = (d.l(62.0), d.y(596.0));
-        let name_top = d.cap_top(HudFont::Glass, 25.0, top, None);
-        let base = name_top + d.font(HudFont::Glass, 25.0, 0.0, WHITE).size;
-        // a network race at the barrier (#552): WAITING FOR PLAYERS, then EVERYBODY IS HERE
-        let all = wait.is_some_and(|w| w.still.is_empty());
-        let (word, col) = match wait {
-            // #554: the start is long past
-            Some(_) if all && rejoin => ("RACE IN PROGRESS", WHITE),
-            Some(_) if all => ("EVERYBODY IS HERE", WHITE),
-            Some(_) => ("WAITING FOR PLAYERS", WHITE),
-            None if ready => ("READY", hex(G_ORANGE, 1.0)),
-            None => (stage.name(), WHITE),
-        };
-        let w = b.font_text(HudFont::Glass, word, x, name_top, &d.font(HudFont::Glass, 25.0, 1.0, col));
-        let k = Stage::ALL.iter().position(|&s| s == stage).unwrap_or(0);
-        let detail = if let Some(w) = wait {
-            if all && rejoin {
-                "REJOINING \u{b7} YOUR CAR GOES BACK WHERE IT WAS LAST SEEN".to_string()
-            } else if all {
-                "THE SERVER SETS THE START \u{b7} FLY-BY NEXT".to_string()
-            } else {
-                let cut = w.still.len().saturating_sub(3);
-                let names = if cut > 0 { format!("{} +{cut}", w.still[..3].join(", ")) } else { w.still.join(", ") };
-                format!("{} OF {} LOADED \u{b7} {names} STILL LOADING \u{b7} THE SERVER WAITS FOR THEM", w.loaded, w.total)
-            }
-        } else if ready {
-            if f.field > 1 { "TO THE GRID".to_string() } else { "TO THE LINE".to_string() }
-        } else {
-            format!("{} OF {} \u{b7} {}", k + 1, Stage::ALL.len(), stage_detail(stage, f, tr.cd_track))
-        };
-        let st = d.font(HudFont::GlassMed, 13.0, 1.0, dim);
-        b.font_text(HudFont::GlassMed, &detail, x + w + d.d(14.0), d.cap_above(HudFont::GlassMed, 13.0, base), &st);
-        // the percentage: 40 px with an 18 px % in the dim colour, its right edge at the bar's
         let pc = ((p * 100.0).floor() as u32).min(100).to_string();
         let right = d.r(BAR.1);
         let big = d.font(HudFont::Glass, 40.0, 1.0, WHITE);
@@ -712,13 +704,68 @@ impl Game {
         let nbase = ntop + big.size;
         b.font_text(HudFont::Glass, &pc, right - pw - d.d(2.0) - nw, ntop, &big);
         b.font_text(HudFont::Glass, "%", right - pw, d.cap_above(HudFont::Glass, 18.0, nbase), &small);
+    }
+
+    /// The stage line (name, `k OF 7 · detail`), the percentage, the stage labels and the bar with its stage ticks.
+    /// While the shaders are built (`shader`, #788) the line says so and the percentage and stage labels are left out.
+    #[allow(clippy::too_many_arguments)]
+    fn loading_progress(b: &mut Batch, d: Glass, f: &LoadFacts, tr: &TrackInfo, (stage, p, ready): (Stage, f32, bool), wait: Option<&Wait>, rejoin: bool, shader: Option<ShaderWait>) {
+        let dim = hex(G_DIM, 1.0);
+        // the stage line, both runs on one baseline
+        let (x, top) = (d.l(62.0), d.y(596.0));
+        let name_top = d.cap_top(HudFont::Glass, 25.0, top, None);
+        let base = name_top + d.font(HudFont::Glass, 25.0, 0.0, WHITE).size;
+        // a network race at the barrier (#552): WAITING FOR PLAYERS, then EVERYBODY IS HERE
+        let all = wait.is_some_and(|w| w.still.is_empty());
+        let (word, col) = match wait {
+            _ if shader.is_some_and(|s| s.cold) => ("COMPILING SHADERS", hex(G_ORANGE, 1.0)),
+            _ if shader.is_some() => ("SHADERS", WHITE),
+            // #554: the start is long past
+            Some(_) if all && rejoin => ("RACE IN PROGRESS", WHITE),
+            Some(_) if all => ("EVERYBODY IS HERE", WHITE),
+            Some(_) => ("WAITING FOR PLAYERS", WHITE),
+            None if ready => ("READY", hex(G_ORANGE, 1.0)),
+            None => (stage.name(), WHITE),
+        };
+        let w = b.font_text(HudFont::Glass, word, x, name_top, &d.font(HudFont::Glass, 25.0, 1.0, col));
+        let k = Stage::ALL.iter().position(|&s| s == stage).unwrap_or(0);
+        let detail = if let Some(s) = shader {
+            // not "first start only": part of a compile may come back with every start (D3D12 keeps no cache of wgpu's) [I]
+            if s.cold {
+                format!("THE FIRST TIME CAN TAKE A MINUTE \u{b7} THE SCREEN MAY PAUSE \u{b7} {} S", s.secs)
+            } else {
+                "PREPARING THE RACE".to_string()
+            }
+        } else if let Some(w) = wait {
+            if all && rejoin {
+                "REJOINING \u{b7} YOUR CAR GOES BACK WHERE IT WAS LAST SEEN".to_string()
+            } else if all {
+                "THE SERVER SETS THE START \u{b7} FLY-BY NEXT".to_string()
+            } else {
+                let cut = w.still.len().saturating_sub(3);
+                let names = if cut > 0 { format!("{} +{cut}", w.still[..3].join(", ")) } else { w.still.join(", ") };
+                // #788: why the wait can be long
+                let why = if w.compiling > 0 { format!("{} COMPILING SHADERS", w.compiling) } else { "THE SERVER WAITS FOR THEM".to_string() };
+                format!("{} OF {} LOADED \u{b7} {names} STILL LOADING \u{b7} {why}", w.loaded, w.total)
+            }
+        } else if ready {
+            if f.field > 1 { "TO THE GRID".to_string() } else { "TO THE LINE".to_string() }
+        } else {
+            format!("{} OF {} \u{b7} {}", k + 1, Stage::ALL.len(), stage_detail(stage, f, tr.cd_track))
+        };
+        let st = d.font(HudFont::GlassMed, 13.0, 1.0, dim);
+        b.font_text(HudFont::GlassMed, &detail, x + w + d.d(14.0), d.cap_above(HudFont::GlassMed, 13.0, base), &st);
+        // the percentage: 40 px with an 18 px % in the dim colour, its right edge at the bar's
+        if shader.is_none() {
+            Self::loading_percent(b, d, p);
+        }
         // the stage labels over their segments: done dim, the current orange, the rest faint; a label never starts
         // before the previous one ends (the short stages' segments are narrower than their names)
         let (x0, x1) = (d.l(BAR.0), d.r(BAR.1));
         let bw = x1 - x0;
         let mut after = x0;
         for (i, s) in Stage::ALL.iter().enumerate() {
-            if wait.is_some() {
+            if wait.is_some() || shader.is_some() {
                 break;
             }
             let col = if ready || i < k { dim } else if i == k { hex(G_ORANGE, 1.0) } else { [191.0 / 255.0, 227.0 / 255.0, 243.0 / 255.0, 0.35] };

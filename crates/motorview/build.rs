@@ -47,6 +47,7 @@ fn main() {
             ("motorhead", "assets/icon/motorhead.ico", "Motorhead"),
             ("motorview", "assets/icon/tools/motorview/motorview.ico", "Motorhead motorview"),
             ("revshop", "assets/icon/tools/revshop/revshop.ico", "Motorhead Rev Workshop"),
+            ("motorworld", "assets/icon/tools/motorworld/motorworld.ico", "Motorhead World Editor"),
         ] {
             let mut res = winresource::WindowsResource::new();
             res.set_icon(&format!("../../{ico}"));

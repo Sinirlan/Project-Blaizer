@@ -36,6 +36,21 @@ motor_tune::tunable! {
     /// applies: restart
     /// area: AI/Wet
     pub AI_COVER_REACH: f32 = 10.0;
+    /// Rain (#744 phase 4, our design): the margin on the float both AIs expect of their tyres in standing water (the
+    /// car's own law, `WATER_FLOAT_*`): a bend in water is planned at the speed where the float's grip loss
+    /// (`WATER_FLOAT_GRIP`) leaves it its wet grip, the braking through water with the float's share of the brake gone.
+    /// 0 = the AIs ignore the water. motorrace heavy-rain batches (64 races; spins a race, winners' times against
+    /// `--no-water`): 0.6 Rivals 4.3, +2.7 %, Classic 12.0, +1.9 %; 0.8 Rivals 3.8, +2.2 %, Classic 11.8, +2.2 %; 1.0
+    /// Rivals 4.2, +3.0 %, Classic 11.3, +2.7 % (no plan: Rivals 6.2, +1.2 %, Classic 11.8, +1.5 %) [O, #744 phase 4].
+    /// range: 0..2
+    /// area: AI/Wet
+    pub AI_WATER_FLOAT: f32 = 0.8;
+    /// Rain (#744 phase 4): how far either side of its line the AIs look for standing water (m): the mean float of the
+    /// line and the two points this far off it, across (about where the wheels run), counts for the node.
+    /// range: 0..4
+    /// unit: m
+    /// area: AI/Wet
+    pub AI_WATER_BAND: f32 = 1.0;
 }
 
 motor_tune::tunable! {
@@ -272,6 +287,7 @@ struct LineData {
     ground: Vec<f32>,
     lift: Vec<f32>,
     cover: Cover,
+    water: Water,
 }
 
 /// Rain (#736): what a driver knows of the cover over a line's nodes (`GameAi::set_cover`); empty = none, the plan of a
@@ -291,6 +307,18 @@ impl Cover {
         let d = sums[to] - sums[from];
         if to >= from { d } else { d + sums[sums.len() - 1] }
     }
+}
+
+/// Rain (#744 phase 4): what a driver knows of the water standing on a line's nodes (`GameAi::set_water`); empty = none,
+/// the plan of before.
+#[derive(Debug, Clone, Default)]
+struct Water {
+    /// the float a tyre would have at full speed at each node (0..1: the car's law on the depth, `WATER_FLOAT_DEPTH_*`)
+    float: Vec<f32>,
+    /// the running sums of the braking factor (`GameAi::factor`) times `float` over the nodes before node k (k = 0 ..= n),
+    /// by node and by metre (`Cover::span` reads them)
+    nodes: Vec<f64>,
+    metres: Vec<f64>,
 }
 
 /// RIVALS (phase 6): one of the track's alternative routes, as a car knows it.
@@ -433,6 +461,9 @@ pub struct GameAi {
     hover_k: [f32; 2],
     /// Rain (#736): the cover over the nodes of the line the car follows
     cover: Cover,
+    /// Rain (#744 phase 4): the water standing on the nodes of the line the car follows, as the race last handed it
+    /// (`set_water`, as the water rises; not in `AiState`: the race hands it again after a rewind)
+    water: Water,
     /// the last tick's steering before the ±1 clamp (diagnosis: aicompare --dump)
     pub raw_steer: f32,
     /// the last tick's pedal and steering terms (diagnosis: aiaudit, #403)
@@ -710,7 +741,7 @@ impl GameAi {
         (self.x, self.z, self.wl, self.wr, self.dir, self.radius, self.corner_of, self.corners) = (t.x, t.z, t.wl, t.wr, t.dir, t.radius, t.corner_of, t.corners);
         (self.arc, self.ring_m, self.curve, self.crest, self.bend_ahead, self.hack29) = (t.arc, t.ring_m, t.curve, t.crest, t.bend_ahead, file && t.hack29);
         (self.ground, self.lift, self.walls) = (Vec::new(), Vec::new(), Vec::new());
-        self.cover = Cover::default();
+        (self.cover, self.water) = (Cover::default(), Water::default());
         let n = self.n().max(1);
         (self.node, self.look) = (self.node.min(n - 1), self.look.min(n - 1));
     }
@@ -762,7 +793,7 @@ impl GameAi {
                 c => c.cloned().unwrap_or_default(),
             };
             let (ground, lift) = if r.ground.len() == n && r.lift.len() == n { (r.ground.clone(), r.lift.clone()) } else { (Vec::new(), Vec::new()) };
-            let line = LineData { x: t.x, z: t.z, wl: t.wl, wr: t.wr, dir: t.dir, radius: t.radius, corner_of: t.corner_of, corners: t.corners, arc: t.arc, ring_m: t.ring_m, curve: t.curve, crest: t.crest, bend_ahead: t.bend_ahead, cap, ground, lift, cover: Cover::default() };
+            let line = LineData { x: t.x, z: t.z, wl: t.wl, wr: t.wr, dir: t.dir, radius: t.radius, corner_of: t.corner_of, corners: t.corners, arc: t.arc, ring_m: t.ring_m, curve: t.curve, crest: t.crest, bend_ahead: t.bend_ahead, cap, ground, lift, cover: Cover::default(), water: Water::default() };
             self.alts.push(Alt { from: r.from, to: r.to, line, gain: if fits { gain } else { f32::MIN }, parts: r.parts });
         }
         (self.main_arc, self.main_ring) = if self.alts.is_empty() { (Vec::new(), 0.0) } else { (self.arc.clone(), self.ring_m) };
@@ -819,6 +850,7 @@ impl GameAi {
             std::mem::swap(&mut self.ground, &mut a.ground);
             std::mem::swap(&mut self.lift, &mut a.lift);
             std::mem::swap(&mut self.cover, &mut a.cover);
+            std::mem::swap(&mut self.water, &mut a.water);
         }
         self.route = route;
     }
@@ -1109,6 +1141,7 @@ impl GameAi {
             rain: [1.0; 2],
             hover_k: [1.0; 2],
             cover: Cover::default(),
+            water: Water::default(),
             raw_steer: 0.0,
             terms: AiTerms::default(),
             boost_override: None,
@@ -1167,9 +1200,9 @@ impl GameAi {
         // CLASSIC 0x4086b1..0x4086c3: a corner's target is not capped; the look-ahead ranks the nodes of a fast corner
         // (R > ~380 m on Hard) by their real targets and lands on its tightest node, not its first [O, #403 Phase 4]
         let v = (r.abs() * boost * G_AI.get() * self.a8 * l * l).sqrt();
-        // Rain (#640, our design): the corner at the wet grip's speed; #736: less of it under cover
+        // Rain (#640, our design): the corner at the wet grip's speed; #736: less of it under cover; #744: less in water
         if self.wet {
-            v * self.corner_factor(node % self.n())
+            self.water_corner(node % self.n(), v * self.corner_factor(node % self.n()))
         } else {
             v
         }
@@ -1191,18 +1224,26 @@ impl GameAi {
     ///   which is where the weight (gravity and the downforce `0.05 v`) is all the crest takes,
     ///   `v^2 x crest = g + 0.05 v`.
     fn limit(&self, j: usize) -> f32 {
-        let v = if let Some(&cap) = self.cap.get(j) {
+        let law = || self.model_speed(j, self.corner_k(j) * self.racecraft.plan.pace);
+        let (v, capped) = if let Some(&cap) = self.cap.get(j) {
             if cap < f32::MAX {
-                cap * self.pace_room(j, self.pace_k())
+                (cap * self.pace_room(j, self.pace_k()), true)
             } else {
                 return f32::MAX;
             }
         } else {
-            self.model_speed(j, self.corner_k(j) * self.racecraft.plan.pace)
+            (law(), false)
         };
         // Rain (#640, our design): the practised (dry) speeds and the law's at the wet grip's share
         if self.wet && v < f32::MAX {
-            v * self.corner_factor(j)
+            let k = self.corner_factor(j);
+            let v = v * k;
+            // #744: less in water, from the grip's limit: a practised speed below the law's has that room to spare
+            if self.water.float.get(j).is_some_and(|&f| f > 0.0) {
+                let grip = if capped { v.max(law() * k) } else { v };
+                return v.min(self.water_corner(j, grip));
+            }
+            v
         } else {
             v
         }
@@ -1263,7 +1304,9 @@ impl GameAi {
         let b = self.brake_plan();
         let lead = PEDAL_LEAD.get() * v.max(0.0);
         let bias = self.racecraft.plan.brake_bias;
-        let span = ((v * v * 0.5 / b + lead + bias.abs()) as usize + 10).min(n / 2);
+        // (#744: through water the braking can be weaker: the corners from as far as the weakest takes)
+        let reach = if self.water.float.is_empty() { b } else { b * self.water_reach() };
+        let span = ((v * v * 0.5 / reach + lead + bias.abs()) as usize + 10).min(n / 2);
         let mut allow = f32::MAX;
         // (#736: `span` counts with the wet braking, the longest)
         for k in 0..span {
@@ -1273,7 +1316,8 @@ impl GameAi {
                 continue;
             }
             // #736: part of the way under cover, the braking is the mean over the metres from here to there
-            let b = self.brake_to(i, j).unwrap_or(b);
+            // #744: and part of it through water, less the float's share of the brake
+            let b = self.brake_to(i, j, v).unwrap_or(b);
             let mut d = (self.arc[j] - self.arc[i]).rem_euclid(self.ring_m) - lead;
             if bias != 0.0 {
                 let w = ((v * v - vc * vc) * 0.5 / b).max(0.0);
@@ -1306,30 +1350,45 @@ impl GameAi {
     }
 
     /// Rain (#736): the braking `brake_plan` as the mean over the metres from node `i` to node `j`, where cover lies on
-    /// the line; `None` without any (or at no distance): the plan is the same everywhere then.
-    fn brake_to(&self, i: usize, j: usize) -> Option<f32> {
-        if self.cover.open.is_empty() || i == j {
+    /// the line; `None` without any (or at no distance): the plan is the same everywhere then. #744: where water stands
+    /// on the line, less the float's share of the brake at the car's speed `v` (`water_g`: an upper bound, the car slows).
+    fn brake_to(&self, i: usize, j: usize, v: f32) -> Option<f32> {
+        if !self.planned_by_node() || i == j {
             return None;
         }
         let metres = (self.arc[j] - self.arc[i]).rem_euclid(self.ring_m).max(0.01);
-        let k = Cover::span(&self.cover.metres, i, j) as f32 / metres;
+        let mut k = if self.cover.open.is_empty() { self.wet_brake } else { Cover::span(&self.cover.metres, i, j) as f32 / metres };
+        if !self.water.float.is_empty() {
+            k -= self.water_g(v) * (Cover::span(&self.water.metres, i, j) as f32 / metres);
+        }
         Some((-self.decel * k * BRAKE_PLAN.get()).max(1.0))
+    }
+
+    /// Rain (#736, #744): the braking differs node by node along the line (cover or water on it).
+    fn planned_by_node(&self) -> bool {
+        !self.cover.open.is_empty() || !self.water.float.is_empty()
     }
 
     /// Nodes needed to change speed from `v` to `vt` at node `j`: `nodes_to`, and where cover lies on the line (#736) the
     /// nodes before `j` that it takes, each at its own braking.
     fn nodes_before(&self, j: usize, vt: f32, v: f32) -> i32 {
-        if self.cover.open.is_empty() || vt >= v {
+        if !self.planned_by_node() || vt >= v {
             return self.nodes_to(vt, v);
         }
         let unit = if self.style == AiStyle::Rivals { -self.decel * BRAKE_PLAN.get() } else { -self.decel };
         let need = f64::from((v * v - vt * vt) * 0.5 / unit.max(0.01));
-        // the most nodes before `j` whose braking does not add up to more than is needed
+        // the most nodes before `j` whose braking does not add up to more than is needed (#744: less the float's share
+        // of the brake where water stands)
         let n = self.n();
+        let g = if self.water.float.is_empty() { 0.0 } else { f64::from(self.water_g(v)) };
+        let span = |from: usize| {
+            let k = if self.cover.open.is_empty() { (j + n - from) as f64 % n as f64 * f64::from(self.wet_brake) } else { Cover::span(&self.cover.nodes, from, j) };
+            if g > 0.0 { k - g * Cover::span(&self.water.nodes, from, j) } else { k }
+        };
         let (mut lo, mut hi) = (0, n - 1);
         while lo < hi {
             let mid = (lo + hi).div_ceil(2);
-            if Cover::span(&self.cover.nodes, (j + n - mid) % n, j) <= need {
+            if span((j + n - mid) % n) <= need {
                 lo = mid;
             } else {
                 hi = mid - 1;
@@ -1618,17 +1677,103 @@ impl GameAi {
     /// with the dry corner speed and braking, one in between in proportion: `1 + (rain - 1) x open`. A line all in the open,
     /// an array of another length and a race without rain keep the plan of `set_weather`, float for float. Call it after
     /// `set_weather` and `set_routes`.
+    /// The water planned on each line goes with it (its braking sums carry the cover's): the race hands it again
+    /// (`set_water`).
     pub fn set_cover(&mut self, main: &[f32], routes: &[Vec<f32>]) {
         let was = self.route;
         self.use_route(0);
         let rain = !self.sheltered.is_empty();
-        self.cover = self.cover_of(main.to_vec(), rain);
+        (self.cover, self.water) = (self.cover_of(main.to_vec(), rain), Water::default());
         for k in 0..self.alts.len() {
             self.use_route(k as u8 + 1);
-            self.cover = self.cover_of(routes.get(k).cloned().unwrap_or_default(), rain);
+            (self.cover, self.water) = (self.cover_of(routes.get(k).cloned().unwrap_or_default(), rain), Water::default());
             self.use_route(0);
         }
         self.use_route(was);
+    }
+
+    /// Rain (#744 phase 4, our design): how far a tyre would float at full speed (0..1, the car's law on the depth of the
+    /// water, `WATER_FLOAT_DEPTH_*`) at every node of the line (`main`) and of each route's line in `set_routes`' order
+    /// (`routes`), as the race's water is now (`Race::ai_water`). A corner in water is planned slower
+    /// and the braking through it longer, both by the float the car's tyres would have there (`water_corner`,
+    /// `brake_to`). A line with no water, an array of another length and a race that is not wet keep the plan of
+    /// before, float for float. Call it after `set_cover`, again as the water rises.
+    pub fn set_water(&mut self, main: &[f32], routes: &[Vec<f32>]) {
+        let was = self.route;
+        self.use_route(0);
+        self.water = self.water_of(main);
+        for k in 0..self.alts.len() {
+            self.use_route(k as u8 + 1);
+            self.water = self.water_of(routes.get(k).map_or(&[][..], Vec::as_slice));
+            self.use_route(0);
+        }
+        self.use_route(was);
+    }
+
+    /// The water of the line the car is on from the float at its nodes (`set_water`).
+    fn water_of(&self, float: &[f32]) -> Water {
+        if !self.wet || float.len() != self.n() || AI_WATER_FLOAT.get() <= 0.0 {
+            return Water::default();
+        }
+        let float: Vec<f32> = float.iter().map(|&f| f.clamp(0.0, 1.0)).collect();
+        if float.iter().all(|&f| f <= 0.0) {
+            return Water::default();
+        }
+        let n = float.len();
+        let (mut nodes, mut metres) = (Vec::with_capacity(n + 1), Vec::with_capacity(n + 1));
+        let (mut a, mut b) = (0.0f64, 0.0f64);
+        for (j, &f) in float.iter().enumerate() {
+            nodes.push(a);
+            metres.push(b);
+            let k = f64::from(self.cover.open.get(j).map_or(self.wet_brake, |&o| self.factor(1, o)) * f);
+            a += k;
+            b += k * f64::from(self.step_m(j));
+        }
+        nodes.push(a);
+        metres.push(b);
+        Water { float, nodes, metres }
+    }
+
+    /// The nodes of the line the car follows that stand in water deep enough to float a tyre (tests).
+    #[cfg(test)]
+    pub(crate) fn water_nodes(&self) -> usize {
+        self.water.float.iter().filter(|&&f| f > 0.0).count()
+    }
+
+    /// Rain (#744): the share of the grip a tyre at full float loses at the speed `v`, as the plan counts it: the car's
+    /// float law on the speed (`WATER_FLOAT_SPEED_*`) times `WATER_FLOAT_GRIP` and the margin `AI_WATER_FLOAT`. Times a
+    /// node's `Water::float` it is that node's.
+    fn water_g(&self, v: f32) -> f32 {
+        use crate::car::{WATER_FLOAT_GRIP, WATER_FLOAT_SPEED_HI, WATER_FLOAT_SPEED_LO};
+        (WATER_FLOAT_GRIP.get() * AI_WATER_FLOAT.get()).clamp(0.0, 0.95) * crate::car::smoothstep(WATER_FLOAT_SPEED_LO.get(), WATER_FLOAT_SPEED_HI.get(), v)
+    }
+
+    /// Rain (#744): the share of the planned braking the deepest water leaves at worst (the look-ahead's reach).
+    fn water_reach(&self) -> f32 {
+        use crate::car::WATER_FLOAT_GRIP;
+        1.0 - (WATER_FLOAT_GRIP.get() * AI_WATER_FLOAT.get()).clamp(0.0, 0.95)
+    }
+
+    /// Rain (#744 phase 4, our design): the corner speed `v` (m/s, planned on the wet road) at node `j` with the water
+    /// standing there: the speed `u` at which the float's grip loss is what the corner leaves, `u = v (1 - g(u))`
+    /// (the float scales the slide limit and the sideways retention alike, and the corner speed goes with both:
+    /// `sqrt((1 - g)^2)`). `u` rises with `v` and is found by halving; `v` itself where no water stands.
+    /// Only in a bend (`radius` not 0): on a straight the grip does not set the speed, and a float costs none of it.
+    fn water_corner(&self, j: usize, v: f32) -> f32 {
+        let f = self.water.float.get(j).copied().unwrap_or(0.0);
+        if f <= 0.0 || v >= f32::MAX || self.radius[j] == 0.0 {
+            return v;
+        }
+        let (mut lo, mut hi) = (0.0f32, v);
+        for _ in 0..14 {
+            let u = 0.5 * (lo + hi);
+            if u <= v * (1.0 - f * self.water_g(u)) {
+                lo = u;
+            } else {
+                hi = u;
+            }
+        }
+        lo
     }
 
     /// The nodes of the line the car follows that are planned as covered in part or in full (tests).
@@ -2086,6 +2231,8 @@ impl GameAi {
 
         // ---- look-ahead: the corner whose braking point comes soonest (0x407d97..0x407efc)
         // braking point = node − nodes needed to reach its speed (positive when braking is needed)
+        // (#744: not longer through water: past the finish line the raw-index compare below locks onto the next lap's
+        // first corner, and the corners before it go unseen)
         let horizon = (v * v * 0.5 / self.decel_plan()) as i32; // negative = ahead
         // RIVALS (phase 5): `allowed` reads the road itself; the look target and its window are the original's own
         let span = if rivals { 0 } else { horizon.unsigned_abs().min(n as u32 / 2) as usize };
@@ -2113,7 +2260,7 @@ impl GameAi {
             let vt2 = self.target(self.look).powi(2);
             if vt2 < v * v {
                 // 0x40878d: positive node count (#736: under cover the nodes the dry braking takes)
-                self.brake_window = if self.cover.open.is_empty() { window_nodes(vt2, v, self.decel_plan()) } else { self.nodes_before(self.look, self.target(self.look), v) };
+                self.brake_window = if !self.planned_by_node() { window_nodes(vt2, v, self.decel_plan()) } else { self.nodes_before(self.look, self.target(self.look), v) };
             }
         }
 
@@ -2613,6 +2760,48 @@ mod tests {
             }
             // the weather set again forgets the cover
             a.set_cover(&band(0, 400, 0.0), &[]);
+            a.set_weather(true, false, &mats);
+            assert_eq!(plan(&a), wet, "{style:?}");
+        }
+    }
+
+    /// #744 phase 4: a 250 m bend at nodes 150..170 of a 400-node straight (about 50 m/s dry: fast enough to float).
+    fn fast_bend_line() -> RacingLine {
+        let nodes = (0..400).map(|i| Node { x: 0.0, z: i as f32, w_left: 6.0, w_right: 6.0, dir: [0.0, 0.0, 1.0], radius: if (150..170).contains(&i) { 250.0 } else { 0.0 }, corner: i32::from(i >= 150) + i32::from(i >= 170) }).collect();
+        RacingLine { nodes, corners: vec![Corner { id: 0, nodes: 150, min_radius: 0.0 }, Corner { id: 1, nodes: 20, min_radius: 250.0 }, Corner { id: 2, nodes: 230, min_radius: 0.0 }] }
+    }
+
+    /// #744 phase 4: deep water on a fast bend and its braking zone makes both styles plan the bend slower, at the speed
+    /// whose float leaves it the wet grip, and brake for it sooner; water too shallow to float a tyre, a line without
+    /// water, a wrong length and a dry race change nothing, float for float; the weather set again forgets the water.
+    #[test]
+    fn a_fast_corner_in_deep_water_is_planned_slower_and_braked_for_sooner() {
+        let mats = [Material { paved: true, ..Material::default() }];
+        // the float at full speed of 2 cm of water and of water too shallow to float a tyre
+        let depth = |d: f32| (0..400).map(|j| if (100..170).contains(&j) { crate::car::smoothstep(crate::car::WATER_FLOAT_DEPTH_LO.get(), crate::car::WATER_FLOAT_DEPTH_HI.get(), d) } else { 0.0 }).collect::<Vec<f32>>();
+        for style in [AiStyle::Classic, AiStyle::Rivals] {
+            let mut a = GameAi::new(&fast_bend_line(), &[1.0; 11], 1000.0, Temper::default(), 0, 2.1, 4.4);
+            a.set_style(style, Character::default());
+            let plan = |a: &GameAi| (a.target(160).to_bits(), a.nodes_before(160, 20.0, 50.0), a.allowed(100, 50.0).to_bits());
+            a.set_water(&depth(0.03), &[]);
+            assert_eq!(a.water_nodes(), 0, "{style:?}: a dry race takes no water");
+            a.set_weather(true, false, &mats);
+            let wet = plan(&a);
+            for d in [depth(0.0), depth(0.004), vec![1.0; 399]] {
+                a.set_water(&d, &[]);
+                assert_eq!(plan(&a), wet, "{style:?}");
+            }
+            a.set_water(&depth(0.03), &[]);
+            assert_eq!(a.water_nodes(), 70, "{style:?}");
+            let deep = plan(&a);
+            let (w, d) = (f32::from_bits(wet.0), f32::from_bits(deep.0));
+            assert!(w > 35.0 && d < 0.9 * w && d > 0.4 * w, "{style:?}: {d} of {w}");
+            assert!((d - w * (1.0 - a.water_g(d))).abs() < 0.01, "{style:?}: the float leaves the bend its wet grip");
+            assert!(deep.1 > wet.1, "{style:?}: the braking starts sooner, {} vs {}", deep.1, wet.1);
+            assert!(f32::from_bits(deep.2) < f32::from_bits(wet.2), "{style:?}: less speed allowed before it");
+            // slower than the float's speed nothing floats: a slow car's braking is the wet one
+            assert_eq!(a.nodes_before(160, 10.0, 20.0), { a.set_water(&[], &[]); a.nodes_before(160, 10.0, 20.0) }, "{style:?}");
+            a.set_water(&depth(0.03), &[]);
             a.set_weather(true, false, &mats);
             assert_eq!(plan(&a), wet, "{style:?}");
         }

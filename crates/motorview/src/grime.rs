@@ -2,7 +2,10 @@
 //! sheen) and how much mud it carries (low on the body, round the arches, at the rear and on the rims), stepped with the
 //! drive session beside the grass trail and the water film. Render-side only: the sim, recordings and rewind snapshots
 //! never see it, so a race drives the same with or without it. A dry race keeps every car at 0 (dry shots unchanged).
-//! The shading is paint.wgsl `car_weather`; the values reach the car's uniforms through `Frame::car_grime`.
+//! The shading is shader.wgsl `car_weather`; the values reach the car's uniforms through `Frame::car_grime`.
+//! #770 phase 1: the water beads are pinned. A bead lives until the rain has put a dose on its face (`CarGrime::dose`,
+//! per face direction: the rain's speed against the face, so the nose fills faster at speed and nothing lands under cover),
+//! then a new one takes a new place in its cell.
 
 use glam::Vec3;
 use motor_sim::session::{Race, Weather};
@@ -28,23 +31,38 @@ motor_tune::tunable! {
     /// range: 0.005..0.08
     /// unit: m
     /// area: Graphics/Rain
-    pub CAR_BEAD_SIZE: f32 = 0.025;
+    pub CAR_BEAD_SIZE: f32 = 0.005;
     /// Remaster rain, water beads on the cars: the share of the cells holding a bead on fully wet paint (the sides and the
     /// glass keep 0.6 of it; light rain scales it by the paint's wetness).
     /// range: 0..1
     /// area: Graphics/Rain
-    pub CAR_BEAD_AMOUNT: f32 = 0.45;
-    /// Remaster rain, water beads on the cars: how fast the medium beads run back over the paint, as a share of the car's speed
-    /// above `CAR_BEAD_STICK` (0.03 at 200 km/h: 1.5 m/s, a bead crosses the bonnet in about a second; 0: they sit still). Small
-    /// beads run at about half of that, big ones at about twice (#655).
-    /// range: 0..0.2
+    pub CAR_BEAD_AMOUNT: f32 = 0.2;
+    /// Remaster rain, water beads on the cars (#770): how long a bead sits on a face the rain falls straight onto at its own
+    /// speed (a standing car's roof) before a new one takes its place; a face the rain hits harder turns its beads over faster.
+    /// range: 2..300
+    /// unit: s
     /// area: Graphics/Rain
-    pub CAR_BEAD_FLOW: f32 = 0.03;
-    /// Remaster rain, water beads on the cars: under this speed the beads stick (they run once the wind beats their grip).
-    /// range: 0..30
+    pub CAR_BEAD_LIFE: f32 = 15.0;
+    /// Remaster rain, water beads on the cars (#770): the slowest a face's beads turn over, as a share of the standing roof's
+    /// rate (the sides of a standing car, which the rain only reaches as splashes).
+    /// range: 0..1
+    /// area: Graphics/Rain
+    CAR_BEAD_RATE_MIN: f32 = 0.25;
+    /// Remaster rain, water beads on the cars (#770): the fastest a face's beads turn over, in standing-roof rates (the nose
+    /// at speed takes many times the roof's rain; more than this only flickers).
+    /// range: 1..20
+    /// area: Graphics/Rain
+    CAR_BEAD_RATE_MAX: f32 = 4.0;
+    /// Remaster rain, water beads on the cars (#770): the share of the rain that hits the nose which the top faces take as
+    /// well (the bonnet and the windscreen lean into the wind).
+    /// range: 0..1
+    /// area: Graphics/Rain
+    CAR_BEAD_TOP_FRONT: f32 = 0.25;
+    /// Remaster rain, water beads on the cars (#770): how fast the rain falls, for what it puts on each face of a moving car.
+    /// range: 1..20
     /// unit: m/s
     /// area: Graphics/Rain
-    CAR_BEAD_STICK: f32 = 5.0;
+    CAR_RAIN_FALL: f32 = 9.0;
     /// Remaster rain: mud a car gathers per second with all four wheels on grass or gravel at `CAR_DIRT_SPEED` or faster.
     /// range: 0..1
     /// unit: 1/s
@@ -209,25 +227,38 @@ const LENS_RAD: [[f32; 2]; 3] = [[3.5, 7.0], [9.0, 15.0], [18.0, 27.0]];
 /// History of the mud: one sample a second, back to this many seconds (a seek further back starts clean).
 const HIST_SECS: usize = 1200;
 
-/// The bead lattice's travel wraps at this many cells; the shader's lanes run at multiples of a quarter of the flow, so a wrap
-/// moves every lane by a whole multiple of the 1024 cells its hash repeats over (shader.wgsl `car_weather`).
-const BEAD_WRAP: f32 = 4096.0;
+/// The rain doses wrap at this many bead lives (the shader hashes a bead's generation: one visible change in 4096 lives).
+const DOSE_WRAP: f32 = 4096.0;
 
-/// How wet (0..1) and how dirty (0..1) one car is, and how the water beads on it run.
+/// The directions a car's faces look in, in its own frame (x right, y up, z forward): right, left, top, front, rear
+/// (`CarGrime::dose`).
+const FACES: [Vec3; 5] = [Vec3::X, Vec3::NEG_X, Vec3::Y, Vec3::Z, Vec3::NEG_Z];
+
+/// How wet (0..1) and how dirty (0..1) one car is, and what the rain has put on its faces.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct CarGrime {
     pub wet: f32,
     pub dirt: f32,
-    /// the beads' travel back over the paint, in cells, 0..`BEAD_WRAP` (look only: a seek leaves it)
-    pub flow: f32,
-    /// the beads' speed back over the paint (m/s, negative when the car reverses), 0 under `CAR_BEAD_STICK`
-    pub run: f32,
+    /// the rain's velocity as the car meets it, in the car's own frame (m/s; x right, y up, z forward)
+    pub air: Vec3,
+    /// how much of the rain reaches the car (0 dry weather or under cover .. 1 heavy rain in the open)
+    pub rain: f32,
+    /// the rain each face direction has taken (`FACES`), in bead lives, 0..`DOSE_WRAP` (look only: a seek leaves it)
+    pub dose: [f32; 5],
+    /// the air's velocity over the body, the car's frame (m/s; `-vel`): the running drops' shear (`carwater.rs`)
+    pub wind: Vec3,
+    /// how fast each face takes rain (`bead_rates`: right, left, top, front, rear), standing-roof rates
+    pub rates: [f32; 5],
 }
 
-/// How fast the water beads run back over a car's paint (m/s) at `forward` m/s along its nose: nothing under `stick`, then
-/// `flow` times the speed over it, with the car's direction (a reversing car blows them forwards).
-pub fn bead_run(forward: f32, stick: f32, flow: f32) -> f32 {
-    forward.signum() * (forward.abs() - stick.max(0.0)).max(0.0) * flow.max(0.0)
+/// How fast the beads of the faces (`FACES`) turn over in rain that meets the car at `air` (m/s, the car's frame) and falls at
+/// `fall` m/s, in standing-roof rates: the rain's speed against each face over `fall`, the top with `top_front` of the
+/// front's, each between `min` and `max`.
+pub fn bead_rates(air: Vec3, fall: f32, top_front: f32, min: f32, max: f32) -> [f32; 5] {
+    let fall = fall.max(0.1);
+    let mut r = FACES.map(|f| (-f.dot(air)).max(0.0) / fall);
+    r[2] += top_front.max(0.0) * r[3];
+    r.map(|x| x.clamp(min.max(0.0), max.max(min.max(0.0))))
 }
 
 /// The spray behind one car (game space): a cone from `apex` (the car's rear) along `dir`, `len` long, its radius
@@ -508,6 +539,8 @@ pub struct Grime {
     started: bool,
     /// motorview `--car-grime`: every car at these values, whatever the race does
     pub force: Option<[f32; 2]>,
+    /// motorview `--car-air`: every car meets the rain as if it drove this fast along its nose (m/s), whatever it does
+    pub force_air: Option<f32>,
 }
 
 impl Grime {
@@ -533,12 +566,21 @@ impl Grime {
         for c in &mut self.cars {
             c.wet = if c.wet < target { (c.wet + up).min(target) } else { (c.wet - down).max(target) };
         }
-        // the beads run back with the car's speed along its nose (also while the paint dries)
-        let (stick, flow, size) = (CAR_BEAD_STICK.get(), CAR_BEAD_FLOW.get(), CAR_BEAD_SIZE.get().max(1e-3));
+        // #770: what the rain puts on each face: its speed against the face as the car meets it, none under cover
+        // (`fx::wet_road_open`, as the wheel spray), less in light rain
+        let (fall, life) = (CAR_RAIN_FALL.get().max(0.1), CAR_BEAD_LIFE.get().max(0.1));
+        let (top_front, min, max) = (CAR_BEAD_TOP_FRONT.get(), CAR_BEAD_RATE_MIN.get(), CAR_BEAD_RATE_MAX.get());
         for (i, (r, c)) in race.racers.iter().zip(&mut self.cars).enumerate() {
-            let nose = race.view_pose(i).rot * Vec3::Z;
-            c.run = bead_run(r.car.world_vel().dot(nose), stick, flow);
-            c.flow = (c.flow + c.run * dt / size).rem_euclid(BEAD_WRAP);
+            let v = race.view_pose(i);
+            let vel = self.force_air.map_or(r.car.world_vel(), |s| v.rot * Vec3::Z * s);
+            c.air = v.rot.transpose() * (Vec3::new(0.0, -fall, 0.0) - vel);
+            c.rain = if target > 0.0 { target * crate::fx::wet_road_open(&race.world, v.pos) } else { 0.0 };
+            let rates = bead_rates(c.air, fall, top_front, min, max);
+            c.rates = rates;
+            c.wind = v.rot.transpose() * -vel;
+            for (d, rate) in c.dose.iter_mut().zip(rates) {
+                *d = (*d + rate * c.rain * dt / life).rem_euclid(DOSE_WRAP);
+            }
         }
         // mud only in a wet race (#201 phase 5: the user's choice); a dry race keeps it as it is
         if !race.world.wet {
@@ -582,12 +624,11 @@ impl Grime {
         self.started = false;
     }
 
-    /// Per racer (grid slot) its wet, mud, bead travel and bead speed for the renderer (`Frame::car_grime`); `force` (wet and
-    /// mud) when set.
-    pub fn values(&self) -> Vec<[f32; 4]> {
+    /// Per racer (grid slot) its wet, mud and rain doses for the renderer (`Frame::car_grime`); `force` (wet and mud) when set.
+    pub fn values(&self) -> Vec<CarGrime> {
         match self.force {
-            Some([wet, dirt]) => (0..self.cars.len().max(1)).map(|i| self.cars.get(i).map_or([wet, dirt, 0.0, 0.0], |c| [wet, dirt, c.flow, c.run])).collect(),
-            None => self.cars.iter().map(|c| [c.wet, c.dirt, c.flow, c.run]).collect(),
+            Some([wet, dirt]) => (0..self.cars.len().max(1)).map(|i| CarGrime { wet, dirt, ..self.car(i) }).collect(),
+            None => self.cars.clone(),
         }
     }
 
@@ -600,6 +641,18 @@ impl Grime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #770: a standing car's roof takes the rain, its sides the floor; at speed the nose takes the most, the top a share of
+    /// it, the tail none.
+    #[test]
+    fn rain_meets_the_faces_of_a_standing_and_a_fast_car() {
+        let [right, left, top, front, rear] = bead_rates(Vec3::new(0.0, -9.0, 0.0), 9.0, 0.25, 0.25, 4.0);
+        assert_eq!((right, left, top, front, rear), (0.25, 0.25, 1.0, 0.25, 0.25));
+        // 27 m/s along the nose (z forward): the rain comes at the car from the front
+        let [right, _, top, front, rear] = bead_rates(Vec3::new(0.0, -9.0, -27.0), 9.0, 0.25, 0.25, 4.0);
+        assert_eq!((right, top, front, rear), (0.25, 1.75, 3.0, 0.25));
+        assert_eq!(bead_rates(Vec3::new(0.0, -9.0, -90.0), 9.0, 0.25, 0.25, 4.0)[3], 4.0, "capped");
+    }
 
     #[test]
     fn cone_is_strong_behind_and_empty_beside() {
@@ -748,19 +801,6 @@ mod tests {
         let mut forced = Lens { force: Some(1.0), ..Default::default() };
         forced.step(1.0 / 60.0, 0.0, 0.0, 0.0);
         assert!(!forced.instances().is_empty(), "--cam-wet wets the lens at once (the pre-roll)");
-    }
-
-    /// #201 phase 5b: the beads stick under the stick speed, run faster with the car, and blow forwards when it reverses.
-    #[test]
-    fn beads_run_with_the_speed_of_the_car() {
-        let (stick, flow) = (5.0, 0.03);
-        assert_eq!(bead_run(3.0, stick, flow), 0.0);
-        assert_eq!(bead_run(-4.9, stick, flow), 0.0);
-        let (slow, fast) = (bead_run(15.0, stick, flow), bead_run(55.0, stick, flow));
-        assert!(slow > 0.0 && fast > 2.0 * slow, "{slow} {fast}");
-        assert!((fast - 1.5).abs() < 1e-5, "200 km/h: {fast} m/s");
-        assert_eq!(bead_run(-15.0, stick, flow), -slow);
-        assert_eq!(bead_run(55.0, stick, 0.0), 0.0, "flow 0: they sit still");
     }
 
     #[test]

@@ -102,7 +102,11 @@ fn tuned(tune: u32) -> Fingerprint {
 impl World {
     /// A server with the weekly challenge, rolled at `day` 00:00, players 1..=n in its room.
     fn new(day: &str, n: u16) -> World {
-        let mut w = World { d: Daily::new(DailyCfg { on: true, ..DailyCfg::default() }, Loaded { salt: [7; 16], ..Loaded::default() }, T), out: Out::new() };
+        World::with(day, n, DailyCfg { on: true, ..DailyCfg::default() })
+    }
+
+    fn with(day: &str, n: u16, cfg: DailyCfg) -> World {
+        let mut w = World { d: Daily::new(cfg, Loaded { salt: [7; 16], ..Loaded::default() }, T), out: Out::new() };
         w.tick(at(day));
         for id in 1..=n {
             w.d.join(Member::new(id, h(id), &format!("P{id}"), [1, 2, 3], tuned(DEFAULT_TUNE)), at(day)).unwrap();
@@ -605,6 +609,18 @@ fn pinned_files_decide_what_is_official() {
     w.d.join(Member::new(1, h(1), "A", [0; 3], other_car), wed).unwrap();
     w.start(1, wed).unwrap();
     assert!(!w.d.room().runs().next().unwrap().1.plan.official);
+    // #816: an official lap goes to the records too, an unofficial one does not
+    w.d.join(Member::new(2, h(2), "B", [0; 3], fp), wed).unwrap();
+    w.start(2, wed).unwrap();
+    let (go1, go2) = (w.load(1, wed), w.load(2, wed));
+    w.lap(1, go1, 1, 60_000);
+    w.lap(1, go1, 2, 120_000);
+    w.lap(2, go2, 1, 60_000);
+    w.lap(2, go2, 2, 121_000);
+    let laps = w.d.drain_laps();
+    let got: Vec<_> = laps.iter().map(|l| (l.hash, l.name.as_str(), l.track, l.car, l.ms)).collect();
+    assert_eq!(got, [(h(2), "B", track, car, 61_000)]);
+    assert!(w.d.drain_laps().is_empty());
 }
 
 #[test]
@@ -770,4 +786,275 @@ fn the_leader_ghost_is_the_fastest_official_lap_the_viewer_may_see() {
     assert_eq!(w.d.tapes().iter().map(|(wk, h, _)| (wk, *h)).collect::<Vec<_>>(), [(week, h(1)), (week, h(3))]);
     assert!(lines.iter().any(|l| l == "weekly: 2026-W47 is final: 2 best laps kept as a record, 1 other tapes removed"), "{lines:?}");
     assert_eq!(w.d.drain_tapes().iter().filter(|t| t.bytes.is_none()).map(|t| t.file.clone()).collect::<Vec<_>>(), [LapTape::file(week, &h(4))]);
+}
+
+// ---- the feed (#784) ----
+
+fn feeding() -> Daily {
+    Daily::new(DailyCfg { on: true, feed: Some("feed.txt".into()), ..DailyCfg::default() }, Loaded { salt: [7; 16], ..Loaded::default() }, T)
+}
+
+/// The `kind`s of feed lines.
+fn kinds(lines: &[String]) -> Vec<String> {
+    lines.iter().map(|l| l.split("\"kind\":\"").nth(1).and_then(|r| r.split('"').next()).unwrap_or("?").to_owned()).collect()
+}
+
+/// Player `n`'s lap booked as a run's end does (`book_lap`), and told as `apply` does.
+fn told_lap(d: &mut Daily, day: &str, n: u16, ms: u32, s: u64) -> Vec<String> {
+    let day = Day::parse(day).unwrap();
+    let week = Week::of(day);
+    let before = d.books.get(&week).map(standings::week).unwrap_or_default();
+    book_lap(d, &day.to_string(), n, ms, true, s);
+    d.feed_lap(week, h(n), &before, day.start_ms() + s * 1000);
+    d.drain_feed()
+}
+
+#[test]
+fn a_feed_that_is_not_set_tells_nothing() {
+    let mut d = daily(Vec::new());
+    tick(&mut d, at("2026-11-16"));
+    players(&mut d, 2, "2026-11-16");
+    assert!(told_lap(&mut d, "2026-11-17", 1, 80_000, 10).is_empty());
+    assert!(d.drain_feed().is_empty());
+}
+
+#[test]
+fn a_week_is_told_once_also_after_a_restart() {
+    let mut d = feeding();
+    tick(&mut d, at("2026-11-16") + 3000);
+    let lines = d.drain_feed();
+    assert_eq!(kinds(&lines), ["week_rolled"]);
+    let w = d.week().unwrap().clone();
+    assert!(lines[0].contains(&format!("\"week\":\"2026-W47\",\"track\":{},", w.track)) && lines[0].contains("\"attempts\":10,\"ends_ms\":") && lines[0].contains("\"blind\":true"), "{}", lines[0]);
+    assert!(lines[0].contains(&format!("\"at_ms\":{}", at("2026-11-16") + 3000)));
+    assert!(tick(&mut d, at("2026-11-17")).is_empty() && d.drain_feed().is_empty());
+    // the server starts again from its files and from the feed's keys: nothing is told again
+    let keys = feed::keys(&lines.join("\n"));
+    let mut again = Daily::new(
+        DailyCfg { on: true, feed: Some("feed.txt".into()), ..DailyCfg::default() },
+        Loaded { salt: [7; 16], weeks: vec![w], feed_seen: keys.clone(), ..Loaded::default() },
+        T,
+    );
+    tick(&mut again, at("2026-11-17"));
+    assert!(again.drain_feed().is_empty());
+    // a week rolled while the feed knew nothing of it is told when the roll happens: a reroll is a new event
+    let mut d = feeding();
+    d.feed = Feed::new(true, keys);
+    tick(&mut d, at("2026-11-16") + 3000);
+    assert!(d.drain_feed().is_empty(), "the same roll, the same key");
+    assert!(d.reroll(at("2026-11-16") + 4000).is_ok());
+    assert_eq!(kinds(&d.drain_feed()), ["week_rolled"]);
+}
+
+#[test]
+fn a_new_leader_and_a_climb_are_told_and_nothing_else() {
+    let mut d = feeding();
+    tick(&mut d, at("2026-11-16"));
+    d.drain_feed();
+    players(&mut d, 4, "2026-11-16");
+    // the first lap of the week leads
+    let l = told_lap(&mut d, "2026-11-17", 1, 80_000, 10);
+    assert_eq!(kinds(&l), ["lap"]);
+    assert!(l[0].contains("\"name\":\"P1\",\"ms\":80000,\"official\":true,\"from\":null,\"to\":1,\"prev_ms\":null,\"leader_ms\":null,"), "{}", l[0]);
+    // a second driver: second place, told with the leader's time
+    let l = told_lap(&mut d, "2026-11-17", 2, 85_000, 20);
+    assert!(l[0].contains("\"from\":null,\"to\":2,\"prev_ms\":null,\"leader_ms\":80000,\"lap_at_ms\":") && l[0].contains("\"passed\":[]"), "{}", l[0]);
+    // better, but the same place: not told
+    assert!(told_lap(&mut d, "2026-11-17", 2, 84_000, 30).is_empty());
+    // a slower lap changes nothing
+    assert!(told_lap(&mut d, "2026-11-17", 2, 99_000, 40).is_empty());
+    // 3rd, then a climb to 2nd past P2
+    assert_eq!(kinds(&told_lap(&mut d, "2026-11-18", 3, 90_000, 10)), ["lap"]);
+    let l = told_lap(&mut d, "2026-11-18", 3, 82_000, 20);
+    assert!(l[0].contains("\"name\":\"P3\",\"ms\":82000,\"official\":true,\"from\":3,\"to\":2,\"prev_ms\":90000,\"leader_ms\":80000,") && l[0].contains("\"passed\":[\"P2\"]"), "{}", l[0]);
+    assert!(l[0].contains("\"drivers\":3,\"top\":[{\"place\":1,\"name\":\"P1\",\"ms\":80000,\"official\":true},{\"place\":2,\"name\":\"P3\",\"ms\":82000"), "{}", l[0]);
+    // the leader improving its own time is a new fastest lap
+    let l = told_lap(&mut d, "2026-11-18", 1, 79_000, 30);
+    assert!(l[0].contains("\"from\":1,\"to\":1,\"prev_ms\":80000,\"leader_ms\":80000,"), "{}", l[0]);
+    // the line has names and no key hash
+    assert!(!l[0].contains(&h(1).to_string()));
+}
+
+#[test]
+fn only_the_top_ten_is_told() {
+    let mut d = feeding();
+    tick(&mut d, at("2026-11-16"));
+    players(&mut d, 12, "2026-11-16");
+    d.drain_feed();
+    for n in 1..=12 {
+        let told = told_lap(&mut d, "2026-11-17", n, 70_000 + u32::from(n) * 1000, 10);
+        assert_eq!(told.len(), usize::from(n <= 10), "P{n}");
+    }
+    // 12th improves to 11th: still outside; to 10th: told
+    assert!(told_lap(&mut d, "2026-11-18", 12, 80_500, 10).is_empty());
+    assert_eq!(kinds(&told_lap(&mut d, "2026-11-18", 12, 79_500, 20)), ["lap"], "it beats the 10th's 80000");
+}
+
+#[test]
+fn blind_sunday_is_told_once_and_leaks_nothing() {
+    let mut d = feeding();
+    tick(&mut d, at("2026-11-16"));
+    players(&mut d, 3, "2026-11-16");
+    told_lap(&mut d, "2026-11-21", 1, 71_000, 10);
+    told_lap(&mut d, "2026-11-21", 2, 72_000, 10);
+    d.drain_feed();
+    // Saturday night: nothing; Sunday 00:00: blind starts, once
+    assert!(tick(&mut d, at("2026-11-22") - 1000).is_empty() && d.drain_feed().is_empty());
+    tick(&mut d, at("2026-11-22") + 1000);
+    let lines = d.drain_feed();
+    assert_eq!(kinds(&lines), ["blind_started"]);
+    assert!(lines[0].contains("\"week\":\"2026-W47\"") && lines[0].contains("\"hidden\":10"), "{}", lines[0]);
+    tick(&mut d, at("2026-11-22") + 3_600_000);
+    assert!(d.drain_feed().is_empty());
+    // a restart on Sunday does not tell it again
+    let mut again = Daily::new(
+        DailyCfg { on: true, feed: Some("feed.txt".into()), ..DailyCfg::default() },
+        Loaded { salt: [7; 16], weeks: d.weeks().to_vec(), feed_seen: feed::keys(&lines.join("\n")), ..Loaded::default() },
+        T,
+    );
+    tick(&mut again, at("2026-11-22") + 7_200_000);
+    assert!(again.drain_feed().is_empty());
+    // a new time in the top 10 is hidden: not told; neither as a lead nor as a climb
+    assert!(told_lap(&mut d, "2026-11-22", 3, 69_000, 7200).is_empty());
+    assert!(told_lap(&mut d, "2026-11-22", 2, 70_000, 7300).is_empty());
+    // and a time that is public does not carry a hidden one: P1's Saturday lap passing nobody
+    assert!(told_lap(&mut d, "2026-11-22", 1, 71_500, 7400).is_empty(), "slower than its own best");
+    // DailyBlind off: no blind start, and the laps are told
+    let mut open = Daily::new(DailyCfg { on: true, blind: false, feed: Some("feed.txt".into()), ..DailyCfg::default() }, Loaded { salt: [7; 16], ..Loaded::default() }, T);
+    tick(&mut open, at("2026-11-16"));
+    players(&mut open, 1, "2026-11-16");
+    open.drain_feed();
+    tick(&mut open, at("2026-11-22") + 1000);
+    assert!(open.drain_feed().is_empty());
+    assert_eq!(kinds(&told_lap(&mut open, "2026-11-22", 1, 69_000, 7200)), ["lap"]);
+}
+
+#[test]
+fn a_hidden_time_is_never_the_gap_or_the_old_time() {
+    let mut d = feeding();
+    tick(&mut d, at("2026-11-16"));
+    players(&mut d, 3, "2026-11-16");
+    // P1 leads before Sunday; P2 takes the lead on Sunday (hidden); P3 is 10th or better with a public time of Saturday
+    told_lap(&mut d, "2026-11-21", 1, 71_000, 10);
+    told_lap(&mut d, "2026-11-22", 2, 69_000, 3600);
+    d.drain_feed();
+    // P3's Sunday lap would be hidden: nothing. But a public Saturday lap by P3 booked late is not possible: the lap is
+    // its own time. So check the notice a Saturday lap makes while a hidden lap leads: the leader's time is not told.
+    let before = d.books.get(&Week::of(Day::parse("2026-11-22").unwrap())).map(standings::week).unwrap_or_default();
+    book_lap(&mut d, "2026-11-21", 3, 70_500, true, 100);
+    d.feed_lap(Week::of(Day::parse("2026-11-21").unwrap()), h(3), &before, at("2026-11-22") + 5000);
+    let lines = d.drain_feed();
+    assert_eq!(kinds(&lines), ["lap"]);
+    assert!(lines[0].contains("\"leader_ms\":null,"), "the leader's time is hidden: {}", lines[0]);
+    assert!(!lines[0].contains("69000"), "{}", lines[0]);
+}
+
+#[test]
+fn the_week_and_the_season_end_with_a_final_top_ten_and_a_podium() {
+    let mut d = feeding();
+    tick(&mut d, at("2026-11-16"));
+    players(&mut d, 3, "2026-11-16");
+    book_lap(&mut d, "2026-11-17", 1, 80_000, true, 10);
+    book_lap(&mut d, "2026-11-18", 2, 79_000, true, 10);
+    book_lap(&mut d, "2026-11-22", 3, 78_000, false, 10);
+    d.drain_feed();
+    tick(&mut d, at("2026-11-23") + 1000);
+    let lines = d.drain_feed();
+    assert_eq!(kinds(&lines), ["week_final", "week_rolled"]);
+    let f = &lines[0];
+    assert!(f.contains("\"week\":\"2026-W47\"") && f.contains("\"drivers\":3,\"top\":[{\"place\":1,\"name\":\"P3\",\"ms\":78000,\"official\":false,\"points\":0,\"tier\":\"Rookie\"},"), "an unofficial lap is marked and earns no points: {f}");
+    assert!(f.contains("{\"place\":2,\"name\":\"P2\",\"ms\":79000,\"official\":true,\"points\":50,\"tier\":\"Pro\"}"), "{f}");
+    assert!(f.contains("{\"name\":\"P2\",\"from\":\"Rookie\",\"to\":\"Pro\"}"), "{f}");
+    // not told again by the next ticks
+    tick(&mut d, at("2026-11-24"));
+    assert!(d.drain_feed().is_empty());
+    // a season: its podium
+    let mut d = feeding();
+    tick(&mut d, at("2026-12-28"));
+    players(&mut d, 2, "2026-12-28");
+    book_lap(&mut d, "2027-01-01", 2, 80_000, true, 10);
+    book_lap(&mut d, "2027-01-03", 1, 79_000, true, 10);
+    d.drain_feed();
+    tick(&mut d, at("2027-01-04") + 1000);
+    let lines = d.drain_feed();
+    assert_eq!(kinds(&lines), ["week_final", "season_over", "week_rolled"], "{lines:?}");
+    assert!(lines[1].ends_with("\"season\":\"2026-Q4\",\"podium\":[\"P1\",\"P2\"]}"), "{}", lines[1]);
+}
+
+#[test]
+fn a_run_that_ends_a_lap_tells_the_feed() {
+    let wed = at("2026-11-18") + 10 * 3_600_000;
+    let mut w = World::with("2026-11-18", 2, DailyCfg { on: true, feed: Some("feed.txt".into()), ..DailyCfg::default() });
+    assert_eq!(kinds(&w.d.drain_feed()), ["week_rolled"]);
+    w.start(1, wed).unwrap();
+    let go = w.load(1, wed + 5000);
+    w.lap(1, go, 1, 60_000);
+    w.lap(1, go, 2, 140_000);
+    let lines = w.d.drain_feed();
+    assert_eq!(kinds(&lines), ["lap"]);
+    assert!(lines[0].contains("\"name\":\"P1\",\"ms\":80000,") && lines[0].contains("\"from\":null,\"to\":1,"), "{}", lines[0]);
+    w.d.end_run(1, World::now(go + 150_000), go + 150_000, &mut w.out);
+    // a void lap tells nothing: P2 quits the run's out lap by ending it at once
+    let later = wed + 3_600_000;
+    w.start(2, later).unwrap();
+    let go = w.load(2, later);
+    w.lap(2, go, 1, 60_000);
+    w.lap(2, go, 2, 138_000);
+    let lines = w.d.drain_feed();
+    assert!(lines[0].contains("\"name\":\"P2\",\"ms\":78000,\"official\":true,\"from\":null,\"to\":1,\"prev_ms\":null,\"leader_ms\":80000,"), "{}", lines[0]);
+}
+
+// ---- #835 phase 4: the weekly laps' race reports ----
+
+fn profile(team: &str) -> Profile {
+    Profile { team: team.into(), manual: false, controller: crate::proto::Controller::Wheel, paint: [[1; 3], [2; 3], [3; 3]] }
+}
+
+/// An official lap's report waits for the lap's tape (a state past its line, or the run's end); a void lap, an
+/// unofficial game and an unpinned server give none; a lap that was never taped goes at the run's end without one.
+#[test]
+fn official_laps_wait_for_their_tapes_for_the_report() {
+    let wed = at("2026-11-18") + 10 * 3_600_000;
+    let mut w = World::new("2026-11-18", 0);
+    let (track, car) = (w.d.week().unwrap().track, w.d.week().unwrap().car);
+    let mut fp = tuned(DEFAULT_TUNE);
+    (fp.tracks, fp.cars) = ([0x11; 8], [0x22; 14]);
+    let mut other_car = fp;
+    other_car.cars[usize::from(car) - 1] = 0x33;
+    w.d.join(Member::new(1, h(1), "A", [5, 6, 7], fp).with_profile(Some(profile("T"))), wed).unwrap();
+    w.d.join(Member::new(2, h(2), "B", [0; 3], other_car).with_profile(Some(profile("T"))), wed).unwrap();
+    // no pin: nothing is official
+    w.run(1, wed, &[9000]);
+    assert!(w.d.drain_uploads().is_empty() && w.d.drain_laps().is_empty());
+    assert!(w.d.pin(&fp, "A", wed));
+    // another car file: not official
+    w.run(2, wed + 60_000, &[9000]);
+    assert!(w.d.drain_uploads().is_empty());
+    // A's run: attempt 1 counts, 2 is too short (void), 3 comes with no states at all
+    let t0 = wed + 120_000;
+    w.start(1, t0).unwrap();
+    let go = w.load(1, t0 + 1000);
+    w.drive(1, go, 0, 10_000, 1);
+    w.lap(1, go, 1, 10_000);
+    w.drive(1, go, 10_000, 19_000, 1);
+    w.lap(1, go, 2, 19_000);
+    assert!(w.d.drain_uploads().is_empty(), "the tape waits for a state past the line");
+    assert_eq!(w.d.drain_laps().len(), 1, "the record does not wait");
+    w.drive(1, go, 19_000, 19_001, 1);
+    let ups = w.d.drain_uploads();
+    let [u] = &ups[..] else { panic!("{ups:?}") };
+    let tape = u.tape.as_ref().expect("its tape");
+    assert_eq!((u.lap.hash, u.lap.name.as_str(), u.lap.track, u.lap.car, u.lap.ms, u.lap.at_ms), (h(1), "A", track, car, 9000, (go + 19_000) / 1000 * 1000));
+    assert_eq!((u.colour, u.profile.as_ref().map(|p| p.team.as_str()), tape.ms, tape.official), ([5, 6, 7], Some("T"), 9000, true));
+    assert!(tape.states.len() > 10);
+    w.lap(1, go, 3, 22_000);
+    // the game tells another team before the next lap: the report has it
+    w.d.set_profile(1, profile("U"));
+    w.lap(1, go, 4, 31_000);
+    assert!(w.d.drain_uploads().is_empty(), "no state past the line yet, and the void lap gives none");
+    w.d.end_run(1, World::now(go + 32_000), go + 32_000, &mut w.out);
+    let ups = w.d.drain_uploads();
+    let [u] = &ups[..] else { panic!("{ups:?}") };
+    assert_eq!((u.lap.ms, u.tape.is_none(), u.profile.as_ref().map(|p| p.team.as_str())), (9000, true, Some("U")), "attempt 3: no states, no tape");
+    assert!(w.d.drain_uploads().is_empty());
 }

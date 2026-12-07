@@ -601,6 +601,10 @@ pub struct Session {
     pub grime: crate::grime::Grime,
     /// REMASTER rain (#201 phase 6): how wet the camera's lens is (`lens_wet`, `Frame::lens`)
     pub lens: crate::grime::Lens,
+    /// REMASTER rain (#770 phase 3): the single drops running over the near cars' bodies (`carwater.rs`; look only)
+    pub water: crate::carwater::CarWater,
+    /// per racer the charts of its body for `water` (`set_wheels`; none: no running drops)
+    water_charts: Vec<Option<std::sync::Arc<crate::carwater::Charts>>>,
     /// REMASTER rain (#641 phase 2): the probe source (a BVH of the world) the camera's shelter is cast from; the GPU's
     /// probe bake shares it. None in menus, ghost windows and where nothing set it: the camera counts as in the open.
     pub shelter: Option<std::sync::Arc<crate::probes::BakeSource>>,
@@ -611,8 +615,9 @@ pub struct Session {
     /// REMASTER cover boxes (#649): the fill's overrides of the shelter test for the lens drops and the rain sound
     /// (`shelter_at`); the game sets them at load with the world fill on, the viewer from the scene and the World Editor
     pub covers: Vec<crate::procgen::fill::Cover>,
-    /// REMASTER rain (#201 phase 7): `--lightning T` = one extra strike at race time T, straight ahead of the camera
-    pub lightning_force: Option<f32>,
+    /// REMASTER rain (#201 phase 7): `--lightning T[,cloud]` = one extra strike at race time T, straight ahead of the camera
+    /// (#810: `cloud` makes it sheet lightning)
+    pub lightning_force: Option<crate::lightning::Force>,
     /// CLASSIC centreline tint of every scene object (`prop_tints`): where it was last sampled, the
     /// tracker's key hint and the value
     prop_tint: std::cell::RefCell<Vec<PropTint>>,
@@ -1172,6 +1177,8 @@ impl Session {
             film_last: vec![[(Vec3::ZERO, f32::NEG_INFINITY); 4]; n],
             grime: Default::default(),
             lens: Default::default(),
+            water: Default::default(),
+            water_charts: vec![None; n],
             shelter: None,
             shelter_open: 1.0,
             covers: Vec::new(),
@@ -1201,6 +1208,7 @@ impl Session {
         sess.race.set_weather(h.weather);
         // #736: a file of before it drove the wet road under cover wet too
         sess.race.set_shelter_grip(h.shelter);
+        sess.race.set_water_drag(h.water);
         // #674: the static solids the run had (its MHR4 trailer), before the AI style plans round them
         if !rec.solids.is_empty() {
             sess.race.set_solids(rec.solids.clone());
@@ -1308,6 +1316,7 @@ impl Session {
         self.record_film();
         self.grime.step(dt, self.sim_secs, &self.race);
         self.follow(dt);
+        self.step_water(dt);
         // after `follow`: the camera is where this step leaves it
         let speed = self.race.racers.get(self.focus).map_or(0.0, |r| r.car.world_vel().length());
         self.step_shelter(dt);
@@ -1325,7 +1334,7 @@ impl Session {
         self.step_odometers();
         self.lay_skids();
         self.raise_light_walls();
-        let noise = (self.fx.remaster && self.race.world.wet && self.fx.puddles > 0.0).then(crate::procgen::road::PuddleNoise::current);
+        let pools = self.fx.remaster && self.race.world.wet;
         let cars: Vec<_> = self
             .race
             .racers
@@ -1337,15 +1346,14 @@ impl Session {
                 let v = self.race.view_pose(i);
                 let ground = |w| v.pos + v.rot * Self::wheel_at(&r.car.p, v.wheel_ext[w], w, radius).1;
                 let ground = [ground(0), ground(1), ground(2), ground(3)];
-                // REMASTER rain (#656): how much each wheel stands in a puddle drawn on the wet road (the front wheels' spray);
-                // nothing is computed in a dry race or in Classic
+                // REMASTER rain (#656, #744 phase 2): how much each wheel stands in a puddle drawn on the wet road (the front
+                // wheels' spray): the sim's water depth there through the shader's ramp; nothing is computed in a dry race or
+                // in Classic
                 let mut puddle = [0.0; 4];
-                if let Some(k) = &noise {
-                    let mut hint = None;
+                if pools {
                     for (w, out) in puddle.iter_mut().enumerate() {
-                        if let Some((_, ny)) = r.car.wheel_ground[w].filter(|_| r.car.wheel_contact[w]) {
-                            let road = crate::procgen::road::road_at(&self.race.line, ground[w], &mut hint);
-                            *out = crate::procgen::road::puddle_at(k, self.fx.puddles, self.race.line.length, ground[w] * Vec3::new(1.0, 1.0, -1.0), ny, road);
+                        if r.car.wheel_contact[w] {
+                            *out = crate::roadwater::puddle_of(self.race.water_depth_at(ground[w]));
                         }
                     }
                 }
@@ -1354,6 +1362,8 @@ impl Session {
             .collect();
         let skip = self.hides_car().then_some(self.focus);
         self.fx.bubbles = self.underwater();
+        // REMASTER rain (#767 phase 5): the spray drops' level of detail is measured from the followed car
+        self.fx.focus = cars.get(self.focus).map(|c| c.1.pos);
         self.fx.step(dt, &self.race.world, &cars, skip);
     }
 
@@ -1492,6 +1502,7 @@ impl Session {
         }
         self.film_last.iter_mut().flatten().for_each(|l| l.1 = f32::NEG_INFINITY);
         self.grime.seek(now);
+        self.water.clear();
         self.clear_light_walls();
         // a seek is no drive: the Glenz odometers measure again from where the cars are now
         self.odo_last.fill(None);
@@ -1520,6 +1531,7 @@ impl Session {
         self.trail_last.iter_mut().for_each(|l| l.1 = f32::NEG_INFINITY);
         self.film.clear();
         self.film_last.iter_mut().flatten().for_each(|l| l.1 = f32::NEG_INFINITY);
+        self.water.clear();
         self.clear_light_walls();
         self.follow(1.0 / 60.0);
     }
@@ -1531,6 +1543,7 @@ impl Session {
             None => self.race.restart(),
         }
         self.grime.clean();
+        self.water.clear();
         self.lens.clean();
     }
 
@@ -1552,13 +1565,50 @@ impl Session {
     /// Tyre half-widths and radius per racer, from the loaded scene.
     pub fn set_wheels(&mut self, scene: &crate::scene::Scene) {
         self.fx.layers = scene.fx.clone();
-        self.fx.puddles = scene.puddles();
         self.tyre_layer = scene.tyre_layer;
         for (i, dst) in self.wheels.iter_mut().enumerate() {
             if let (Some(hw), Some(h)) = (scene.wheel_half_width.get(i), scene.wheel_hubs.get(i)) {
                 *dst = (*hw, h.1);
             }
         }
+        self.water_charts = crate::carwater::charts_of(scene, self.wheels.len());
+    }
+
+    /// REMASTER rain (#770 phase 3): the running drops one step on. Nothing to do (and nothing allocated) while no car is wet
+    /// and none carries drops.
+    fn step_water(&mut self, dt: f32) {
+        let n = self.race.racers.len();
+        // "Car water: Simple" or Classic: no drops, the ones there are go (the hosts set `fx.car_water` and `fx.remaster`, #770 phase 5)
+        if !(self.fx.car_water && self.fx.remaster) {
+            self.water.clear();
+            return;
+        }
+        if self.water.slots.is_empty() && !(0..n).any(|i| self.grime.car(i).wet > 0.0) {
+            return;
+        }
+        let cars: Vec<crate::carwater::CarIn> = self
+            .race
+            .racers
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let g = self.grime.car(i);
+                let v = self.race.view_pose(i);
+                crate::carwater::CarIn {
+                    pos: v.pos,
+                    down: r.car.rot.transpose() * Vec3::NEG_Y,
+                    vel: r.car.vel,
+                    ang: r.car.ang,
+                    wind: g.wind,
+                    wet: g.wet,
+                    rain: g.rain,
+                    rates: g.rates,
+                    charts: self.water_charts.get(i).cloned().flatten().filter(|_| !r.absent()),
+                }
+            })
+            .collect();
+        let eye = self.base_camera().pos * FLIP;
+        self.water.step(dt, &cars, self.focus, eye);
     }
 
     /// `set_wheels` for one racer, from plain data: the tyre half-widths and the radius of its car as the scene holds
@@ -1975,6 +2025,13 @@ impl Session {
         camera_of(&self.race, self.cam, self.look_back, origin, rot, self.cam_off, &self.tune_now(), self.pull_in)
     }
 
+    /// #786 the camera of the mode as the race drives with it once the fly-by is over (`base_camera` without the
+    /// fly-by's eye): the network loading barrier's rehearsal frame draws the race from it before the start.
+    pub fn driving_camera(&self) -> Camera {
+        let (origin, rot) = self.view_origin();
+        camera_of(&self.race, self.cam, self.look_back, origin, rot, self.cam_off, &self.tune_now(), self.pull_in)
+    }
+
     /// Rear-view mirror camera (eye, look-at point), view space: the in-car look-back eye
     /// (design choice; the original's mirror camera is [U]).
     pub fn mirror_view(&self) -> (Vec3, Vec3) {
@@ -1984,7 +2041,7 @@ impl Session {
     }
 
     /// Car `slot`'s body where it is drawn (#374: `Race::view_pose`).
-    fn model_of(&self, slot: usize) -> Mat4 {
+    pub fn model_of(&self, slot: usize) -> Mat4 {
         let v = self.race.view_pose(slot);
         Self::body_model(&self.race.racers[slot].car.p, v.pos, v.rot, &v.wheel_ext, 1.0)
     }
@@ -2198,7 +2255,7 @@ impl Session {
             let thrust = crate::prop_models::jet_thrust(|t| race_props.pose_at(r.host, t).map(|p| p.pos), floor, now, r.tilt);
             let ground = floor + crate::prop_models::rig_floor(r.rig);
             for j in crate::prop_models::jets(r.rig, &r.parts, thrust, ground, now, r.host as f32 * 0.71) {
-                let base = crate::fx::Sprite { pos: j.nozzle, half: [j.width * 0.5; 2], layer: 0.0, color: [1.0; 4], additive: true, mirror: false, lit: false, rot: 0.0, streak: None, ground: 0.0, pull: 0.0, side: 0.0, spray: false, drop: None, jet: None };
+                let base = crate::fx::Sprite { pos: j.nozzle, half: [j.width * 0.5; 2], layer: 0.0, color: [1.0; 4], additive: true, mirror: false, lit: false, rot: 0.0, streak: None, ground: 0.0, pull: 0.0, side: 0.0, spray: false, drop: None, jet: None, mist: None, sheet: None };
                 let jet = |axis| Some(crate::fx::JetSprite { axis, phase: j.phase, thrust: j.thrust });
                 out.push(crate::fx::Sprite { jet: jet(None), ..base });
                 if j.len > 1e-3 {
@@ -2502,6 +2559,7 @@ impl Session {
             trail: self.trail.iter().copied().collect(),
             film: self.film.iter().copied().collect(),
             grime: self.grime.values(),
+            water: self.water.draws(),
             fades: Vec::new(),
             sim_secs: self.sim_secs,
             hidden: self.hidden_bodies(None),
@@ -2519,7 +2577,17 @@ impl Session {
             cam_vel: self.cam_vel(),
             lens: Vec::new(),
             storm: self.storm_clock(),
+            cam_ground: self.cam_ground(cam),
+            road_water: crate::roadwater::RoadWaterFrame::of(&self.race),
         }
+    }
+
+    /// REMASTER rain (#774 phase 3): the height of the track under the camera `cam` (view space y; the sim's collision
+    /// mesh, one ray down from just above the camera, so a bridge deck over it does not count), the floor of the wet air's
+    /// mist; None in a dry race or off the track.
+    pub fn cam_ground(&self, cam: &Camera) -> Option<f32> {
+        let p = cam.pos;
+        self.race.weather().wet().then(|| self.race.world.ground(p.x, -p.z, p.y + 0.5)).flatten()
     }
 
     /// REMASTER rain (#201 phase 7): the clock of this race's storm (`lightning.rs`): the seed from its track and the
@@ -2705,8 +2773,10 @@ pub struct FrameParts {
     pub trail: Vec<TrailStamp>,
     /// REMASTER rain (#201 phase 4): the tyre tracks in the water film of the last `FILM_REFILL` seconds
     pub film: Vec<TrailStamp>,
-    /// REMASTER rain (#201 phases 5, 5b): per racer its wet paint, mud and bead run (`Session::grime`)
-    pub grime: Vec<[f32; 4]>,
+    /// REMASTER rain (#201 phase 5, #770): per racer its wet paint, mud and rain doses (`Session::grime`)
+    pub grime: Vec<crate::grime::CarGrime>,
+    /// REMASTER rain (#770 phase 4): the atlases of the cars that carry running drops (`carwater::CarWater::draws`)
+    pub water: Vec<crate::carwater::CarWaterDraw>,
     /// #718 phase 2: per racer how far it is dithered away (0 solid, 1 gone; `net_fade`); empty = every car solid
     pub fades: Vec<f32>,
     pub sim_secs: f32,
@@ -2734,6 +2804,10 @@ pub struct FrameParts {
     pub lens: Vec<crate::render::LensDrop>,
     /// REMASTER rain (#201 phase 7): `Session::storm_clock`
     pub storm: Option<crate::lightning::Clock>,
+    /// REMASTER rain (#774 phase 3): `Session::cam_ground`
+    pub cam_ground: Option<f32>,
+    /// REMASTER rain (#744 phase 2): the race's water map and levels (`RoadWaterFrame::of`); None while it was never wet
+    pub road_water: Option<crate::roadwater::RoadWaterFrame>,
 }
 
 impl FrameParts {
@@ -2753,6 +2827,7 @@ impl FrameParts {
         f.trail = &self.trail;
         f.film = &self.film;
         f.car_grime = &self.grime;
+        f.car_water = &self.water;
         f.car_fade = &self.fades;
         f.sim_time = self.sim_secs;
         f.light_cars = &self.hidden;
@@ -2769,6 +2844,8 @@ impl FrameParts {
         f.cam_vel = self.cam_vel;
         f.lens = &self.lens;
         f.storm = self.storm;
+        f.cam_ground = self.cam_ground;
+        f.road_water = self.road_water.as_ref();
         f
     }
 }
@@ -3070,7 +3147,7 @@ mod tests {
             let player = cars.len() - 1;
             let mut s = Session::new(&root, 2, &cars, Some(player), Difficulty::Medium).unwrap();
             let row = AiRow::Difficulty(Difficulty::Medium);
-            s.setup = Some(Header { track: 2, laps: s.race.laps, catchup: true, rules: Rules::Normal, manual: false, row, ai_style: AiStyle::Classic, weather: motor_sim::Weather::Dry, shelter: true, player: Some(player), cars: cars.clone(), track_name: "Test".into(), nick: String::new(), car_name: String::new(), drivers: Vec::new(), tick_hz: None, race_ms: None, best_lap_ms: None });
+            s.setup = Some(Header { track: 2, laps: s.race.laps, catchup: true, rules: Rules::Normal, manual: false, row, ai_style: AiStyle::Classic, weather: motor_sim::Weather::Dry, shelter: true, water: true, player: Some(player), cars: cars.clone(), track_name: "Test".into(), nick: String::new(), car_name: String::new(), drivers: Vec::new(), tick_hz: None, race_ms: None, best_lap_ms: None });
             s.race.set_fixed_tick(tick);
             s.record_timeline();
             // (seconds since the race load, countdown, the drawn poses) at every frame's end; the fly-by is not skipped
@@ -3135,6 +3212,7 @@ mod tests {
             ai_style: AiStyle::Classic,
             weather: motor_sim::Weather::Dry,
             shelter: true,
+            water: true,
             player: Some(player),
             cars: cars.clone(),
             track_name: "Test".into(),
@@ -3203,6 +3281,7 @@ mod tests {
             ai_style: AiStyle::Classic,
             weather: motor_sim::Weather::Dry,
             shelter: true,
+            water: true,
             player: Some(player),
             cars: cars.clone(),
             track_name: "Test".into(),
@@ -3287,15 +3366,22 @@ mod tests {
             s.race.set_weather(weather);
             s.race.autopilot = true;
             s.fx.remaster = remaster;
-            // the highest drop over the road under it, all race long
-            let mut top = 0.0f32;
+            // the highest drop over the road under it, all race long; the mist puffs in the air at the end (#767 phase 2)
+            // (#767 phase 5: and the most drops one car had in the air)
+            let (mut top, mut drops) = (0.0f32, 0usize);
             for _ in 0..1500 {
                 s.step(1.0 / 60.0, Input::default());
+                drops = drops.max(s.fx.fullest_drop_ring());
                 top = s.fx.drop_heights().into_iter().fold(top, f32::max);
             }
-            (s, top)
+            let mist = s.fx.mist_heights().len();
+            (s, top, mist, drops)
         };
-        let (wet, top) = run(motor_sim::session::Weather::Rain, true);
+        let (wet, top, mist, drops) = run(motor_sim::session::Weather::Rain, true);
+        // (#767 phase 5: 270 drops a tick from a rear wheel, ~4700 in the air per car at full speed; no ring of 8192 is full)
+        assert!(drops > 3000 && drops < 7500, "at most {drops} drops in the air from one car");
+        // (#767 phase 2: the mist lingers 1.5..2.5 s, and no car's ring of 512 is full: a full ring drops puffs early)
+        assert!(mist > 400 && mist < cars.len() * 480, "{mist} mist puffs in the air");
         let now = wet.sim_secs;
         assert!(wet.film.len() > 100, "{} film stamps", wet.film.len());
         assert!(wet.film.iter().all(|t| t.time >= now - FILM_REFILL.get() && t.time <= now), "stamps outside the refill window");
@@ -3308,9 +3394,9 @@ mod tests {
         assert_eq!(wet.fx.spawned[0], 0, "tyre smoke in a wet Remaster race: {:?}", wet.fx.spawned);
         // the fan stays below the wheel tops
         assert!(top > 0.1 && top < 0.5, "the highest drop {top:.2} m up");
-        let (classic, _) = run(motor_sim::session::Weather::Rain, false);
+        let (classic, ..) = run(motor_sim::session::Weather::Rain, false);
         assert_eq!(classic.fx.spawned[3..], [0, 0], "spray in Classic");
-        let (dry, _) = run(motor_sim::session::Weather::Dry, true);
+        let (dry, ..) = run(motor_sim::session::Weather::Dry, true);
         assert!(dry.film.is_empty());
         assert_eq!(dry.fx.spawned[3..], [0, 0]);
     }
@@ -3336,17 +3422,18 @@ mod tests {
         let mut wet = run(motor_sim::session::Weather::Rain);
         let g = wet.grime.values();
         assert_eq!(g.len(), wet.race.racers.len());
-        assert!(g.iter().all(|v| v[0] == 1.0), "heavy rain: every car fully wet {g:?}");
-        assert!(g.iter().any(|v| v[3] > 0.0 && v[2] > 0.0), "no car's beads ran back in 30 s {g:?}");
-        assert!(g.iter().all(|v| (0.0..4096.0).contains(&v[2])));
-        assert!(g.iter().any(|v| v[1] > 0.01), "no car gathered mud in 30 s {g:?}");
-        assert!(g.iter().all(|v| v[1] <= 1.0));
+        assert!(g.iter().all(|v| v.wet == 1.0), "heavy rain: every car fully wet {g:?}");
+        // #770: 30 s of rain turn a good share of the roof's beads over (life 40 s), the nose's more at speed
+        assert!(g.iter().all(|v| v.dose[2] > 0.3 && v.dose.iter().all(|d| (0.0..4096.0).contains(d))), "{g:?}");
+        assert!(g.iter().any(|v| v.dose[3] > v.dose[4] && v.air.z < -10.0), "no car met the rain nose first in 30 s {g:?}");
+        assert!(g.iter().any(|v| v.dirt > 0.01), "no car gathered mud in 30 s {g:?}");
+        assert!(g.iter().all(|v| v.dirt <= 1.0));
         wet.restart();
         assert!(wet.grime.values().is_empty(), "a restart cleans the cars");
         let light = run(motor_sim::session::Weather::LightRain);
-        assert!(light.grime.values().iter().all(|v| v[0] < 1.0 && v[0] > 0.0), "light rain: less wet");
+        assert!(light.grime.values().iter().all(|v| v.wet < 1.0 && v.wet > 0.0 && v.rain < 1.0), "light rain: less wet");
         let dry = run(motor_sim::session::Weather::Dry);
-        assert!(dry.grime.values().iter().all(|v| v[..2] == [0.0, 0.0]), "a dry race stays clean and dry");
+        assert!(dry.grime.values().iter().all(|v| (v.wet, v.dirt, v.rain) == (0.0, 0.0, 0.0) && v.dose == [0.0; 5]), "a dry race stays clean and dry");
     }
 
     /// #201 phase 7: a wet race has a storm clock (the seed of its track and car, the race clock with the countdown, the forced
@@ -3361,14 +3448,14 @@ mod tests {
         let make = |weather: motor_sim::session::Weather| {
             let mut s = Session::new(&root, 2, &cars, Some(cars.len() - 1), Difficulty::Medium).unwrap();
             s.race.set_weather(weather);
-            s.lightning_force = Some(12.5);
+            s.lightning_force = Some(crate::lightning::Force::at(12.5));
             s
         };
         let dry = make(motor_sim::session::Weather::Dry);
         assert!(dry.storm_clock().is_none() && dry.frame_parts(&dry.camera(), false, false, false).storm.is_none());
         let (mut a, b) = (make(motor_sim::session::Weather::Rain), make(motor_sim::session::Weather::LightRain));
         let c0 = a.storm_clock().expect("a wet race has a storm clock");
-        assert_eq!((c0.force, c0.seed), (Some(12.5), b.storm_clock().unwrap().seed));
+        assert_eq!((c0.force, c0.seed), (Some(crate::lightning::Force::at(12.5)), b.storm_clock().unwrap().seed));
         assert_eq!(c0.seed, make(motor_sim::session::Weather::Rain).storm_clock().unwrap().seed);
         // the clock is the race's with its countdown, so it runs on while the grid waits
         for _ in 0..120 {

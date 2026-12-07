@@ -122,15 +122,21 @@ struct Globals {
     sky_moon: array<vec4<f32>, 4>,
     // REMASTER Dynamic sky stars (#630 phase 3, render.rs `Globals::sky_star`, `star_field`)
     sky_star: array<vec4<f32>, 5>,
-    // REMASTER rain (#201 phase 2, render.rs `Globals::weather`, wet.wgsl): x wet, y puddles, z intensity; 0 when dry
+    // REMASTER rain (#201 phase 2, render.rs `Globals::weather`, wet.wgsl): x wet, y 0, z intensity, w the rain on the
+    // water map (mm/h, #744 phase 2); 0 when dry
     weather: vec4<f32>,
-    // REMASTER rain streaks (#201 phase 3, render.rs `Globals::rain`, rain.wgsl): [0] xyz the drops' fall (m/s), w the
-    // exposure (s); [1] xyz the camera's velocity (m/s), w 0
-    rain: array<vec4<f32>, 2>,
+    // REMASTER rain drops (#201 phase 3, #774, render.rs `Globals::rain`, rain.wgsl): [0] xyz the drops' fall (m/s), w the
+    // exposure (s); [1] xyz the camera's velocity (m/s), w the drops in the near box; [2] the distant rain (rainveil.wgsl):
+    // x its strength (0 = no shells), y the gusts' depth, z the wet air's wash (1/m), w the ground mist's density (1/m);
+    // [3] x the ground's height under the camera, y 1 / the mist's height scale (#774 phase 3)
+    rain: array<vec4<f32>, 4>,
     // REMASTER rain (#201 phase 4, render.rs `Globals::film`, wet.wgsl `wet_film`): the tyre-film window: origin xz,
     // 1 / span xz (0 = none)
     film: vec4<f32>,
-    // REMASTER rain (#201 phase 5, render.rs `Globals::car_fx`, paint.wgsl `car_weather`): x wet, y mud, z the part (1 body,
+    // REMASTER rain (#744 phase 2, render.rs `Globals::road_water`, wet.wgsl `wet_pool`): the water map's window: its corner
+    // (game x, z), 1 / the cell size, its side in cells (0 = none)
+    road_water: vec4<f32>,
+    // REMASTER rain (#201 phase 5, render.rs `Globals::car_fx`, `car_weather`): x wet, y mud, z the part (1 body,
     // 2 wheel, 0 none; set on every car part in Remaster, dry and clean too, #758), w the wheel radius (0 when dry and clean)
     car_fx: vec4<f32>,
     // REMASTER rain (#201 phase 5, `Globals::car_frame`): half track, front axle z, rear axle z, hub height (car-local)
@@ -138,8 +144,8 @@ struct Globals {
     // REMASTER rain (#201 phase 4g, render.rs `Globals::wet_look`, wet.wgsl): the film's roughness, a puddle's, the film's mirror
     // strength, Fresnel at normal incidence
     wet_look: vec4<f32>,
-    // REMASTER rain (#201 phase 5b, render.rs `Globals::car_bead`, `car_weather`): the car part's water beads: x the cell's size (m),
-    // y the share of cells holding a bead, z how far they have run back (cells), w their speed (m/s)
+    // REMASTER rain (#201 phase 5b, #770, render.rs `Globals::car_bead`, `car_weather`): the car part's water beads: x the cell's
+    // size (m), y the share of cells holding a bead, z how much of the rain reaches the car (0..1), w 0
     car_bead: vec4<f32>,
     // REMASTER light split (#444 phase 2, render.rs `Globals::split`): the gains of the baked world light's shares, x the
     // ambient (rest), y the directional light, z the lamps; all 1 = the bake (times the weather's in a storm)
@@ -190,6 +196,17 @@ struct Globals {
     covers: array<vec4<f32>, 80>,
     // x: boxes in use, y: the edge fade (m)
     cover_n: vec4<f32>,
+    // REMASTER glass glare (#798 phase 2, procgen/glass.rs `Mirror::packed`, render.rs `pack_mirrors`): 4 vec4 per mirror,
+    // (centre, style), (unit normal, 0), (u axis, half extent), (v axis, half extent); mirror_n.x of them in use
+    mirrors: array<vec4<f32>, 64>,
+    // y (#798 phase 3): the headlight bounces in `bounces`
+    mirror_n: vec4<f32>,
+    // (#801 phase 2) the screen rectangle the glare pass ran over, render pixels [x0, y0, x1, y1) (rt.wgsl `rt_glare_read`)
+    glare_rect: vec4<f32>,
+    // REMASTER headlight bounce (#798 phase 3, render.rs `pack_bounces`): 8 vec4 per (headlight, mirror) pair, the headlight
+    // mirrored by the glass (position, range), (rgb, owner as `spot_owner` reads it), (beam axis, 0), (up, 0), then the
+    // mirror's 4 rows as in `mirrors`; mirror_n.y of them in use
+    bounces: array<vec4<f32>, 128>,
     // #718 phase 2 (render.rs `Globals::fade`, `fade_cut`): x how far the car drawn with this uniform is dithered away
     // (0 = solid: every other draw); y the shadow rays' TAA frame (#625), zw the traced lamps' shadow reach and cone
     fade: vec4<f32>,
@@ -197,8 +214,39 @@ struct Globals {
     rt_cars: array<vec4<f32>, 16>,
     rt_car_n: vec4<f32>,
     // #760 phase 2 (render.rs `Globals::rt_tune`): x the traced shadows' softness (a factor on `RT_SUN_CONE` and
-    // `RT_LIGHT_SOFT`, 1 = 100 %, 0 = hard edges), y a factor on `RT_REFL_FAR` (the reflection distance over 400 m)
+    // `RT_LIGHT_SOFT`, 1 = 100 %, 0 = hard edges), y a factor on `RT_REFL_FAR` (the reflection distance over 400 m);
+    // z (#800 phase 3) with glare mirrors the car windows' fade (`glare_throw`, render.rs `CAR_GLARE_FADE`), else 0;
+    // w (#842 phase 2) with the emissive pass its render pixels per texel (rt.wgsl `rt_emissive_read`), else 0
     rt_tune: vec4<f32>,
+    // REMASTER rain (#770, render.rs `Globals::car_air`): the rain's velocity as the car meets it, in `car_space` (m/s), w 0
+    car_air: vec4<f32>,
+    // REMASTER rain (#770, render.rs `Globals::car_dose`, `car_weather`): the rain the car's faces have taken, in bead lives, by
+    // the way the face looks in `car_space`: [0] +x, -x, +y, +z (the rear); [1] x: -z (the nose); [1] y (#800 phase 3) a
+    // Remaster car draw's slot + 1 (the traced car's id; 0 = not a car), for `fs_sun_pre`'s receiver class
+    car_dose: array<vec4<f32>, 2>,
+    // REMASTER rain (#770 phase 4, render.rs `Globals::car_chart`, `car_runners`): the car's running drops in `tex_carwater`:
+    // [0] its box's low corner (`car_space`), w 1 / the atlas's texel (m); [1] the box's size, w the slot's clock (ticks of
+    // 1/16 s, modulo 255); [2] the atlas origins (texels) of the right and left charts; [3] of the top and nose charts;
+    // [4] xy of the tail chart, z the seconds until swept beads are back, w the seconds a drop's residue takes to dry.
+    // Read only where `car_bead.w` > 0
+    car_chart: array<vec4<f32>, 5>,
+    // REMASTER car headlight beam (#777, render.rs `head_beam`, `headlight`): x, y tan of the pool's half width and half
+    // height, z the hot spot's strength, w the share of light above the cutoff
+    head_beam: vec4<f32>,
+    // REMASTER rain lightning (#810 phase 2, render.rs `storm_glow`, `storm_glow_at`): xyz the glow's world direction, w its
+    // strength (0 = no flash)
+    storm_glow: vec4<f32>,
+    // REMASTER sun beams (#839, render.rs `Globals::sunbeam`, sunbeam.wgsl): [0] x the strength (0 = no pass), y the reach
+    // (m), z the forward scattering g, w the share scattered evenly; [1] x, y the open share above of fully dusty / clear
+    // air, z the dust zones in use, w their fade (m); [2..6] the zones (centre, radius), [6] their factors; [7] x, y the
+    // probes' sky visibility of fully dusty / clear air (#848: closed in, not just roofed); [8] xyz the beams' colour gain
+    // (#856, `FogTune::beam_tint`, luma 1)
+    sunbeam: array<vec4<f32>, 9>,
+    // REMASTER night glow maps (#852, render.rs `Globals::glow`, `glow_weight`): x how much of a pack texture's night glow map
+    // shows (1 at a night track's own night, the glass share on its day side, the night's excess on a day track's night
+    // version), 0 = none; y the sun's hue on the world's sunlit colour (#856, render.rs `sun_hue_weight`, `sun_hue_k`), 0 = the
+    // bake's hue
+    glow: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
@@ -223,6 +271,13 @@ struct Globals {
 // fill's cliff rock and scree gravel, 1024² each: 0 the rock's colour (a: its height), 1 its normal (rgb, OpenGL) +
 // roughness (a), 2 and 3 the gravel's. A 1x1 dummy until a fill carries the tag `CLIFF_ENV`; read by no other face.
 @group(1) @binding(5) var tex_mat: texture_2d_array<f32>;
+// REMASTER rain (#770 phase 4, carwater.rs; render.rs `CarWaterGpu`): the running drops of the cars near the camera, per
+// car slot two layers (`g.car_bead.w` - 1 the slot): 2 x slot the state (r when a drop last passed, on the slot's clock,
+// 0 never; g where in the texel, 4 + 4 bits; b its radius over CARWET_HEAD_R; a the chart's height there in the upper 7
+// bits, 0 nothing, and in the lowest bit whether any drop or stamp is within a texel),
+// 2 x slot + 1 the heads (r, g: the drop's place in the texel in the upper 6 bits, its tail in the lower 2 + 2; b its
+// radius; a the way it runs, in 256ths of a turn in the chart's plane). A 1x1 dummy until a car has drops. `textureLoad` only.
+@group(1) @binding(6) var tex_carwater: texture_2d_array<f32>;
 // REMASTER texture pack (#211, texpack.rs): the user's upscaled colour and normal + roughness
 // layers, and per layer of `tex` the ids of its pair (x colour, y normal; -1 = the original),
 // two layers to a vec4; then the World mapping scales (#521, render.rs `pack_map`): per layer (u, v) =
@@ -234,6 +289,11 @@ struct PackMap {
     clamp: array<vec4<u32>, 4>,
     // #663 per layer the id of its night glow (`NAME_e.png`) in `tex_glow`, four layers to a vec4; -1 = none
     emit: array<vec4<i32>, 128>,
+    // #804 one bit per base layer: no texel below full alpha, its texture pack colour's neither (render.rs `pack_map`,
+    // `SceneUpload::solid`), so the cut-outs (`cut_texel`) need not sample it
+    solid: array<vec4<u32>, 4>,
+    // #852 per layer the gain of its night glow map (the recipe's `GlowGain`, 1 = none), four layers to a vec4
+    emit_gain: array<vec4<f32>, 128>,
 }
 @group(0) @binding(9) var tex_hi: texture_2d_array<f32>;
 @group(0) @binding(10) var<uniform> pack_map: PackMap;
@@ -255,6 +315,11 @@ fn pack_emit(layer: f32) -> i32 {
     let l = min(u32(layer + 0.5), 511u);
     return pack_map.emit[l >> 2u][l & 3u];
 }
+// #852 the gain of `layer`'s night glow map
+fn pack_emit_gain(layer: f32) -> f32 {
+    let l = min(u32(max(layer, 0.0) + 0.5), 511u);
+    return pack_map.emit_gain[l >> 2u][l & 3u];
+}
 // #528 the layer is sampled clamp-to-edge: its polygons stay within one tile, so wrapping would only blend the
 // texture's opposite edge in where two polygons meet (a seam line, worst in the mips)
 fn layer_clamps(layer: f32) -> bool {
@@ -264,6 +329,14 @@ fn layer_clamps(layer: f32) -> bool {
     }
     let l = min(u32(layer + 0.5), 511u);
     return (pack_map.clamp[l >> 7u][(l >> 5u) & 3u] & (1u << (l & 31u))) != 0u;
+}
+// #804 whether `layer`'s colour key cannot cut (`PackMap::solid`); a layer past the bits is not
+fn layer_solid(layer: f32) -> bool {
+    if (layer < 0.0 || layer + 0.5 >= 512.0) {
+        return false;
+    }
+    let l = u32(layer + 0.5);
+    return (pack_map.solid[l >> 7u][(l >> 5u) & 3u] & (1u << (l & 31u))) != 0u;
 }
 fn pack_world(layer: f32) -> vec2<f32> {
     if (layer < 0.0) {
@@ -485,6 +558,22 @@ override WHEEL_DISC: bool = false;
 // debug lines (Pass::Opaque) and skid marks (`vs_skid`) share the world's bind group and keep `fog_at`.
 override D3D_WORLD: bool = false;
 
+// REMASTER rain (#773): set on the pipelines that draw a car body with running drops (render.rs `Gpu::runner_pipe`, only
+// for a body whose `car_bead.w` > 0). Every other pipeline is built without `car_runners`: its code alone costs every
+// Remaster frame about 0.25 ms at 2560x1440 ([O] RX 7900 XT, #773), whether it runs or not
+override CAR_RUNNERS: bool = false;
+
+// REMASTER glass glare (#798 phase 2): set on the glare twin of the traced mesh pipelines (render.rs `Gpu::rt_glare_pipes`),
+// drawn for the world and the scene objects of a main view with mirrors; every other pipeline is built without `rt_glare`,
+// whose code would cost where it does not run (#773). (#801) The mode: 0 none, 1 the glare traced here per fragment (a view
+// without the glare pass: no main-view targets), 2 read from the glare pass (glare.wgsl, rt.wgsl `rt_glare_read`)
+override GLARE: u32 = 0u;
+
+// REMASTER RT emissive lights (#842 phase 2): set on the emissive twin of the traced mesh pipelines (render.rs
+// `Gpu::rt_glare_pipes`, its emissive axis), drawn for the world, the scene objects and the cars of a main view with the
+// emissive pass; every other pipeline is built without its read (#773)
+override EMISSIVE: bool = false;
+
 // The env cube holds linear HDR light (render.rs `EnvProbe`: the sun and the lamps are over 1);
 // the paint models mix in gamma space, so a sample is decoded first.
 fn env_gamma(c: vec3<f32>) -> vec3<f32> {
@@ -555,6 +644,8 @@ const GLASS_SPREAD: f32 = 0.02;
 const GLASS_REACH_FADE: f32 = 0.7;
 const GLASS_SHINE: f32 = 800.0;
 const GLASS_SPEC: f32 = 4.0;
+// REMASTER glass glints (#798 phase 1): the gain on the lamp balls `rt_lamps` adds to a pane's reflection with RT reflections off
+const GLASS_GLINT_GAIN: f32 = 1.0;
 const GLASS_FRAME_GAIN: f32 = 2.0;
 const GLASS_ROUGH_EDGE: vec2<f32> = vec2<f32>(0.08, 0.16);
 
@@ -574,11 +665,16 @@ fn glass_pane_w(rough: f32) -> f32 {
 // `fs_glass_depth` then writes their depth and `fs_glass_see` (glass_ssr.wgsl) draws the pane over the copy. One test for
 // the three passes and `fs_glass_ssr`, so they agree texel for texel.
 fn glass_hole(env: f32, pane_w: f32) -> bool {
-    if (!(env > 10.5 && env < 11.5) || g.glass_n.x < 0.5 || g.glass_n.z < 0.5) {
+    if (!glass_hole_env(env)) {
         return false;
     }
     let st2 = g.glass[3u * u32(clamp(round((env - 11.0) * 64.0), 0.0, 15.0)) + 2u];
     return st2.y > 0.5 && st2.z > 0.0 && pane_w > 0.5;
+}
+
+// (#804) `glass_hole`'s test without the pane weight: whether a fragment of `env` can be a hole at all
+fn glass_hole_env(env: f32) -> bool {
+    return !(!(env > 10.5 && env < 11.5) || g.glass_n.x < 0.5 || g.glass_n.z < 0.5);
 }
 
 // a pane's random number in [0, 1) from its cell and a salt
@@ -665,14 +761,14 @@ fn glass_pane(p: vec3<f32>, env: f32, layer: f32, uv: vec2<f32>, duv_x: vec2<f32
         var nr = vec4<f32>(0.5, 0.5, 1.0, 1.0);
         var texel = vec3<f32>(1.0);
         let pack = pack_ids(layer);
+        // (#806 one sampler each, `cut_sample`)
         if (flag(4096u) && pack.y >= 0) {
-            nr = select(textureSampleGrad(tex_hi, samp_hq, uv, pack.y, duv_x, duv_y), textureSampleGrad(tex_hi, samp_hq_clamp, uv, pack.y, duv_x, duv_y), clamps);
+            nr = cut_sample(tex_hi, uv, pack.y, duv_x, duv_y, clamps);
         }
         if (flag(4096u) && pack.x >= 0) {
-            texel = select(textureSampleGrad(tex_hi, samp_hq, uv, pack.x, duv_x, duv_y), textureSampleGrad(tex_hi, samp_hq_clamp, uv, pack.x, duv_x, duv_y), clamps).rgb;
+            texel = cut_sample(tex_hi, uv, pack.x, duv_x, duv_y, clamps).rgb;
         } else if (layer >= 0.0) {
-            let cl = i32(layer + 0.5);
-            texel = select(textureSampleGrad(tex, samp_hq, uv, cl, duv_x, duv_y), textureSampleGrad(tex, samp_hq_clamp, uv, cl, duv_x, duv_y), clamps).rgb;
+            texel = cut_sample(tex, uv, i32(layer + 0.5), duv_x, duv_y, clamps).rgb;
         }
         let gn = map_normal(nr, face_n, dp_x, dp_y, duv_x, duv_y);
         let gdv = clamp(dot(gn, vd), 0.0, 1.0);
@@ -703,11 +799,12 @@ fn glass_pane(p: vec3<f32>, env: f32, layer: f32, uv: vec2<f32>, duv_x: vec2<f32
     // the pane's bow alone (tangent space, as a normal map texel); the frames keep the face's normal
     let tilt = (vec2<f32>(glass_hash(cell, f32(gi) + 7.3), glass_hash(cell, f32(gi) + 13.1)) * 2.0 - 1.0) * st0.w * pane_w;
     let gn = map_normal(vec4<f32>(normalize(vec3<f32>(tilt, 1.0)) * 0.5 + vec3<f32>(0.5), 1.0), face_n, dp_x, dp_y, ag_x, ag_y);
-    let cl = max(i32(layer + 0.5), 0);
-    let cc = (cell + vec2<f32>(0.5)) / grid;
-    let texel = select(textureSampleLevel(tex, samp_hq, cc, cl, GLASS_BASE_LOD), textureSampleLevel(tex, samp_hq_clamp, cc, cl, GLASS_BASE_LOD), clamps).rgb;
-    // (a flat-colour face, layer < 0, has no texel: its colour is already in the baked light, #626 phase 4)
-    o.tb = select(texel, vec3<f32>(1.0), layer < 0.0);
+    // (a flat-colour face, layer < 0, has no texel: its colour is already in the baked light, #626 phase 4; #806 one
+    // sampler, none there)
+    o.tb = vec3<f32>(1.0);
+    if (layer >= 0.0) {
+        o.tb = level_sample(tex, (cell + vec2<f32>(0.5)) / grid, i32(layer + 0.5), GLASS_BASE_LOD, clamps).rgb;
+    }
     let sky = glass_env(p, reflect(-vd, gn), st2.x);
     let gdv = clamp(dot(gn, vd), 0.0, 1.0);
     o.gn = gn;
@@ -897,7 +994,7 @@ fn light_vis(rx: RtRx, bit: u32, key: u32, layer: f32, p: vec3<f32>, n: vec3<f32
         if (lamp_luma(term) < RT_LIGHT_MIN) {
             return 1.0;
         }
-        return rt_light_vis(rx, p, lp, rad, mask, skip);
+        return rt_light_vis(rx, p, lp, rad, mask, skip, lamp_luma(term) >= RT_LIGHT_SOFT_MIN);
     }
     if (layer >= 0.0 && flag(512u)) {
         return spot_vis(u32(layer + 0.5), p, n);
@@ -908,7 +1005,11 @@ fn light_vis(rx: RtRx, bit: u32, key: u32, layer: f32, p: vec3<f32>, n: vec3<f32
 // The traced scene's instance (kind, id) a car light sits on (render.rs `dynamic_lights`: `spots[4i + 2].w` the car's grid
 // slot + 1, or minus 1 + a scene object's index; kind 0 = none)
 fn spot_owner(i: u32) -> vec2<u32> {
-    let w = g.spots[4u * i + 2u].w;
+    return owner_of(g.spots[4u * i + 2u].w);
+}
+
+// The (kind, id) a car light's owner code `w` names (`spot_owner`; #798 phase 3: a headlight bounce's too)
+fn owner_of(w: f32) -> vec2<u32> {
     if (w > 0.5) {
         return vec2<u32>(RT_CAR, u32(w - 0.5));
     }
@@ -941,7 +1042,7 @@ fn spot_term(i: u32, p: vec3<f32>, n: vec3<f32>, rx: RtRx) -> vec3<f32> {
             var vis = 1.0;
             let term = c.rgb * cone * f * f * (0.35 + 0.65 * nl);
             if (any(term > vec3<f32>(0.0))) {
-                vis = light_vis(rx, RX_SPOT, i, g.spots[4u * i + 3u].w, p, n, a.xyz, select(RT_HEAD_R, RT_TAIL_R, c.w > 0.5), rx.mask, spot_owner(i), term);
+                vis = light_vis(rx, RX_SPOT, i, g.spots[4u * i + 3u].w, p, n, a.xyz, select(RT_HEAD_R, RT_TAIL_R, c.w > 0.5), select(rx.mask, rx.mask | RT_HEAD_CAST, c.w < 0.5 && head_rank(i) < RT_HEAD_WORLD_N), spot_owner(i), term);
             }
             return term * vis;
         }
@@ -1056,7 +1157,7 @@ fn lamp_block(i: u32, p: vec3<f32>, n: vec3<f32>, rx: RtRx) -> vec3<f32> {
         if (cone * f <= 0.0) {
             return vec3<f32>(0.0);
         }
-        return vec3<f32>(1.0 - rt_light_vis(rx, p, a.xyz, RT_LAMP_R, RT_CAR, vec2<u32>(0u)), cone, f);
+        return vec3<f32>(1.0 - rt_light_vis(rx, p, a.xyz, RT_LAMP_R, RT_CAR, vec2<u32>(0u), true), cone, f);
     }
     let layer = lamp_slot(i);
     if (layer < 0.0) {
@@ -1200,7 +1301,7 @@ fn retro_light(p: vec3<f32>, n: vec3<f32>, vd: vec3<f32>, rx: RtRx) -> vec3<f32>
                 // linear falloff: a reflector keeps its flare at a distance, unlike a lit surface
                 let term = c.rgb * cone * f * lobe * enter;
                 if (any(term > vec3<f32>(0.0))) {
-                    vis = light_vis(rx, RX_SPOT, i, g.spots[4u * i + 3u].w, p, n, a.xyz, RT_HEAD_R, rx.mask, spot_owner(i), term);
+                    vis = light_vis(rx, RX_SPOT, i, g.spots[4u * i + 3u].w, p, n, a.xyz, RT_HEAD_R, select(rx.mask, rx.mask | RT_HEAD_CAST, head_rank(i) < RT_HEAD_WORLD_N), spot_owner(i), term);
                 }
                 sum += term * vis;
             }
@@ -1213,22 +1314,26 @@ fn retro_light(p: vec3<f32>, n: vec3<f32>, vd: vec3<f32>, rx: RtRx) -> vec3<f32>
 // lamp's tangent plane (x right, y up, both tan of the angle off the car's forward axis).
 // A wide flat pool with a soft edge, a hot spot about 10 m ahead of a lamp 0.5 m up
 // (y = -0.05), and a cutoff just above the axis that lets 12 % through (walls and cars
-// ahead still catch a little light).
+// ahead still catch a little light). The pool's size, the hot spot's strength and the light
+// above the cutoff are tuned (`g.head_beam`, #777); volfog.wgsl `headlight` is the copy.
 fn headlight(x: f32, y: f32) -> f32 {
     let yc = y + 0.05;
-    let e = (x * x) / (0.6 * 0.6) + (yc * yc) / (0.25 * 0.25);
+    let b = g.head_beam;
+    let e = (x * x) / (b.x * b.x) + (yc * yc) / (b.y * b.y);
     let pool = 1.0 - smoothstep(0.4, 1.0, e);
     let hot = exp(-(x * x) / 0.05 - (yc * yc) / 0.0015);
-    let cut = mix(0.12, 1.0, 1.0 - smoothstep(-0.02, 0.03, y));
-    return (0.5 * pool + 0.8 * hot) * cut;
+    let cut = mix(b.w, 1.0, 1.0 - smoothstep(-0.02, 0.03, y));
+    return (0.5 * pool + b.z * hot) * cut;
 }
 
 // REMASTER the same beam without the cutoff, for retro-reflective signs: a sign face hangs
 // above the cutoff line, and real low beams do light signs [design choice]
 fn headlight_open(x: f32, y: f32) -> f32 {
     let yc = y + 0.05;
-    let e = (x * x) / (0.6 * 0.6) + (yc * yc) / (0.4 * 0.4);
-    return 0.5 * (1.0 - smoothstep(0.4, 1.0, e)) + 0.8 * exp(-(x * x) / 0.05 - (yc * yc) / 0.02);
+    let b = g.head_beam;
+    let h = 1.6 * b.y; // taller than the road's pool (#777: follows its width, height and hot spot)
+    let e = (x * x) / (b.x * b.x) + (yc * yc) / (h * h);
+    return 0.5 * (1.0 - smoothstep(0.4, 1.0, e)) + b.z * exp(-(x * x) / 0.05 - (yc * yc) / 0.02);
 }
 
 // CLASSIC scene objects: the point lights of each object's own cell and its own origin (0x439134 ->
@@ -1481,6 +1586,39 @@ const STORM_AMBIENT: f32 = 0.35;
 const STORM_WORLD: f32 = 0.25;
 const STORM_RAIN: f32 = 0.9;
 
+// REMASTER rain lightning (#810 phase 2) [design choice, the idea after Shadertoy WscyWB, no code taken]: the glow lit in
+// the clouds round where the bolt leaves them (sheet lightning: a spot that wanders with each flicker), towards `d`. A power
+// law in the angle from `g.storm_glow.xyz`, (STORM_GLOW_R / (a + STORM_GLOW_R))^STORM_GLOW_POW, times the strength, in a cold
+// tint; linear radiance before the exposure. The angle counts STORM_GLOW_FLAT times up and down, so the glow spreads along
+// the cloud deck (a round one read as a sun behind the clouds). The Dynamic sky takes STORM_GLOW_CLOUD of it where its clouds are thick and
+// STORM_GLOW_AIR in clear air (`fs_sky_dynamic`); the dome (the HDRI sky, every reflection of a dome) is multiplied by 1 +
+// STORM_GLOW_HDRI of it (`dome_radiance`: the photo's own clouds light up, an added glow was lost on them). Callers test `g.storm_glow.w > 0.0` first, so a frame with no flash runs the old expressions.
+const STORM_GLOW_TINT: vec3<f32> = vec3<f32>(0.75, 0.82, 1.0);
+const STORM_GLOW_R: f32 = 0.3;
+const STORM_GLOW_POW: f32 = 2.0;
+const STORM_GLOW_FLAT: f32 = 2.0;
+const STORM_GLOW_CLOUD: f32 = 2.0;
+const STORM_GLOW_AIR: f32 = 0.3;
+const STORM_GLOW_HDRI: f32 = 20.0;
+
+fn storm_glow_at(d: vec3<f32>) -> vec3<f32> {
+    let e = d - g.storm_glow.xyz;
+    let a = length(vec3<f32>(e.x, e.y * STORM_GLOW_FLAT, e.z));
+    return STORM_GLOW_TINT * (g.storm_glow.w * pow(STORM_GLOW_R / (a + STORM_GLOW_R), STORM_GLOW_POW));
+}
+
+// The Dynamic sky's storm deck is flat, and a smooth glow on it reads as a sun behind fog: `fs_sky_dynamic` breaks it into
+// lumps of cloud lit from inside (three octaves of value noise fixed to the sky, flattened like the deck, STORM_GLOW_LUMP
+// cells across a radian; STORM_GLOW_LUMPS how much of the glow they take: 0 smooth). Only while a flash is on.
+const STORM_GLOW_LUMP: f32 = 7.0;
+const STORM_GLOW_LUMPS: f32 = 0.85;
+
+fn storm_glow_lumps(d: vec3<f32>) -> f32 {
+    let p = vec3<f32>(d.x, d.y * STORM_GLOW_FLAT, d.z) * STORM_GLOW_LUMP;
+    let n = 0.5 * grime_noise(p) + 0.3 * grime_noise(p * 2.03 + 17.0) + 0.2 * grime_noise(p * 4.11 + 41.0);
+    return mix(1.0, 2.0 * smoothstep(0.3, 0.7, n), STORM_GLOW_LUMPS);
+}
+
 fn storm_ambient() -> vec3<f32> {
     return STORM_TINT * (STORM_AMBIENT * g.gain.w);
 }
@@ -1652,6 +1790,18 @@ fn cloud_sun(p: vec3<f32>) -> f32 {
     return textureSampleLevel(cloud_shade, samp, uv, 0.0).r;
 }
 
+// (#798 phase 2c) the same lookup of the map's g: how much of the sun *disc* shows through the clouds at `p` (full
+// extinction, the cirrus' veil as the sky's disc has it; `cloud_sun`'s r keeps the forward-scattered light a diffuse surface
+// still gets). What a mirror image of the sun, the glass glare and the panes' glint, is made of. 1 outside the map
+fn cloud_disc(p: vec3<f32>) -> f32 {
+    let q = p.xz + g.sky_shade[1].xy * (p.y - g.sky_shade[0].w);
+    let uv = (q - g.sky_shade[0].xy) * g.sky_shade[0].z;
+    if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))) {
+        return 1.0;
+    }
+    return textureSampleLevel(cloud_shade, samp, uv, 0.0).g;
+}
+
 // the sun's share at a lit object (cars, props) and at the baked world (a gentle tint: its light is baked)
 fn cloud_lit(p: vec3<f32>) -> f32 {
     return mix(1.0, cloud_sun(p), g.sky_shade[1].z);
@@ -1668,6 +1818,15 @@ fn cloud_world_dark(vis: f32) -> f32 {
     let sun = dot(g.sun.rgb, luma);
     let share = sun / (sun + dot(g.ambient.rgb, luma) + 1e-3);
     return 1.0 - (1.0 - vis) * min(share * SHADOW_SHARE_GAIN, SHADOW_WORLD);
+}
+
+// REMASTER Dynamic sky, the sun's hue on the world (#856, render.rs `sun_hue_weight`, 09-remaster) [design choice]: the sun's
+// part `s` of a baked light (what the sun's shadow takes away) in the sun's own hue (`g.sun`, which the sun beams take too),
+// its luma kept, by the strength `g.glow.y`: the 1998 bake lit Olympos' sunlit road green-white under a gold sun
+fn sun_hue_k(s: vec3<f32>) -> vec3<f32> {
+    let luma = vec3<f32>(0.3, 0.59, 0.11);
+    let h = g.sun.rgb / max(dot(g.sun.rgb, luma), 1e-4);
+    return mix(s, h * dot(s, luma), g.glow.y);
 }
 
 // REMASTER light split (#444 phases 2, 3; lightsplit.rs, 09-remaster 9.48) [design choice]: a baked colour (the world, the
@@ -2557,6 +2716,13 @@ fn fs_flat(i: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
     return vec4<f32>(out_rgb(c), 1.0);
 }
 
+// DEBUG (#792): motorview's gizmos (World / Cine editors, `--debug` layers): the vertex colour as is, no light, no fog.
+// Their vertices carry no normal, so `vs_flat` leaves the colour alone; both faces look the same.
+@fragment
+fn fs_gizmo(i: VsOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(out_rgb(i.color.rgb), 1.0);
+}
+
 // REMASTER front-end hologram (`Frame::hologram`): additive cyan. The edges keep the vertex
 // alpha as their strength; the shell glows towards the silhouette (fresnel).
 const HOLO: vec3<f32> = vec3<f32>(0.25, 0.7, 1.0);
@@ -2945,8 +3111,27 @@ fn wheel_layer(layer: f32) -> f32 {
     return layer;
 }
 
+// REMASTER (#770 phase 2): a car's window glass, scene.rs `CAR_GLASS_ENV` (inside the gloss band), and the fragment codes
+// `remaster_vertex` hands it on as: Reflection (the Classic blend's band, as 1) and Enhanced (the gloss finish's, as 4.75)
+const CAR_GLASS_ENV: f32 = 1.25;
+const CAR_GLASS_REFLECT: f32 = 1.25;
+const CAR_GLASS_FINISH: f32 = 4.6;
+// REMASTER (#800 phase 1) [design choice]: a car window's glints, as the building glass's (`GLASS_SHINE`, `GLASS_SPEC`,
+// `GLASS_GLINT_GAIN`): the sun's sharp glint (exponent, gain), the car lights' and street lamps' glints (gain; the distance
+// they are looked for along the mirrored eye ray, m) and their Schlick base (a window of plain glass)
+const CAR_GLASS_SHINE: f32 = 150.0;
+const CAR_GLASS_SPEC: f32 = 3.0;
+const CAR_GLASS_GLINT_GAIN: f32 = 1.0;
+const CAR_GLASS_REACH: f32 = 120.0;
+const CAR_GLASS_F0: f32 = 0.04;
+
+// REMASTER (#770 phase 2): is the fragment code `env` a car's window glass?
+fn car_glass(env: f32) -> bool {
+    return abs(env - CAR_GLASS_FINISH) < 0.05 || abs(env - CAR_GLASS_REFLECT) < 0.05;
+}
+
 // REMASTER: the vertex stage only places things; lit objects keep their unlit colour and
-// marks for fs_remaster (1 = Reflection, 4.75 / 5 / 5.25 = gloss / metallic / pearl finish), which does its own fog (the
+// marks for fs_remaster (1 = Reflection, 4.75 / 5 / 5.25 = gloss / metallic / pearl finish, 1.25 / 4.6 car glass), which does its own fog (the
 // vertex fog is for the particles).
 @vertex
 fn vs_remaster(v: VsIn, @builtin(vertex_index) vi: u32) -> VsOut {
@@ -3009,8 +3194,11 @@ fn remaster_vertex(v: VsIn, vi: u32) -> VsOut {
     let colour_max = select(1.0, CLIFF_COLOUR_MAX, v.env > CLIFF_ENV - 0.5 && v.env < CLIFF_ENV + 1.5);
     o.color = vec4<f32>(min(col * g.gain.rgb, vec3<f32>(colour_max)), select(v.color.a, v.color.a * g.wheel_tex.z, WHEEL_DISC));
     if (g.ambient.w > 0.5 && v.env > 0.5 && v.env < 2.5) {
-        // gloss: 0 Flat / Gouraud, 1 Reflection (the Classic blend), 4.75 Enhanced paint (paint.wgsl's gloss finish)
-        o.env = select(select(0.0, 1.0, g.env.x > 0.5), 4.75, g.env.x > 1.5);
+        // gloss: 0 Flat / Gouraud, 1 Reflection (the Classic blend), 4.75 Enhanced paint (paint.wgsl's gloss finish); a car's
+        // window glass (scene.rs `CAR_GLASS_ENV`, #770 phase 2) 1.25 / 4.6, the same to everything but `car_glass`
+        // (APPROX: Flat / Gouraud carry no glass tag)
+        let pane = abs(v.env - CAR_GLASS_ENV) < 0.05;
+        o.env = select(select(0.0, select(1.0, CAR_GLASS_REFLECT, pane), g.env.x > 0.5), select(4.75, CAR_GLASS_FINISH, pane), g.env.x > 1.5);
         // REMASTER metallic and pearl paint (#136, #351): tagged `scene::METALLIC_ENV` (2) / `PEARL_ENV` (1.75) at
         // load, or a live-painted zone of that finish; fragment code 5 / 5.25 (free there: the calipers' vertex 5
         // is plain paint, 0), lit per pixel whatever the car shading, as polished metal
@@ -3145,53 +3333,122 @@ fn flake_hash(c: vec3<i32>) -> vec3<f32> {
 // REMASTER rain (#201 phase 5, 09-remaster 9.47.5) [design choice]: wet and dirty cars. `g.car_fx` x how wet the paint is,
 // y the mud, z the part (1 body, 2 wheel), w the wheel radius; `g.car_frame` the body's wheel frame in car-local view space
 // (forward = -z): half track, front axle z, rear axle z, hub height. Both 0 on every other draw, in Classic and when dry.
-// water beads (the cell's size, the amount and the run are `g.car_bead`, live: grime.rs CAR_BEAD_*; #201 phase 5b):
-// on the sides and the glass the cells are this many times taller (the water runs down in streaks)
-const CARWET_STREAK: f32 = 3.0;
-// a face whose car-space normal points up more than this holds round beads
-const CARWET_TOP: f32 = 0.35;
-// the cells holding a bead on fully wet paint: `g.car_bead.y`, of which the sides and the glass keep this share (the water runs off)
+// water beads (#770 phase 1; the cell's size, the amount and the rain are `g.car_bead`, live: grime.rs CAR_BEAD_*): pinned.
+// A face's beads lie in the plane across the car axis its normal follows most (top, sides, nose and tail). Where the next
+// axis comes within CARWET_BLEND of it both planes' beads show, at CARWET_SEAM of their size on the seam itself
+const CARWET_BLEND: f32 = 0.25;
+const CARWET_SEAM: f32 = 0.75;
+// a plane's beads stay round on a face that leans away from it, up to this stretch of the projection
+const CARWET_SLOPE_MAX: f32 = 3.0;
+// the cells holding a bead on fully wet paint: `g.car_bead.y`, of which the upright faces keep this share (the water runs off)
 const CARWET_SIDE: f32 = 0.6;
 // a bead's radius as a share of its cell: smallest, largest
-const CARWET_SIZE_MIN: f32 = 0.18;
-const CARWET_SIZE_MAX: f32 = 0.40;
-// how strongly a bead mirrors the surroundings
+const CARWET_SIZE_MIN: f32 = 0.22;
+const CARWET_SIZE_MAX: f32 = 0.45;
+// shape: a bead is out of round by up to CARWET_WARP (an ellipse's long axis over its short one, less 1); on upright faces
+// it sags instead (taller by up to CARWET_SAG, its top narrower by CARWET_DROOP); CARWET_MERGE of the beads are two drops
+// that ran together
+const CARWET_WARP: f32 = 0.3;
+const CARWET_SAG: f32 = 0.45;
+const CARWET_DROOP: f32 = 0.3;
+const CARWET_MERGE: f32 = 0.35;
+// life (`g.car_dose`: the rain a face has taken, in bead lives): a bead pops in over CARWET_BORN of its life at CARWET_YOUNG
+// of its size, grows as more rain joins it and drains away over the last CARWET_GONE of it; then the cell's next bead lands
+// somewhere else in it. A cell's beads live 1 / (CARWET_PACE_MIN .. CARWET_PACE_MAX) of the mean life
+const CARWET_BORN: f32 = 0.012;
+const CARWET_YOUNG: f32 = 0.8;
+const CARWET_GONE: f32 = 0.06;
+const CARWET_PACE_MIN: f32 = 0.6;
+const CARWET_PACE_MAX: f32 = 1.6;
+// a bead the rain has just made is this much bigger and mirrors this much more for a moment (the splash)
+const CARWET_SPLASH: f32 = 0.35;
+const CARWET_FLASH: f32 = 2.0;
+// how strongly a bead mirrors the surroundings (in full at its edge, CARWET_ENV_CROWN of it on its crown)
 const CARWET_ENV: f32 = 0.35;
+const CARWET_ENV_CROWN: f32 = 0.7;
+// the sky's window on a bead (the soft bright spot on the side that mirrors straight up): Blinn-Phong exponent and gain on
+// the surroundings overhead
+const CARWET_SKY_SHINE: f32 = 40.0;
+const CARWET_SKY: f32 = 0.6;
 // a bead's sun glint: Blinn-Phong exponent and gain
 const CARWET_SHINE: f32 = 900.0;
 const CARWET_GLINT: f32 = 3.0;
-// a bead's darker rim (the lens bends the paint away)
+// the bead as a lens: its contact edge this much darker, its side towards the sun darker by CARWET_SHADE, and the light it
+// gathers on the far side brighter by CARWET_CAUSTIC (both with the sun's strength)
 const CARWET_RIM: f32 = 0.35;
+const CARWET_SHADE: f32 = 0.3;
+const CARWET_CAUSTIC: f32 = 0.6;
 // beads fade into the sheen when a cell spans fewer pixels than this (twice this: fully shown), so they never shimmer
 const CARWET_PX: f32 = 2.0;
-// running beads: a lane (a row of cells across the way the water runs) goes at this share of the run (0.5 + 0.25 x 0..4),
-// and a bead stretches along its way by this much at CARWET_TAIL_RUN m/s (on the sides it also loses CARWET_FLAT of its height,
-// so the tall streaks of a standing car become flat ones)
-const CARWET_TAIL: f32 = 0.6;
-const CARWET_TAIL_RUN: f32 = 1.5;
-const CARWET_FLAT: f32 = 0.6;
-// the beads' hash repeats along their way every this many cells (the flow wraps at four times that, grime.rs BEAD_WRAP)
-const CARWET_REPEAT: i32 = 1023;
-// bead sizes (#655): three layers of beads, small / medium / big, each its own lattice, so a bead's speed follows its size
-// (a bead must stay inside its cell: one lattice can not move beads at different speeds). A layer's cell is this many times
-// `g.car_bead.x`
+// bead sizes (#655): three layers of beads, small / medium / big, each its own lattice (a bead stays inside its cell). A
+// layer's cell is this many times `g.car_bead.x`
 const CARWET_CELL_SMALL: f32 = 0.6;
 const CARWET_CELL_MEDIUM: f32 = 1.0;
 const CARWET_CELL_BIG: f32 = 1.6;
-// the share of the cells holding a bead (`g.car_bead.y`) each layer takes (they add up to 1: the paint holds as much water as
-// before, in many small drops and few big ones)
+// the share of the cells holding a bead (`g.car_bead.y`) each layer takes (they add up to 1: many small drops, few big ones)
 const CARWET_SHARE_SMALL: f32 = 0.55;
 const CARWET_SHARE_MEDIUM: f32 = 0.3;
 const CARWET_SHARE_BIG: f32 = 0.15;
-// a layer's base speed, in ITS OWN cells per base cell of the flow (a lane adds 0, 0.25 or 0.5 of it): m/s = this x the cell
-// scale x the run. Keep them multiples of 0.25: the flow wraps at 4096 base cells and the hash repeats every 1024 cells, so a
-// wrap is seamless only when 4096 x speed is a multiple of 1024
-const CARWET_RUN_SMALL: f32 = 0.5;
-const CARWET_RUN_MEDIUM: f32 = 0.75;
-const CARWET_RUN_BIG: f32 = 1.25;
 // the water film's extra mirror: Schlick F0 and gain
 const CARWET_F0: f32 = 0.04;
 const CARWET_COAT: f32 = 0.6;
+// glass (#770 phase 2, `car_glass`): its beads this much wider and flatter (the dome's slope over this), their contact
+// edge's darkening this share of the paint's (the dark cabin behind shows little of it)
+const CARWET_GLASS_FLAT: f32 = 1.6;
+const CARWET_GLASS_RIM: f32 = 0.4;
+// a bead's mirrored ray that would dive into the paint is lifted this share over the face (`car_wet_reflect`)
+const CARWET_HORIZON: f32 = 0.05;
+// the wind (#770 phase 2): the air's speed along a face (m/s, `g.car_air`) where it starts to move the water, and where in full
+const CARWET_WIND_MIN: f32 = 25.0;
+const CARWET_WIND_MAX: f32 = 60.0;
+// the film's ripple in the wind: its slope, the crests' spacing (m), how fast they drift (a share of the air's speed)
+const CARWET_FILM_RIPPLE: f32 = 0.04;
+const CARWET_FILM_WAVE: f32 = 0.03;
+const CARWET_FILM_DRIFT: f32 = 0.01;
+// the ripple fades out when one of its waves spans fewer pixels than this (twice this: in full), so it never aliases into moire
+const CARWET_FILM_PX: f32 = 10.0;
+// small and medium beads shiver along the flow by up to this share of their radius, about this often a second
+const CARWET_SHIVER: f32 = 0.15;
+const CARWET_SHIVER_HZ: f32 = 9.0;
+// big beads stretch along the flow and flatten by 1 + this in full wind
+const CARWET_THIN: f32 = 0.5;
+// the sparkle of beads too small to draw (`car_wet_sparkle`): its cells span this many pixels or more; the mean share of a
+// cell a bead covers (pi x the mean square radius over CARWET_SIZE_MIN..MAX: [D] 0.366); its gain (1 = the drawn beads' energy)
+const CARWET_SPARK_PX: f32 = 1.5;
+const CARWET_SPARK_AREA: f32 = 0.366;
+const CARWET_SPARK_GAIN: f32 = 1.0;
+// running drops (#770 phase 4, `car_runners`; carwater.rs simulates them and writes them into `tex_carwater`): the radius
+// bytes are full at CARWET_HEAD_R (m, carwater.rs `HEAD_R`); a part further than CARWET_CHART_TOL (m) from the chart's
+// height is another surface under or over it and takes none
+const CARWET_HEAD_R: f32 = 0.008;
+const CARWET_CHART_TOL: f32 = 0.05;
+// 1: the running drops are drawn (only by the pipelines built with `CAR_RUNNERS`, #773). 0 takes `car_runners` out of
+// those too
+const CARWET_RUN_ON: f32 = 1.0;
+// they are drawn while an atlas texel spans this many pixels (twice this: in full)
+const CARWET_RUN_LOD: f32 = 0.5;
+// a running drop is never drawn thinner than this many pixels (its coverage falls instead)
+const CARWET_STREAK_PX: f32 = 1.2;
+// a running drop's footprint on the paint over the radius carwater.rs gives it (that of a ball of its water)
+const CARWET_RUN_SIZE: f32 = 2.4;
+// its tail at full speed: this many radii longer than a round drop, its end narrower by CARWET_RUN_TAPER, its dome
+// flatter by 1 + CARWET_RUN_FLAT
+const CARWET_RUN_STRETCH: f32 = 1.6;
+const CARWET_RUN_TAPER: f32 = 0.55;
+const CARWET_RUN_FLAT: f32 = 0.25;
+// what it leaves behind: a wet streak CARWET_TRAIL_WET of its width along the points it passed (two points passed within
+// CARWET_TRAIL_LINK seconds are joined), which thins and breaks within CARWET_TRAIL_BREAK of the trail's life into a bead
+// at each point, of CARWET_TRAIL_SIZE of the drop's size; the beads dry away one by one, the first after
+// CARWET_TRAIL_FIRST of the life
+const CARWET_TRAIL_WET: f32 = 0.55;
+const CARWET_TRAIL_SIZE: f32 = 0.45;
+const CARWET_TRAIL_BREAK: f32 = 0.3;
+const CARWET_TRAIL_FIRST: f32 = 0.45;
+const CARWET_TRAIL_LINK: f32 = 0.2;
+// the still beads a drop swept away: the first are back after this share of the regrow time (the last at all of it), each
+// growing over the last CARWET_REGROW_FADE of its own wait
+const CARWET_REGROW_MIN: f32 = 0.4;
+const CARWET_REGROW_FADE: f32 = 0.25;
 // mud on the body: full up to the hubs, gone this high over them, fading over CARDIRT_FADE (m)
 const CARDIRT_HIGH: f32 = 0.22;
 const CARDIRT_FADE: f32 = 0.3;
@@ -3248,122 +3505,614 @@ fn grime_noise(p: vec3<f32>) -> f32 {
     return mix(mix(x00, x10, u.y), mix(x01, x11, u.y), u.z);
 }
 
-// REMASTER rain (#655): one layer `k` of a car part's water beads (see CARWET_CELL_*): its cells are `scale` x `g.car_bead.x`, it
-// holds `share` of the beads and its lanes run at `run0` (+ 0, 0.25 or 0.5) cells per base cell of the flow. `q` the cell
-// plane's coordinates (m), `plane` 0 top, 1 nose and tail, 2 sides; returns `c` with this layer's bead on it, if the pixel
-// is in one.
-fn car_bead_layer(c: vec3<f32>, k: i32, scale: f32, share: f32, run0: f32, q: vec2<f32>, plane: i32, ax_u: vec3<f32>, ax_v: vec3<f32>, inv: f32, n: vec3<f32>, vd: vec3<f32>, dp_x: vec3<f32>, dp_y: vec3<f32>, e: vec3<f32>, vis: f32, wet: f32, cover: f32) -> vec3<f32> {
-    let size = max(g.car_bead.x, 1e-3) * scale;
-    var cell = q / size;
-    // running: the lattice slides back (+z in view space) at its lane's share of the run; the cells' hash repeats
-    // every CARWET_REPEAT + 1 cells along the way, a multiple of what the flow wraps by
-    let top = plane == 0;
-    let runs = plane != 1;
-    var along = select(cell.x, cell.y, top);
-    let lane = select(floor(cell.y), floor(cell.x), top);
-    // the lane's speed in this layer's cells per base cell of the flow, so in m/s: speed x scale x the run
-    let speed = run0 + 0.25 * floor(flake_hash(vec3<i32>(i32(lane), 7, plane + 3 * k)).x * 3.0);
-    if (runs) {
-        along = along - g.car_bead.z * speed;
-        cell = select(vec2<f32>(along, cell.y), vec2<f32>(cell.x, along), top);
-    }
-    let id = floor(cell);
-    let along_id = select(i32(id.x), i32(id.y), top);
-    let across_id = select(i32(id.y), i32(id.x), top);
-    let h = flake_hash(vec3<i32>(across_id, select(along_id, along_id & CARWET_REPEAT, runs), plane + 3 * k));
-    if (h.x >= g.car_bead.y * share * wet * select(1.0, CARWET_SIDE, plane > 0)) {
-        return c;
-    }
-    let rad = mix(CARWET_SIZE_MIN, CARWET_SIZE_MAX, h.z);
-    // the bead's radii along the cell's two axes: it stretches along its way, a side's bead also flattens
-    let motion = select(0.0, min(abs(g.car_bead.w) * speed * scale / CARWET_TAIL_RUN, 1.0), runs);
-    var rr = vec2<f32>(rad);
-    if (top) {
-        rr.y = min(rad * (1.0 + CARWET_TAIL * motion), 0.5);
-    } else if (runs) {
-        rr.x = min(rad * (1.0 + CARWET_TAIL * motion), 0.5);
-        rr.y = rad * (1.0 - CARWET_FLAT * motion);
-    }
-    let d = (cell - id - 0.5) - (h.yz - 0.5) * (1.0 - 2.0 * rr);
-    let dn = d / rr;
-    let s = length(dn);
-    if (s >= 1.0) {
-        return c;
-    }
-    // shown once a cell spans a few pixels
-    let px = size / max(max(length(dp_x), length(dp_y)), 1e-6);
-    let show = smoothstep(CARWET_PX, 2.0 * CARWET_PX, px);
-    if (show <= 0.0) {
-        return c;
-    }
-    // a dome: the normal tilts outwards towards the bead's edge, the less the longer the bead is that way
-    let t = (ax_u * dn.x * (rad / rr.x) + ax_v * dn.y * (rad / rr.y)) * inv;
-    let nb = normalize(n * sqrt(max(1.0 - s * s, 0.05)) + t);
-    let hv = normalize(g.sun_dir.xyz + vd);
-    let glint = pow(max(dot(nb, hv), 0.0), CARWET_SHINE) * CARWET_GLINT * g.sun.w * vis;
-    let bead = c * (1.0 - CARWET_RIM * smoothstep(0.55, 1.0, s)) + CARWET_ENV * car_env(reflect(-vd, nb), e) + glint * g.sun.rgb;
-    return mix(c, bead, show * (1.0 - cover));
+// REMASTER rain (#770): one plane of a car part's water beads, as `car_bead_plane` sets it for a fragment
+struct BeadPlane {
+    // the plane for the hash: 0 top, 1 tail, 2 right, 3 left, 4 nose
+    id: i32,
+    // the fragment in the plane (m)
+    q: vec2<f32>,
+    // the plane's axes in the world (the model's columns)
+    ax_u: vec3<f32>,
+    ax_v: vec3<f32>,
+    // xy the way the face leans in the plane (unit, or 0), z how much longer the face is that way than its projection, less 1
+    lean: vec3<f32>,
+    // the rain the faces of this plane have taken (bead lives)
+    dose: f32,
+    // the share of the cells holding a bead
+    amount: f32,
+    // the beads' size here (1; less towards a seam and under the car)
+    grow: f32,
+    // an upright plane: its beads sag
+    upright: bool,
+    // the air's velocity along the plane (m/s, its axes; `g.car_air` without the rain's fall, #770 phase 2)
+    flow: vec2<f32>,
+    // (#770 phase 4) the chart of `tex_carwater` in this plane (0 right, 1 left, 2 top, 3 nose, 4 tail: its (u, v) is `q`),
+    // the fragment's height over the far side of the car's box along the chart's axis (m) and the box's size that way
+    chart: i32,
+    hgt: f32,
+    span: f32,
 }
 
-// REMASTER rain: a car part's shaded colour `c` (gamma) with its mud, its water film and its water beads. `light` is the
-// diffuse light (ambient, sun, dynamic lights), `e` the sphere-mapped env layer, `vis` the sun's visibility.
-fn car_weather(c0: vec3<f32>, n: vec3<f32>, vd: vec3<f32>, wpos: vec3<f32>, dp_x: vec3<f32>, dp_y: vec3<f32>, light: vec3<f32>, e: vec3<f32>, vis: f32) -> vec3<f32> {
+// REMASTER rain (#770 phase 4): where the point `q` (m) of chart `c`'s plane is in the car's atlas (`g.car_chart`), in texels
+fn car_chart_at(c: i32, q: vec2<f32>) -> vec2<f32> {
+    let lo = g.car_chart[0].xyz;
+    var o = g.car_chart[4].xy;
+    var l = lo.xy;
+    if (c == 0) {
+        o = g.car_chart[2].xy;
+        l = lo.zy;
+    } else if (c == 1) {
+        o = g.car_chart[2].zw;
+        l = lo.zy;
+    } else if (c == 2) {
+        o = g.car_chart[3].xy;
+        l = lo.xz;
+    } else if (c == 3) {
+        o = g.car_chart[3].zw;
+    }
+    return o + (q - l) * g.car_chart[0].w;
+}
+
+// REMASTER rain (#770 phase 4): the atlas texel under `p` (`car_chart_at`), kept inside the texture
+fn car_chart_texel(p: vec2<f32>) -> vec2<i32> {
+    return clamp(vec2<i32>(floor(p)), vec2<i32>(0), vec2<i32>(textureDimensions(tex_carwater)) - 1);
+}
+
+// REMASTER rain (#770 phase 4): how far (m) a fragment of the plane `pl` is from the surface the atlas holds there (`a`: the
+// state layer's alpha, the height in its upper 7 bits); far away where it holds none
+fn car_chart_off(pl: BeadPlane, a: f32) -> f32 {
+    let h = floor(floor(a * 255.0 + 0.5) / 2.0);
+    return select(abs(pl.hgt - (h - 1.0) / 126.0 * pl.span), 1e3, h < 0.5);
+}
+
+// REMASTER rain (#770 phase 4): the seconds since a running drop passed a state texel (`s` its stamp: the slot clock's
+// tick then, modulo 255, plus 1; the clock now is `g.car_chart[1].w`); very long where none has, or longer ago than half
+// the clock's round (carwater.rs zeroes those)
+fn car_stamp_age(s: f32) -> f32 {
+    let b = floor(s * 255.0 + 0.5);
+    let a = g.car_chart[1].w - (b - 1.0);
+    let t = a - 255.0 * floor(a / 255.0);
+    return select(t / 16.0, 1e3, b < 0.5 || t > 127.0);
+}
+
+// REMASTER rain (#770): the bead plane across car axis `axis` (0 x: the sides, 1 y: the top, 2 z: nose and tail) for a
+// fragment at `lp` with the normal `ln` (both `car_space`)
+fn car_bead_plane(axis: i32, lp: vec3<f32>, ln: vec3<f32>, amount: f32, grow: f32) -> BeadPlane {
+    var pl: BeadPlane;
+    pl.grow = grow;
+    var lean = vec2<f32>(0.0);
+    var across = 1.0;
+    if (axis == 1) {
+        pl.id = 0;
+        pl.q = lp.xz;
+        pl.ax_u = g.model[0].xyz;
+        pl.ax_v = g.model[2].xyz;
+        lean = ln.xz;
+        across = abs(ln.y);
+        pl.dose = g.car_dose[0].z;
+        pl.amount = amount;
+        pl.upright = false;
+        pl.chart = 2;
+        pl.hgt = lp.y - g.car_chart[0].y;
+        pl.span = g.car_chart[1].y;
+    } else if (axis == 0) {
+        let right = ln.x > 0.0;
+        pl.id = select(3, 2, right);
+        pl.q = lp.zy;
+        pl.ax_u = g.model[2].xyz;
+        pl.ax_v = g.model[1].xyz;
+        lean = ln.zy;
+        across = abs(ln.x);
+        pl.dose = select(g.car_dose[0].y, g.car_dose[0].x, right);
+        pl.amount = amount * CARWET_SIDE;
+        pl.upright = true;
+        pl.chart = select(1, 0, right);
+        pl.span = g.car_chart[1].x;
+        pl.hgt = select(g.car_chart[0].x + pl.span - lp.x, lp.x - g.car_chart[0].x, right);
+    } else {
+        let rear = ln.z > 0.0;
+        pl.id = select(4, 1, rear);
+        pl.q = lp.xy;
+        pl.ax_u = g.model[0].xyz;
+        pl.ax_v = g.model[1].xyz;
+        lean = ln.xy;
+        across = abs(ln.z);
+        pl.dose = select(g.car_dose[1].x, g.car_dose[0].w, rear);
+        pl.amount = amount * CARWET_SIDE;
+        pl.upright = true;
+        pl.chart = select(3, 4, rear);
+        pl.span = g.car_chart[1].z;
+        pl.hgt = select(g.car_chart[0].z + pl.span - lp.z, lp.z - g.car_chart[0].z, rear);
+    }
+    let air = g.car_air.xyz;
+    pl.flow = select(select(vec2<f32>(air.x, 0.0), vec2<f32>(air.z, 0.0), axis == 0), air.xz, axis == 1);
+    let l = length(lean);
+    pl.lean = vec3<f32>(select(vec2<f32>(0.0), lean / max(l, 1e-6), l > 1e-4), min(1.0 / max(across, 1e-3), CARWET_SLOPE_MAX) - 1.0);
+    return pl;
+}
+
+// REMASTER rain (#770 phase 2, 09-remaster 9.47.5) [design choice]: the water on a wet car part at one pixel, worked out
+// before its material (`car_wet_pre`) so the paint's own reflection, traced or not, sees the beads and the film, and then
+// laid over the shaded colour (`car_weather`). On a dry part, or any other draw, `car_wet_none`: the normal as it is
+struct CarWet {
+    // the shading normal with the water on it: the film's ripple, bent by a bead's dome where one lies
+    n: vec3<f32>,
+    // the film's normal (the wind's ripple on the unbent normal)
+    film_n: vec3<f32>,
+    // how much of the pixel a drawn bead covers (its edge a pixel wide, faded in with its size in pixels)
+    mask: f32,
+    // the bead there: 0 on its crown .. 1 at its edge; its slope towards the sun (above 0 its sun side); its splash
+    s: f32,
+    lee: f32,
+    splash: f32,
+    // the share of the surface under beads too small to draw (`car_wet_sparkle`)
+    spark: f32,
+    // the mud's cover (0..CARDIRT_ALPHA)
+    cover: f32,
+    // a pixel's size on the car (m)
+    px_m: f32,
+    // window glass (`car_glass`)
+    glass: bool,
+}
+
+fn car_wet_none(n: vec3<f32>) -> CarWet {
+    return CarWet(n, n, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, false);
+}
+
+// REMASTER rain (#770 phase 2): the eye ray mirrored by the water's normal `w.n`; a bead's edge leaning away mirrors it
+// under the unbent face `n`, into the paint it sits on: kept just over the face (the paint's horizon), not the
+// ground the cube holds there. `reflect(-vd, n)` itself on a dry car.
+fn car_wet_reflect(w: CarWet, n: vec3<f32>, vd: vec3<f32>) -> vec3<f32> {
+    let r = reflect(-vd, w.n);
+    let dn = dot(r, n);
+    return select(r, normalize(r - n * (dn * (1.0 + CARWET_HORIZON))), dn < 0.0 && w.mask > 0.0);
+}
+
+// REMASTER rain (#770 phase 2): the wind's strength on a bead plane (0 .. 1): the air's speed along it (`pl.flow`)
+fn car_wind(pl: BeadPlane) -> f32 {
+    return smoothstep(CARWET_WIND_MIN, CARWET_WIND_MAX, length(pl.flow));
+}
+
+// REMASTER rain (#655, #770): one layer `k` of a car part's water beads in the plane `pl` (see CARWET_CELL_*): its cells are
+// `scale` x `g.car_bead.x` and it holds `share` of the beads. A cell holds one bead at most, pinned: an out-of-round blob or
+// two that ran together, which lives through one of the cell's generations (`pl.dose`) and is then replaced by another
+// somewhere else in the cell. `inv` 1 / the model's scale, `n` the unbent normal; the bead, if the pixel is in one, goes on
+// top of `wet` (#770 phase 2: its dome as a normal, not a colour), and a layer too fine to draw adds to `wet.spark`.
+// Wind (`wind`, the flow's direction `fd` in the plane): the small and medium beads shiver, the big ones stretch and thin.
+fn car_bead_layer(wet: ptr<function, CarWet>, k: i32, scale: f32, share: f32, pl: BeadPlane, inv: f32, n: vec3<f32>, wind: f32, fd: vec2<f32>) {
+    let size = max(g.car_bead.x, 1e-3) * scale;
+    // shown once a cell spans a few pixels; finer, the layer's beads sparkle (`car_wet_sparkle`)
+    let big_px = smoothstep(CARWET_PX, 2.0 * CARWET_PX, size / max((*wet).px_m, 1e-7));
+    (*wet).spark += (1.0 - big_px) * pl.amount * share * CARWET_SPARK_AREA * pl.grow * pl.grow * (1.0 - (*wet).cover);
+    let show = big_px * (1.0 - (*wet).cover);
+    if (show <= 0.0 || pl.grow <= 0.0) {
+        return;
+    }
+    let cell = pl.q / size;
+    let id = floor(cell);
+    let key = vec3<i32>(i32(id.x), i32(id.y), pl.id * 3 + k);
+    let h0 = flake_hash(key);
+    // the cell's generation and how far its bead is through its life
+    let life = h0.x + pl.dose * mix(CARWET_PACE_MIN, CARWET_PACE_MAX, h0.y);
+    let gen = floor(life);
+    let p = life - gen;
+    let gk = key + vec3<i32>(i32(gen) * 7919, i32(gen) * 3571, 31);
+    let h = flake_hash(gk);
+    if (h.x >= pl.amount * share) {
+        return;
+    }
+    let h2 = flake_hash(gk + vec3<i32>(11, 5, 101));
+    // the wind (#770 phase 2): a big bead is stretched along the flow by `stretch` and flattened as much
+    let stretch = 1.0 + select(0.0, CARWET_THIN * wind, k == 2);
+    // its shape at full size, in cells: the main blob's short radius `r0`, long by `asp`, with a second drop it reaches
+    // 1.6 radii from its centre; all of it stays inside the cell. On glass wider and flatter (CARWET_GLASS_FLAT)
+    let merged = h2.y < CARWET_MERGE;
+    let asp = (1.0 + select(CARWET_WARP, CARWET_SAG, pl.upright) * h2.x) * stretch;
+    let reach = select(asp, max(asp, 1.6), merged);
+    let flat = select(1.0, CARWET_GLASS_FLAT, (*wet).glass);
+    let r0 = min(mix(CARWET_SIZE_MIN, CARWET_SIZE_MAX, h.z) * flat, 0.5 / reach);
+    let centre = 0.5 + (vec2<f32>(h.y, h2.z) - 0.5) * (1.0 - 2.0 * r0 * reach);
+    // its age: popped in by a rain drop (a moment bigger and brighter), growing, draining away at the end
+    let splash = (1.0 - smoothstep(0.0, 2.0 * CARWET_BORN, p)) * g.car_bead.z;
+    let age = smoothstep(0.0, CARWET_BORN, p) * mix(CARWET_YOUNG, 1.0, sqrt(p)) * (1.0 - smoothstep(1.0 - CARWET_GONE, 1.0, p));
+    // (#770 phase 4) a running drop that passed over the bead's place took it along: it is back after its own share of the
+    // regrow time, growing (the state layer of `tex_carwater` at the bead's centre; a car without running drops: 1)
+    var back = 1.0;
+    if (g.car_bead.w > 0.5) {
+        let st = textureLoad(tex_carwater, car_chart_texel(car_chart_at(pl.chart, (id + centre) * size)), 2 * (i32(g.car_bead.w + 0.5) - 1), 0);
+        let wait = g.car_chart[4].z * mix(CARWET_REGROW_MIN, 1.0, fract(h0.y * 13.7 + h0.z));
+        back = select(smoothstep((1.0 - CARWET_REGROW_FADE) * wait, wait, car_stamp_age(st.r)), 1.0, car_chart_off(pl, st.a) > CARWET_CHART_TOL);
+    }
+    let r1 = r0 * age * pl.grow * (1.0 + CARWET_SPLASH * splash) * back;
+    if (r1 <= 1e-4) {
+        return;
+    }
+    // from its centre, measured on the face (the projection is shorter along the face's lean)
+    var d = cell - id - centre;
+    // the wind (#770 phase 2): a small or medium bead shivers along the flow, as far as its cell has room
+    if (k < 2 && wind > 0.0) {
+        let room = max(min(min(centre.x, 1.0 - centre.x), min(centre.y, 1.0 - centre.y)) - r1 * reach, 0.0);
+        d = d - fd * (min(CARWET_SHIVER * r1, room) * wind * sin(6.2831853 * (g.water_t.x * CARWET_SHIVER_HZ * mix(0.7, 1.3, h2.x) + h0.z)));
+    }
+    d = d + pl.lean.xy * (dot(d, pl.lean.xy) * pl.lean.z);
+    let ang = fract(h0.z + 3.0 * h.y) * 3.14159265;
+    var ax = select(vec2<f32>(cos(ang), sin(ang)), vec2<f32>(0.0, 1.0), pl.upright);
+    if (k == 2 && wind > 0.0) {
+        // (a stretched bead lies along the flow; `ax` and the flow are unit, `select` keeps their sign together)
+        let along = select(fd, -fd, dot(fd, ax) < 0.0);
+        ax = normalize(mix(ax, along, wind) + vec2<f32>(1e-5, 0.0));
+    }
+    let ay = vec2<f32>(-ax.y, ax.x);
+    let loc = vec2<f32>(dot(d, ax), dot(d, ay));
+    // the main blob: an ellipse; a sagging one is narrower towards its top
+    let wide = select(1.0, 1.0 - CARWET_DROOP * clamp(loc.x / (r1 * asp), -1.0, 1.0), pl.upright);
+    let pe = loc / vec2<f32>(r1 * asp, r1 * wide);
+    let s1 = length(pe);
+    var sdf = (s1 - 1.0) * r1;
+    var grad = ax * (pe.x / asp) + ay * (pe.y / wide);
+    var rr = r1;
+    if (merged) {
+        // the drop that ran into it: a smooth union
+        let dir = normalize(ax * (2.0 * h2.z - 1.0) + ay * select(-0.7, 0.7, h2.y * 2.0 > CARWET_MERGE));
+        let r2 = r1 * mix(0.5, 0.75, fract(h2.y * 37.0));
+        let d2 = d - dir * (0.75 * r1);
+        let l2 = length(d2);
+        let sdf2 = l2 - r2;
+        let kk = 0.6 * r2;
+        let hh = clamp(0.5 + 0.5 * (sdf2 - sdf) / kk, 0.0, 1.0);
+        sdf = mix(sdf2, sdf, hh) - kk * hh * (1.0 - hh);
+        grad = mix(d2 / max(l2, 1e-5), grad / max(length(grad), 1e-5), hh);
+        rr = mix(r2, r1, hh);
+    }
+    if (sdf >= 0.0) {
+        return;
+    }
+    // a dome: the normal tilts outwards towards the bead's edge (`s` 0 on the crown, 1 at the edge), less on glass and
+    // on a bead the wind has stretched
+    let s = clamp(1.0 + sdf / rr, 0.0, 1.0);
+    let gd = grad / max(length(grad), 1e-5);
+    let t = (pl.ax_u * gd.x + pl.ax_v * gd.y) * inv;
+    let st = s / (flat * stretch);
+    let nb = normalize(n * sqrt(max(1.0 - st * st, 0.05)) + t * st);
+    // the edge takes a pixel; on top of what the layers below left
+    let w = show * clamp(-sdf * size / max((*wet).px_m, 1e-7), 0.0, 1.0);
+    (*wet).n = normalize(mix((*wet).n, nb, w));
+    (*wet).s = mix((*wet).s, s, w);
+    (*wet).lee = mix((*wet).lee, dot(t, g.sun_dir.xyz) * s, w);
+    (*wet).splash = mix((*wet).splash, splash, w);
+    (*wet).mask = w + (*wet).mask * (1.0 - w);
+}
+
+// REMASTER rain (#770 phase 4): a dome of the running drops' water on top of `wet`, in the plane `pl`: `gd` the way out of
+// it at the pixel (unit, in the plane), `s` 0 on its crown .. 1 at its edge, `edge` how far the pixel is inside (m), `flat`
+// how much flatter than a still bead it is, `gain` its coverage. As the still beads' (`car_bead_layer`).
+fn car_dome(wet: ptr<function, CarWet>, pl: BeadPlane, inv: f32, n: vec3<f32>, gd: vec2<f32>, s: f32, edge: f32, flat: f32, gain: f32) {
+    let t = (pl.ax_u * gd.x + pl.ax_v * gd.y) * inv;
+    let st = s / (select(1.0, CARWET_GLASS_FLAT, (*wet).glass) * flat);
+    let nb = normalize(n * sqrt(max(1.0 - st * st, 0.05)) + t * st);
+    let w = gain * clamp(edge / max((*wet).px_m, 1e-7), 0.0, 1.0) * (1.0 - (*wet).cover);
+    (*wet).n = normalize(mix((*wet).n, nb, w));
+    (*wet).s = mix((*wet).s, s, w);
+    (*wet).lee = mix((*wet).lee, dot(t, g.sun_dir.xyz) * s, w);
+    (*wet).splash = (*wet).splash * (1.0 - w);
+    (*wet).mask = w + (*wet).mask * (1.0 - w);
+}
+
+// REMASTER rain (#770 phase 4): the point a running drop passed in state texel `t` of car slot `slot`, as `car_runners` draws
+// what it left there: `d` from the point to the pixel at `tf` (m, measured on the face of `pl`), the radius of the bead
+// there and of the wet streak through it (both 0: nothing, or dried up), the seconds since the drop passed
+struct TrailPoint {
+    d: vec2<f32>,
+    bead: f32,
+    streak: f32,
+    age: f32,
+}
+
+fn car_trail_point(pl: BeadPlane, slot: i32, t: vec2<i32>, tf: vec2<f32>, tex_m: f32, reach: f32) -> TrailPoint {
+    let v = textureLoad(tex_carwater, car_chart_texel(vec2<f32>(t)), 2 * slot, 0);
+    let life = max(g.car_chart[4].w, 0.05);
+    let age = car_stamp_age(v.r);
+    if (v.b <= 0.0 || age >= life) {
+        return TrailPoint(vec2<f32>(0.0), 0.0, 0.0, 1e3);
+    }
+    let a = age / life;
+    let by = u32(v.g * 255.0 + 0.5);
+    var d = (tf - (vec2<f32>(t) + (vec2<f32>(f32(by >> 4u), f32(by & 15u)) + 0.5) / 16.0)) * tex_m;
+    d = d + pl.lean.xy * (dot(d, pl.lean.xy) * pl.lean.z);
+    let h = flake_hash(vec3<i32>(t.x, t.y, 977 + pl.id));
+    let end = mix(CARWET_TRAIL_FIRST, 1.0, h.x);
+    let r = min(v.b * CARWET_HEAD_R * CARWET_RUN_SIZE, reach) * (1.0 - smoothstep(0.7 * end, end, a));
+    let broke = smoothstep(0.5 * CARWET_TRAIL_BREAK, CARWET_TRAIL_BREAK, a);
+    return TrailPoint(d, r * mix(CARWET_TRAIL_WET, CARWET_TRAIL_SIZE * mix(0.6, 1.0, h.y), broke), r * CARWET_TRAIL_WET * (1.0 - broke), age);
+}
+
+// REMASTER rain (#770 phase 4, 09-remaster 9.47.5) [design choice]: the running drops of a car near the camera, on top of
+// its still beads (`wet`): the drops carwater.rs simulates, read from the car's two layers of `tex_carwater` in the 3 x 3
+// texels round the pixel of the plane `pl` (the one its normal follows most; near an edge carwater.rs puts a drop into
+// both charts).
+// First what the drops left (the state layer): every texel a drop passed holds the point it passed at. Points next to
+// each other that were passed within CARWET_TRAIL_LINK seconds are one drop's way: a wet streak joins them, which thins
+// and breaks (CARWET_TRAIL_BREAK), leaving a bead at each point; the beads dry one by one. Of all that the pixel is in,
+// the one it is deepest in is drawn.
+// Then the drops themselves (the head layer): round ahead of the centre, behind it a tail as long as the drop is fast.
+// Nothing is drawn thinner than CARWET_STREAK_PX pixels (it covers less instead).
+fn car_runners(wet: ptr<function, CarWet>, pl: BeadPlane, inv: f32, n: vec3<f32>) {
+    let slot = i32(g.car_bead.w + 0.5) - 1;
+    let tex_m = 1.0 / max(g.car_chart[0].w, 1.0);
+    let px = max((*wet).px_m, 1e-7);
+    let show = smoothstep(CARWET_RUN_LOD, 2.0 * CARWET_RUN_LOD, tex_m / px);
+    if (slot < 0 || show <= 0.0) {
+        return;
+    }
+    let tf = car_chart_at(pl.chart, pl.q);
+    let ti = car_chart_texel(tf);
+    // (a part under or over the surface the chart holds, a mirror's stalk, the boot under a wing: none; and nothing more
+    // to read where no drop or stamp is within a texel, the state alpha's lowest bit)
+    let here = textureLoad(tex_carwater, ti, 2 * slot, 0).a;
+    if (car_chart_off(pl, here) > CARWET_CHART_TOL || (u32(here * 255.0 + 0.5) & 1u) == 0u) {
+        return;
+    }
+    // (a drop reaches one texel at most from its centre) and the thinnest thing drawn
+    let reach = 0.95 * tex_m;
+    let thin = 0.5 * CARWET_STREAK_PX * px;
+    // the deepest of the beads and streaks: x how far out of it (0 centre .. 1 edge), y its radius there, z its radius as drawn
+    // (no arrays here: the points are read again for their streaks; indexed arrays slow the whole scene shader down)
+    var best = vec3<f32>(1.0, 0.0, 0.0);
+    var best_g = vec2<f32>(0.0);
+    for (var k = 0; k < 9; k++) {
+        let a = car_trail_point(pl, slot, ti + vec2<i32>(k % 3 - 1, k / 3 - 1), tf, tex_m, reach);
+        if (a.bead <= 0.0) {
+            continue;
+        }
+        let la = length(a.d);
+        let ra = max(a.bead, thin);
+        if (la < ra * best.x) {
+            best = vec3<f32>(la / ra, a.bead, ra);
+            best_g = a.d / max(la, 1e-9);
+        }
+        if (a.streak <= 0.0) {
+            continue;
+        }
+        // its streaks to the points after it: right, below left, below, below right
+        for (var q = 0; q < 4; q++) {
+            let x = k % 3 + select(q - 2, 1, q == 0);
+            let y = k / 3 + select(1, 0, q == 0);
+            if (x < 0 || x > 2 || y > 2) {
+                continue;
+            }
+            let b = car_trail_point(pl, slot, ti + vec2<i32>(x - 1, y - 1), tf, tex_m, reach);
+            if (b.streak <= 0.0 || abs(a.age - b.age) > CARWET_TRAIL_LINK) {
+                continue;
+            }
+            // (the pixel is at the origin: the points are at -a.d and -b.d)
+            let ab = a.d - b.d;
+            let t = clamp(dot(a.d, ab) / max(dot(ab, ab), 1e-12), 0.0, 1.0);
+            let c = a.d - ab * t;
+            let lc = length(c);
+            let r = mix(a.streak, b.streak, t);
+            let rc = max(r, thin);
+            if (lc < rc * best.x) {
+                best = vec3<f32>(lc / rc, r, rc);
+                best_g = c / max(lc, 1e-9);
+            }
+        }
+    }
+    if (best.x < 1.0) {
+        car_dome(wet, pl, inv, n, best_g, best.x, (1.0 - best.x) * best.z, 1.0 + CARWET_RUN_FLAT, show * best.y / best.z);
+    }
+    // the drops
+    for (var k = 0; k < 9; k++) {
+        let t = ti + vec2<i32>(k % 3 - 1, k / 3 - 1);
+        let v = textureLoad(tex_carwater, car_chart_texel(vec2<f32>(t)), 2 * slot + 1, 0);
+        if (v.b <= 0.0) {
+            continue;
+        }
+        let bx = u32(v.r * 255.0 + 0.5);
+        let by = u32(v.g * 255.0 + 0.5);
+        let r = min(v.b * CARWET_HEAD_R * CARWET_RUN_SIZE, reach);
+        let rr = max(r, thin);
+        var d = (tf - (vec2<f32>(t) + (vec2<f32>(f32(bx >> 2u), f32(by >> 2u)) + 0.5) / 64.0)) * tex_m;
+        d = d + pl.lean.xy * (dot(d, pl.lean.xy) * pl.lean.z);
+        let ang = (v.a * 255.0 + 0.5) / 256.0 * 6.2831853;
+        var dir = vec2<f32>(cos(ang), sin(ang));
+        dir = normalize(dir + pl.lean.xy * (dot(dir, pl.lean.xy) * pl.lean.z));
+        let tail = min(f32(((bx & 3u) << 2u) | (by & 3u)) / 15.0, max(reach / rr - 1.0, 0.0) / CARWET_RUN_STRETCH);
+        // round ahead of its centre; behind it longer by the tail and narrower towards its end
+        let perp = vec2<f32>(-dir.y, dir.x);
+        let along = dot(d, dir);
+        let len = rr * select(1.0 + CARWET_RUN_STRETCH * tail, 1.0, along > 0.0);
+        let u = along / len;
+        let wide = rr * (1.0 - CARWET_RUN_TAPER * tail * clamp(-u, 0.0, 1.0));
+        let pe = vec2<f32>(u, dot(d, perp) / wide);
+        let s = length(pe);
+        if (s >= 1.0) {
+            continue;
+        }
+        let grad = dir * (pe.x / len) + perp * (pe.y / wide);
+        car_dome(wet, pl, inv, n, grad / max(length(grad), 1e-9), s, (1.0 - s) * min(len, wide), 1.0 + CARWET_RUN_FLAT * tail, show * r / rr);
+    }
+}
+
+// REMASTER rain: a car part's mud cover (0..CARDIRT_ALPHA) at `lp` (`car_space`): where the wheels throw it (body), or the
+// rim towards the tyre (wheel; car_space is the wheel's own, it turns)
+fn car_mud_cover(lp: vec3<f32>) -> f32 {
+    let dirt = g.car_fx.y;
+    if (dirt <= 0.0) {
+        return 0.0;
+    }
+    let radius = max(g.car_fx.w, 0.1);
+    var mask = 0.0;
+    if (g.car_fx.z < 1.5) {
+        let hub_y = g.car_frame.w;
+        let low = 1.0 - smoothstep(hub_y + CARDIRT_HIGH - CARDIRT_FADE, hub_y + CARDIRT_HIGH, lp.y);
+        let df = length(vec2<f32>(lp.y - hub_y, lp.z - g.car_frame.y));
+        let dr = length(vec2<f32>(lp.y - hub_y, lp.z - g.car_frame.z));
+        let arch = CARDIRT_ARCH * (1.0 - smoothstep(radius * CARDIRT_ARCH_IN, radius * CARDIRT_ARCH_OUT, min(df, dr)));
+        let rear = CARDIRT_REAR * smoothstep(g.car_frame.z, g.car_frame.z + 0.5, lp.z) * (1.0 - smoothstep(hub_y + CARDIRT_REAR_HIGH - CARDIRT_FADE, hub_y + CARDIRT_REAR_HIGH, lp.y));
+        // forward is -z: less ahead of the front axle
+        let front = mix(CARDIRT_FRONT, 1.0, smoothstep(g.car_frame.y - 0.4, g.car_frame.y, lp.z));
+        mask = max(max(low, arch), rear) * front;
+    } else {
+        mask = CARDIRT_RIM * mix(CARDIRT_HUB, 1.0, smoothstep(0.2 * radius, 0.8 * radius, length(lp.yz)));
+    }
+    let noise = mix(grime_noise(lp / CARDIRT_COARSE), grime_noise(lp / CARDIRT_FINE + 17.0), CARDIRT_FINE_SHARE);
+    // the mask's lower part fills first, its edge breaks into specks; more mud reaches higher
+    return CARDIRT_ALPHA * smoothstep(0.0, CARDIRT_EDGE, mask * dirt * CARDIRT_GAIN - 1.0 + CARDIRT_SPAN * noise);
+}
+
+// REMASTER rain (#770 phase 2): the water on a wet car part (`CarWet`) for the unbent normal `n`, before its material.
+// `glass` its window glass (`car_glass`). Only maths, hashes and `textureLoad` (it runs in non-uniform control flow)
+fn car_wet_pre(n: vec3<f32>, wpos: vec3<f32>, dp_x: vec3<f32>, dp_y: vec3<f32>, glass: bool) -> CarWet {
+    var w = car_wet_none(n);
+    let lp = car_space(wpos);
+    w.cover = car_mud_cover(lp);
+    let wet = g.car_fx.x;
+    if (g.car_fx.z > 1.5 || wet <= 0.0) {
+        return w;
+    }
+    w.glass = glass;
+    // the beads (#770): pinned, in the plane across the car axis the face looks along most (`first`), and near a seam in
+    // the next one's too (`second`), each shrinking towards where the other takes over
+    let m0 = g.model[0].xyz;
+    let inv = inverseSqrt(max(dot(m0, m0), 1e-12));
+    let ln = normalize(vec3<f32>(dot(m0, n), dot(g.model[1].xyz, n), dot(g.model[2].xyz, n)));
+    let a = abs(ln);
+    var first = 1;
+    var second = select(2, 0, a.x >= a.z);
+    var next = max(a.x, a.z) / max(a.y, 1e-4);
+    if (a.x > a.y && a.x >= a.z) {
+        first = 0;
+        second = select(2, 1, a.y >= a.z);
+        next = max(a.y, a.z) / a.x;
+    } else if (a.z > a.y && a.z > a.x) {
+        first = 2;
+        second = select(0, 1, a.y >= a.x);
+        next = max(a.x, a.y) / a.z;
+    }
+    let seam = smoothstep(1.0 - CARWET_BLEND, 1.0, next);
+    // a pixel's size on the car (m), the beads' amount, and none under the car
+    w.px_m = max(length(dp_x), length(dp_y)) * inv;
+    let amount = g.car_bead.y * wet;
+    let under = smoothstep(-0.7, -0.3, ln.y);
+    // the film's ripple in the wind (#770 phase 2): crests across the flow of the face's main plane, drifting with it,
+    // their fronts broken by a slow noise across; a slope along the flow
+    let pf = car_bead_plane(first, lp, ln, amount, 1.0);
+    let wind_f = car_wind(pf);
+    // each wave fades out when it spans fewer pixels than CARWET_FILM_PX (twice that: in full), so the ripple never aliases
+    // into moire (the second wave is 2.3 times finer)
+    let px_inv = 1.0 / max(w.px_m, 1e-7);
+    let film_f1 = smoothstep(CARWET_FILM_PX, 2.0 * CARWET_FILM_PX, CARWET_FILM_WAVE * px_inv);
+    let film_f2 = smoothstep(CARWET_FILM_PX, 2.0 * CARWET_FILM_PX, CARWET_FILM_WAVE / 2.3 * px_inv);
+    if (wind_f > 0.0 && film_f1 > 0.0) {
+        let fd = pf.flow / max(length(pf.flow), 1e-4);
+        let along = dot(pf.q, fd);
+        let across = dot(pf.q, vec2<f32>(-fd.y, fd.x));
+        let ph = 6.2831853 * ((along - g.water_t.x * CARWET_FILM_DRIFT * length(pf.flow)) / CARWET_FILM_WAVE) + 6.0 * grime_noise(vec3<f32>(across / (4.0 * CARWET_FILM_WAVE), along / (8.0 * CARWET_FILM_WAVE), 3.0));
+        let slope = film_f1 * sin(ph) + 0.5 * film_f2 * sin(2.3 * ph + 1.7);
+        let t = (pf.ax_u * fd.x + pf.ax_v * fd.y) * inv;
+        w.film_n = normalize(n + t * (CARWET_FILM_RIPPLE * wind_f * slope));
+        w.n = w.film_n;
+    }
+    for (var j = 0; j < 2; j++) {
+        let grow = under * select(mix(1.0, CARWET_SEAM, seam), CARWET_SEAM * seam, j == 0);
+        if (grow <= 0.0) {
+            continue;
+        }
+        let pl = car_bead_plane(select(first, second, j == 0), lp, ln, amount, grow);
+        let wind = car_wind(pl);
+        let fd = pl.flow / max(length(pl.flow), 1e-4);
+        // three layers, small to big (the big beads lie over the small)
+        car_bead_layer(&w, 0, CARWET_CELL_SMALL, CARWET_SHARE_SMALL, pl, inv, n, wind, fd);
+        car_bead_layer(&w, 1, CARWET_CELL_MEDIUM, CARWET_SHARE_MEDIUM, pl, inv, n, wind, fd);
+        car_bead_layer(&w, 2, CARWET_CELL_BIG, CARWET_SHARE_BIG, pl, inv, n, wind, fd);
+    }
+    // (#770 phase 4) the running drops of a car near the camera lie over the still beads
+    if (CAR_RUNNERS && CARWET_RUN_ON > 0.5 && g.car_bead.w > 0.5 && under > 0.0) {
+        car_runners(&w, pf, inv, n);
+    }
+    return w;
+}
+
+// REMASTER rain (#770 phase 2): the glints of the beads too small to draw (`w.spark`, the surface share under them), kept
+// to the energy the drawn beads would give: car-space cells of CARWET_SPARK_PX pixels or more (never finer: no shimmer;
+// two sizes blended as `paint_flake`), each holding a bead with the chance `w.spark`, which takes one normal of a
+// dome's (uniform over its disc) and mirrors the surroundings, the sky overhead and the sun with it as a drawn bead does
+fn car_wet_sparkle(w: CarWet, lp: vec3<f32>, n: vec3<f32>, vd: vec3<f32>, e: vec3<f32>, sky: vec3<f32>, vis: f32) -> vec3<f32> {
+    let base = max(g.car_bead.x, 1e-3) * CARWET_CELL_SMALL;
+    let lod = max(log2(w.px_m * CARWET_SPARK_PX / base), 0.0);
+    let l0 = floor(lod);
+    let size = base * exp2(l0);
+    let tu = normalize(cross(n, select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.y) > 0.9)));
+    let tv = cross(n, tu);
+    let hs = normalize(vec3<f32>(0.0, 1.0, 0.0) + vd);
+    let hv = normalize(g.sun_dir.xyz + vd);
+    let sun = g.sun.w * vis;
+    var out = vec3<f32>(0.0);
+    for (var k = 0; k < 2; k++) {
+        let sz = size * select(1.0, 2.0, k == 1);
+        let h = flake_hash(vec3<i32>(floor(lp / sz)) + vec3<i32>(17, 29, 43));
+        if (h.x < w.spark) {
+            let s = sqrt(fract(h.y * 7.31)) * 0.95;
+            let ang = 6.2831853 * h.z;
+            let nf = normalize(n * sqrt(1.0 - s * s) + (tu * cos(ang) + tv * sin(ang)) * s);
+            var c = CARWET_ENV * mix(CARWET_ENV_CROWN, 1.0, (1.0 - abs(dot(nf, vd))) * (1.0 - abs(dot(nf, vd)))) * car_env(reflect(-vd, nf), e);
+            c += (pow(max(dot(nf, hs), 0.0), CARWET_SKY_SHINE) * CARWET_SKY) * sky;
+            c += (pow(max(dot(nf, hv), 0.0), CARWET_SHINE) * CARWET_GLINT * sun) * g.sun.rgb;
+            out += c * select(1.0 - (lod - l0), lod - l0, k == 1);
+        }
+    }
+    return out * CARWET_SPARK_GAIN;
+}
+
+// REMASTER rain: a car part's shaded colour `c0` (gamma) with its mud, its water film and its water beads (`w`, from
+// `car_wet_pre`). `bent`: the material already mirrored the surroundings along `w.n` (the paint finishes, polished metal,
+// #770 phase 2), so a bead adds only its lens, the sky's window, the sun's glint and a splash's flash; otherwise it mirrors
+// them itself. `n` the unbent normal, `light` the diffuse light (ambient, sun, dynamic lights), `e` the sphere-mapped env
+// layer, `vis` the sun's visibility.
+fn car_weather(c0: vec3<f32>, w: CarWet, bent: bool, n: vec3<f32>, vd: vec3<f32>, wpos: vec3<f32>, light: vec3<f32>, e: vec3<f32>, vis: f32) -> vec3<f32> {
     var c = c0;
     let wet = g.car_fx.x;
-    let dirt = g.car_fx.y;
     let body = g.car_fx.z < 1.5;
-    let radius = max(g.car_fx.w, 0.1);
-    let lp = car_space(wpos);
     let ndv = clamp(dot(n, vd), 0.0, 1.0);
     let fr = CARWET_F0 + (1.0 - CARWET_F0) * pow(1.0 - ndv, 5.0);
-    // mud: where the wheels throw it (body), or the rim towards the tyre (wheel; car_space is the wheel's own, it turns)
-    var cover = 0.0;
-    if (dirt > 0.0) {
-        var mask = 0.0;
-        if (body) {
-            let hub_y = g.car_frame.w;
-            let low = 1.0 - smoothstep(hub_y + CARDIRT_HIGH - CARDIRT_FADE, hub_y + CARDIRT_HIGH, lp.y);
-            let df = length(vec2<f32>(lp.y - hub_y, lp.z - g.car_frame.y));
-            let dr = length(vec2<f32>(lp.y - hub_y, lp.z - g.car_frame.z));
-            let arch = CARDIRT_ARCH * (1.0 - smoothstep(radius * CARDIRT_ARCH_IN, radius * CARDIRT_ARCH_OUT, min(df, dr)));
-            let rear = CARDIRT_REAR * smoothstep(g.car_frame.z, g.car_frame.z + 0.5, lp.z) * (1.0 - smoothstep(hub_y + CARDIRT_REAR_HIGH - CARDIRT_FADE, hub_y + CARDIRT_REAR_HIGH, lp.y));
-            // forward is -z: less ahead of the front axle
-            let front = mix(CARDIRT_FRONT, 1.0, smoothstep(g.car_frame.y - 0.4, g.car_frame.y, lp.z));
-            mask = max(max(low, arch), rear) * front;
-        } else {
-            mask = CARDIRT_RIM * mix(CARDIRT_HUB, 1.0, smoothstep(0.2 * radius, 0.8 * radius, length(lp.yz)));
-        }
-        let noise = mix(grime_noise(lp / CARDIRT_COARSE), grime_noise(lp / CARDIRT_FINE + 17.0), CARDIRT_FINE_SHARE);
-        // the mask's lower part fills first, its edge breaks into specks; more mud reaches higher
-        cover = CARDIRT_ALPHA * smoothstep(0.0, CARDIRT_EDGE, mask * dirt * CARDIRT_GAIN - 1.0 + CARDIRT_SPAN * noise);
+    let cover = w.cover;
+    if (cover > 0.0) {
         let mud = CARDIRT_COL * mix(1.0, CARDIRT_WET, wet) * light + wet * CARDIRT_SHEEN * fr * car_env(reflect(-vd, n), e);
         c = mix(c, cap(mud), cover);
     }
     if (!body || wet <= 0.0) {
         return c;
     }
-    // the water film: a little more mirror over the paint, none on the mud
-    c = c + wet * CARWET_COAT * fr * car_env(reflect(-vd, n), e) * (1.0 - cover);
-    // the beads: the car-space normal picks the cells' plane (top: round, sides: tall streaks, which run back along the car;
-    // the nose and the tail keep their beads still)
-    let sx = dot(g.model[0].xyz, g.model[0].xyz);
-    let ln = normalize(vec3<f32>(dot(g.model[0].xyz, n), dot(g.model[1].xyz, n), dot(g.model[2].xyz, n)));
-    var q = lp.xz;
-    var plane = 0;
-    var ax_u = g.model[0].xyz;
-    var ax_v = g.model[2].xyz;
-    if (ln.y <= CARWET_TOP) {
-        let side_x = abs(ln.x) > abs(ln.z);
-        q = select(vec2<f32>(lp.x, lp.y / CARWET_STREAK), vec2<f32>(lp.z, lp.y / CARWET_STREAK), side_x);
-        plane = select(1, 2, side_x);
-        ax_u = select(g.model[0].xyz, g.model[2].xyz, side_x);
-        ax_v = g.model[1].xyz / CARWET_STREAK;
+    // the water film: a little more mirror over the paint, none on the mud (rippled by the wind, `w.film_n`)
+    let ndv_f = clamp(dot(w.film_n, vd), 0.0, 1.0);
+    let fr_f = CARWET_F0 + (1.0 - CARWET_F0) * pow(1.0 - ndv_f, 5.0);
+    c = c + wet * CARWET_COAT * fr_f * car_env(reflect(-vd, w.film_n), e) * (1.0 - cover);
+    let sky = car_env(vec3<f32>(0.0, 1.0, 0.0), e);
+    if (w.mask > 0.0) {
+        let nb = w.n;
+        let s = w.s;
+        let sun = g.sun.w * vis;
+        // the lens: the paint under it, darker at the contact edge (less on glass) and on the sun's side, the gathered
+        // light on the far side
+        let rim = CARWET_RIM * select(1.0, CARWET_GLASS_RIM, w.glass);
+        var bead = c * (1.0 - rim * smoothstep(0.55, 1.0, s)) * (1.0 - CARWET_SHADE * sun * max(w.lee, 0.0));
+        bead += c * (CARWET_CAUSTIC * sun * smoothstep(0.2, 0.8, -w.lee));
+        // the surroundings in its skin, most at the edge, and more for a moment when the rain has just made it (with
+        // `bent` the material mirrored them already: only the flash)
+        let fres = 1.0 - clamp(dot(nb, vd), 0.0, 1.0);
+        let skin = select(CARWET_ENV * mix(CARWET_ENV_CROWN, 1.0, fres * fres) * (1.0 + CARWET_FLASH * w.splash), CARWET_ENV * CARWET_FLASH * w.splash, bent);
+        if (skin > 0.0) {
+            bead += skin * car_env(car_wet_reflect(w, n, vd), e);
+        }
+        let hs = normalize(vec3<f32>(0.0, 1.0, 0.0) + vd);
+        bead += (pow(max(dot(nb, hs), 0.0), CARWET_SKY_SHINE) * CARWET_SKY) * sky;
+        let hv = normalize(g.sun_dir.xyz + vd);
+        bead += (pow(max(dot(nb, hv), 0.0), CARWET_SHINE) * CARWET_GLINT * sun) * g.sun.rgb;
+        c = mix(c, bead, w.mask);
     }
-    let inv = inverseSqrt(max(sx, 1e-12));
-    // three layers, small to big (the big beads are drawn last, over the small)
-    c = car_bead_layer(c, 0, CARWET_CELL_SMALL, CARWET_SHARE_SMALL, CARWET_RUN_SMALL, q, plane, ax_u, ax_v, inv, n, vd, dp_x, dp_y, e, vis, wet, cover);
-    c = car_bead_layer(c, 1, CARWET_CELL_MEDIUM, CARWET_SHARE_MEDIUM, CARWET_RUN_MEDIUM, q, plane, ax_u, ax_v, inv, n, vd, dp_x, dp_y, e, vis, wet, cover);
-    c = car_bead_layer(c, 2, CARWET_CELL_BIG, CARWET_SHARE_BIG, CARWET_RUN_BIG, q, plane, ax_u, ax_v, inv, n, vd, dp_x, dp_y, e, vis, wet, cover);
+    if (w.spark > 0.0) {
+        c = c + car_wet_sparkle(w, car_space(wpos), n, vd, e, sky, vis) * (1.0 - w.mask);
+    }
     return c;
 }
 
@@ -3425,6 +4174,22 @@ fn fs_remaster_shade(i: VsOut) -> ShadeOut {
 // the water, ambient occlusion, the fog volume, the blurs) takes the pane as the surface. No colour.
 @fragment
 fn fs_glass_depth(i: VsOut) {
+    let c = cut_texel(i);
+    if (!glass_hole(i.env, c.pane_w) || (i.layer >= 0.0 && c.a < 0.5)) {
+        discard;
+    }
+}
+
+// What the depth-only stages (`fs_glass_depth`, `fs_sun_pre`) cut a fragment by, derived as `remaster` does: the colour
+// key's alpha (the pack's colour where there is one), the pane weight of the pack roughness under the same mapping
+// (`glass_hole`), and the face normal from the screen derivatives turned to the eye. Call in uniform control flow.
+struct CutTexel {
+    a: f32,
+    pane_w: f32,
+    face_n: vec3<f32>,
+}
+
+fn cut_texel(i: VsOut) -> CutTexel {
     let vd = normalize(g.cam_pos.xyz - i.wpos);
     let dp = surf_dp(i);
     let dp_x = dp.x;
@@ -3437,22 +4202,79 @@ fn fs_glass_depth(i: VsOut) {
     let duv_x = dpdx(uv);
     let duv_y = dpdy(uv);
     let clamps = layer_clamps(i.layer) && !(flag(4096u) && wscale.x > 0.0);
-    let cl = max(i32(i.layer + 0.5), 0);
-    var t = select(textureSampleGrad(tex, samp_hq, uv, cl, duv_x, duv_y), textureSampleGrad(tex, samp_hq_clamp, uv, cl, duv_x, duv_y), clamps);
+    // (#804) only the samples it uses, each through one sampler: the colour key's alpha where the layer can cut (textured,
+    // not `layer_solid`: there it is 1), from the pack's colour where it has one, else the layer's; the pane's roughness
+    // only where `glass_hole` can take it (a `select` of the wrapping and the clamped sample took both, and the layer's
+    // colour was taken under the pack's too). Explicit gradients, so the branches change no texel.
+    let pack = select(vec2<i32>(-1), pack_ids(i.layer), flag(4096u));
+    var t = vec4<f32>(1.0);
     var pane_w = 0.0;
-    if (flag(4096u)) {
-        let pack = pack_ids(i.layer);
+    if (i.layer >= 0.0 && !layer_solid(i.layer)) {
         if (pack.x >= 0) {
-            t = select(textureSampleGrad(tex_hi, samp_hq, uv, pack.x, duv_x, duv_y), textureSampleGrad(tex_hi, samp_hq_clamp, uv, pack.x, duv_x, duv_y), clamps);
-        }
-        if (pack.y >= 0 && dot(i.wnormal, i.wnormal) > 1e-6) {
-            let pr = select(textureSampleGrad(tex_hi, samp_hq, uv, pack.y, duv_x, duv_y), textureSampleGrad(tex_hi, samp_hq_clamp, uv, pack.y, duv_x, duv_y), clamps);
-            pane_w = glass_pane_w(pr.a);
+            t = cut_sample(tex_hi, uv, pack.x, duv_x, duv_y, clamps);
+        } else {
+            t = cut_sample(tex, uv, max(i32(i.layer + 0.5), 0), duv_x, duv_y, clamps);
         }
     }
-    if (!glass_hole(i.env, pane_w) || (i.layer >= 0.0 && t.a < 0.5)) {
+    if (pack.y >= 0 && dot(i.wnormal, i.wnormal) > 1e-6 && glass_hole_env(i.env)) {
+        pane_w = glass_pane_w(cut_sample(tex_hi, uv, pack.y, duv_x, duv_y, clamps).a);
+    }
+    return CutTexel(t.a, pane_w, face_n);
+}
+
+// (#804, #806) the texel of layer `l` of `t`, through the clamped sampler where `clamps` says so, else the wrapping one:
+// one sample taken, where a `select` of the two takes both. Explicit gradients (`cut_sample`) or level (`level_sample`),
+// so the branch changes no texel. Used by `cut_texel`, `glass_pane`, `rt_texel` and the glass glare's roughness.
+fn cut_sample(t: texture_2d_array<f32>, uv: vec2<f32>, l: i32, dx: vec2<f32>, dy: vec2<f32>, clamps: bool) -> vec4<f32> {
+    if (clamps) {
+        return textureSampleGrad(t, samp_hq_clamp, uv, l, dx, dy);
+    }
+    return textureSampleGrad(t, samp_hq, uv, l, dx, dy);
+}
+
+fn level_sample(t: texture_2d_array<f32>, uv: vec2<f32>, l: i32, lod: f32, clamps: bool) -> vec4<f32> {
+    if (clamps) {
+        return textureSampleLevel(t, samp_hq_clamp, uv, l, lod);
+    }
+    return textureSampleLevel(t, samp_hq, uv, l, lod);
+}
+
+// A unit vector in two numbers (octahedral) and back: the sun mask's face normal (#761)
+fn oct_encode(n: vec3<f32>) -> vec2<f32> {
+    let p = n.xy / (abs(n.x) + abs(n.y) + abs(n.z));
+    let s = select(vec2<f32>(-1.0), vec2<f32>(1.0), p >= vec2<f32>(0.0));
+    return select((1.0 - abs(p.yx)) * s, p, n.z >= 0.0);
+}
+
+fn oct_decode(e: vec2<f32>) -> vec3<f32> {
+    var n = vec3<f32>(e, 1.0 - abs(e.x) - abs(e.y));
+    let s = select(vec2<f32>(-1.0), vec2<f32>(1.0), n.xy >= vec2<f32>(0.0));
+    n = vec3<f32>(select(n.xy, (1.0 - abs(n.yx)) * s, n.z < 0.0), n.z);
+    return normalize(n);
+}
+
+// REMASTER soft ray-traced sun shadows without TAA (#761 phase 1, render.rs `Pass::SunPre`, 09-remaster 9.53.11) [design
+// choice]: the sun mask's prepass. The main view's opaque meshes, single sample at the render size, through the main
+// pass's vertex stages and its cut-outs (the colour key, the see-through panes' holes, the car fade); the cliff material
+// is solid as in `remaster`. Writes the distance from the eye, the receiver class (0 world, 1 scenery, 2 a car part: the
+// tests `remaster` makes for `rt_sun_vis`'s masks) and the face normal (`oct_encode`); 0 where nothing is drawn (sky).
+// The main pass finds its own texel in it by distance and normal (rt.wgsl `sun_mask_find`).
+@fragment
+fn fs_sun_pre(i: VsOut) -> @location(0) vec4<f32> {
+    let c = cut_texel(i);
+    let cliff = i.env > CLIFF_ENV - 0.5 && i.env < CLIFF_ENV + 1.5;
+    if (!cliff && ((i.layer >= 0.0 && c.a < 0.5) || glass_hole(i.env, c.pane_w))) {
         discard;
     }
+    if (fade_cut(i.clip.xy)) {
+        discard;
+    }
+    let lit = g.ambient.w > 0.5 && dot(i.wnormal, i.wnormal) > 1e-6;
+    // (#800 phase 3) a car part's class 2 carries its car's slot + 1 over 256 (`g.car_dose[1].y`, at most 64 cars: under
+    // 2.25), for the glare pass to skip the car's own windows (glare.wgsl `gl_rx_car`); every reader of the class tests
+    // only < 0.5, > 1.5 or a difference over 0.5
+    let rx_class = select(select(0.0, 1.0, lit), 2.0 + g.car_dose[1].y / 256.0, lit && g.car_fx.z > 0.5);
+    return vec4<f32>(length(i.rel.xyz), rx_class, oct_encode(c.face_n));
 }
 
 // REMASTER ray tracing (#625 phase 2, 09-remaster 9.53) [design choice]: car paint mirrors the traced scene. The main
@@ -3472,10 +4294,10 @@ fn rt_texel(layer: f32, uv: vec2<f32>, foot: f32) -> vec4<f32> {
     let pack = pack_ids(layer);
     if (flag(4096u) && pack.x >= 0) {
         let lod = log2(max(foot * f32(textureDimensions(tex_hi).x), 1.0));
-        return select(textureSampleLevel(tex_hi, samp_hq, uv, pack.x, lod), textureSampleLevel(tex_hi, samp_hq_clamp, uv, pack.x, lod), clamps);
+        return level_sample(tex_hi, uv, pack.x, lod, clamps);
     }
     let lod = log2(max(foot * f32(textureDimensions(tex).x), 1.0));
-    return select(textureSampleLevel(tex, samp_hq, uv, l, lod), textureSampleLevel(tex, samp_hq_clamp, uv, l, lod), clamps);
+    return level_sample(tex, uv, l, lod, clamps);
 }
 
 // The colour of the hit `h` of a reflected ray from `o` along the unit vector `r` (`rt_env`), in gamma space as `remaster`
@@ -3669,7 +4491,7 @@ const RT_SHADOW_SLOPE: f32 = 0.06;
 // how far a shadow ray looks for a caster (m)
 const RT_SHADOW_FAR: f32 = 2000.0;
 // the half angle (rad) of the cone the sun ray is jittered in per TAA frame (soft edges growing with the caster's distance);
-// no jitter without TAA (`g.fade.y` 0)
+// no jitter without TAA (`g.fade.y` 0): there the sun mask's fixed 16 points spread over the same cone (#761, sunmask.wgsl)
 const RT_SUN_CONE: f32 = 0.05;
 // how many rays the sun takes per pixel and frame with TAA (#758): for the car parts (whose paint and highlights show the
 // noise as a stipple) and for the world, where only the cars cast (their shadow edges); the other lit objects, the scenery,
@@ -3729,23 +4551,496 @@ fn rt_sun_vis(p: vec3<f32>, face_n: vec3<f32>, mask: u32, px: vec2<f32>, foot: f
     return sum / f32(n);
 }
 
+// REMASTER glass glare (#798 phase 2, 09-remaster 9.53.12) [design choice]: the sun mirrored by a flat glass front lights
+// what faces it, a patch the shape of the panes. The CPU keeps the nearest mirrors the sun strikes (render.rs `pack_mirrors`:
+// the glass faces of a style in one plane that touch, procgen/glass.rs `mirrors`). A receiver at `p` sees the sun's mirror
+// image along d = reflect(sun, m) seen back from the receiver; where that ray meets the mirror's plane near its rectangle,
+// one ray is traced to it: only a glass face hit there (within `GLARE_SLACK`) passes light, then one ray from that point to
+// the sun (a glass front in shade throws nothing). Light = the sun's colour in linear light x Schlick (F0 the style's
+// `Reflect`, at the sun's angle to the glass: strongest grazing) x the panes (`glare_panes`) x the receiver's N.d x the
+// coat's tint x `GLARE_GAIN`: linear, as the mirror passes that share of the sun's light (scaling the gamma colour instead
+// left a 20 % pane at a few levels of 255).
+// Phase 2b (the natural look): the sun is a disc, so every edge of the patch blurs with the distance the light travels
+// (`pen`, analytic: smooth without TAA); with TAA the two rays also go to jittered points of the disc, softening the
+// shadows of what stands in between. APPROX: no clouds' shade between the glass and the receiver; without TAA those
+// shadows stay hard; the penumbra is round (the cone's ellipse on the plane is left out).
+const RT_GLARE_FLAG: u32 = 524288u;
+const GLARE_GAIN: f32 = 2.0;
+// how far the rays start off the receiver and off the glass (m)
+const GLARE_BIAS: f32 = 0.05;
+// how far the traced hit may be from the mirror's plane and still be its glass (m: bowed panes, recessed frames)
+const GLARE_SLACK: f32 = 0.3;
+// how far outside its rectangle a mirror is still tried (m), on top of the penumbra and `GLARE_SPREAD`
+const GLARE_EDGE: f32 = 0.1;
+// (phase 2b) the sun's half angle for the glare against the traced shadows' (`RT_SUN_CONE` x the softness slider): the
+// real sun is about a tenth of it, the rest the glass's own waviness (0.5 spread a thin strip window's patch to nothing)
+const GLARE_SOFT: f32 = 0.2;
+// how far outside the rectangle a mirror is still tried per metre the light travels (the panes' tilt and bulge move it)
+const GLARE_SPREAD: f32 = 0.05;
+// how far inside the rectangle's edge the ray aims at least (m: the glass face, not the frame's edge)
+const GLARE_INSET: f32 = 0.02;
+// how much of the coat's colour (the style's `Tint`, brightest channel 1) the thrown light takes
+const GLARE_TINT: f32 = 0.4;
+// every pane's own random tilt (rad) on top of the style's `Bow`: no two panes of a front lie quite in one plane
+const GLARE_TILT: f32 = 0.006;
+// every pane's random bulge (curvature, 1/m, either sign): a bulging pane throws a larger, dimmer patch, a hollow one a
+// smaller, brighter one (sealed double glazing pillows with the weather)
+const GLARE_PILLOW: f32 = 0.03;
+// the roller waves of toughened glass: their curvature (1/m) and pitch (m) across the mirror's vertical axis, bright and
+// dark streaks in the patch that wash out as the penumbra or the pixel grows past the pitch
+const GLARE_RIPPLE: f32 = 0.03;
+const GLARE_RIPPLE_PITCH: f32 = 0.6;
+// the brightest a focusing pane may make its patch (times the flat pane's)
+const GLARE_FOCUS_MAX: f32 = 4.0;
+// the roughness at which a frameless style's blurred pane mask reaches 0 (its sharp mask: `GLASS_ROUGH_EDGE`)
+const GLARE_ROUGH_SOFT: f32 = 0.35;
+// (#798 phase 2c) how much the clouds' veil over the sun disc (`cloud_disc`) dims the glare and the panes' sun glint (0 = not
+// at all, 1 = as the disc itself is veiled); a mirror whose sun share is below `GLARE_CLOUD_MIN` sends no rays
+const GLARE_CLOUD: f32 = 1.0;
+const GLARE_CLOUD_MIN: f32 = 0.01;
+
+// REMASTER car window glare (#800 phase 2, 09-remaster 9.53.12) [design choice]: a mirror whose row 0 `.w` is negative is a
+// car window (`procgen::glass::car_mirrors`, render.rs `pack_mirrors`' car share): -(the car's slot + 1), its bulge (1/m,
+// convex) in row 1 `.w`. The traced hit must be that car's window glass (`CAR_GLASS_ENV`, the instance's id the slot) facing
+// within `CAR_GLARE_COS` of the mirror's normal (a neighbouring mirror's glass does not pass its light twice) and within
+// `CAR_GLARE_SLACK` of its plane; the bulge spreads the patch as a pane's in `glare_panes` (energy kept); F0 `CAR_GLASS_F0`,
+// no tint; the sun ray passes the car itself (its roof does not shade its own glass). APPROX: the rectangle's outline and
+// the traced window shape cut the patch (no pane grid), one curvature for both axes.
+const CAR_GLARE_COS: f32 = 0.966;
+const CAR_GLARE_SLACK: f32 = 0.05;
+// [design choice] (user, 2026-12-04) the patch x3 over the glass's physical share (F0 0.04: at 1 a patch on a sunlit road
+// was +9 levels of 255, nearly invisible), on top of `GLARE_GAIN`
+const CAR_GLARE_GAIN: f32 = 3.0;
+
+// REMASTER RT emissive lights (#842 phase 2, render.rs `RT_EMISSIVE_FLAG`): the emissive pass ran this frame (emissive.wgsl,
+// rt.wgsl `rt_emissive_read`)
+const RT_EMISSIVE_FLAG: u32 = 1048576u;
+// (#842 phase 4) a glow map's texel at this brightness (gamma, its brightest channel) glows itself and takes no emissive
+// light; half of it takes all (rust `emitters::EMIT_GLOW_MIN`'s default)
+const EM_SELF_GLOW: f32 = 0.25;
+
+fn emissive_on() -> bool {
+    return EMISSIVE && flag(RT_EMISSIVE_FLAG) && rt_available();
+}
+
+fn glare_on() -> bool {
+    return GLARE != 0u && flag(RT_GLARE_FLAG) && rt_available() && (g.mirror_n.x > 0.5 || g.mirror_n.y > 0.5);
+}
+
+// (#800 phase 3, render.rs `mirror_throw`, the same formula) How far a mirror throws the sun (m): `g.mirror_n.z`, or for a car
+// window bulging by `curve` (1/m) only until its spread patch (brightness 1 / det, `rt_glare`'s car branch) has dimmed to
+// `g.rt_tune.z` of a flat window's; `ln` the sun's cosine on the glass
+fn glare_throw(car: bool, curve: f32, ln: f32) -> f32 {
+    let fade = g.rt_tune.z;
+    if (!car || curve <= 1e-4 || fade <= 0.0 || fade >= 1.0) {
+        return g.mirror_n.z;
+    }
+    let c = clamp(ln, 1e-3, 1.0);
+    let s = c + 1.0 / c;
+    let k = 0.5 * (sqrt(s * s + 4.0 * (1.0 / fade - 1.0)) - s);
+    return min(k / (2.0 * curve), g.mirror_n.z);
+}
+
+fn glare_inv2(m: mat2x2<f32>) -> mat2x2<f32> {
+    let d = determinant(m);
+    return mat2x2<f32>(vec2<f32>(m[1].y, -m[0].y), vec2<f32>(-m[1].x, m[0].x)) * (1.0 / select(d, 1e-12, abs(d) < 1e-12));
+}
+
+// (#798 phase 2b) How much sun the panes of a mirror pass to a receiver, the glass hit `sf` at `hp` (its style `gi`).
+// Mirror frame: centre `m0`, axes `mu` / `mv` (m), half extents `hx`; `x0` the flat mirror's image of the sun (mirror
+// coordinates), `t` the distance the light travels from it, `l` the sun, `ln` its cosine to the glass, `pen` the sun
+// disc's radius on the glass (m), `foot` the ray cone's width there. Each pane (a grid cell; a frameless style: a repeat of
+// its texture) has its own tilt `a` and bulge `k` (normal = the plane's + a + k (x - its centre), small angles). To first
+// order the receiver sees the sun at the pane point x with (I + 2 t A K) x = x0 - 2 t A (a - K c), A = ln I + lt lt^T / ln
+// (lt the sun along the plane): solved in closed form (an iteration diverges past a focus). The patch's brightness is
+// 1 / det of that matrix (the light spread or gathered, at most `GLARE_FOCUS_MAX`), its edges blur by the penumbra seen
+// through it. The pane the flat image falls on and its neighbours on the near sides are tried (the shifted patches overlap
+// or leave gaps). APPROX: the ripple changes only the brightness (not where the image falls); one trace for all panes
+// (their shadows are the flat image's).
+fn glare_panes(sf: RtSurf, hp: vec3<f32>, m0: vec3<f32>, mu: vec3<f32>, mv: vec3<f32>, hx: vec2<f32>, x0: vec2<f32>, t: f32, l: vec3<f32>, ln: f32, pen: f32, foot: f32, gi: u32) -> f32 {
+    let st0 = g.glass[3u * gi];
+    let frameless = g.glass[3u * gi + 2u].y > 0.5;
+    let grid = select(max(st0.xy, vec2<f32>(1.0)), vec2<f32>(1.0), frameless);
+    // the hit triangle's edges in mirror coordinates (m) and in cells: plane <-> cell maps
+    let e = mat2x2<f32>(vec2<f32>(dot(sf.dp1, mu), dot(sf.dp1, mv)), vec2<f32>(dot(sf.dp2, mu), dot(sf.dp2, mv)));
+    let du = mat2x2<f32>(sf.duv1 * grid, sf.duv2 * grid);
+    if (abs(determinant(e)) < 1e-8 || abs(determinant(du)) < 1e-10) {
+        return 0.0;
+    }
+    let j = du * glare_inv2(e);
+    let ji = e * glare_inv2(du);
+    let xh = vec2<f32>(dot(hp - m0, mu), dot(hp - m0, mv));
+    let qh = sf.uv * grid;
+    // cells per metre along each cell axis, the pane's axes on the plane
+    let cpm = vec2<f32>(length(vec2<f32>(j[0].x, j[1].x)), length(vec2<f32>(j[0].y, j[1].y)));
+    let tu = normalize(ji[0]);
+    let tv = normalize(ji[1]);
+    let lt = vec2<f32>(dot(l, mu), dot(l, mv));
+    let a_m = mat2x2<f32>(vec2<f32>(ln + lt.x * lt.x / ln, lt.x * lt.y / ln), vec2<f32>(lt.x * lt.y / ln, ln + lt.y * lt.y / ln));
+    let q0 = qh + j * (x0 - xh);
+    let cell0 = floor(q0);
+    let side = select(vec2<f32>(-1.0), vec2<f32>(1.0), q0 - cell0 >= vec2<f32>(0.5));
+    let salt = f32(gi);
+    var w = 0.0;
+    for (var cn = 0u; cn < 4u; cn++) {
+        let cell = cell0 + vec2<f32>(f32(cn & 1u), f32(cn >> 1u)) * side;
+        let xc = xh + ji * (cell + vec2<f32>(0.5) - qh);
+        // the tilt as the drawn pane's (`glass_pane`: same hashes, the style's `Bow`) plus the glare's own
+        let tl = (vec2<f32>(glass_hash(cell, salt + 7.3), glass_hash(cell, salt + 13.1)) * 2.0 - 1.0) * (st0.w + GLARE_TILT);
+        let a = tl.x * tu - tl.y * tv;
+        let k = (glass_hash(cell, salt + 23.9) * 2.0 - 1.0) * GLARE_PILLOW;
+        let mk = mat2x2<f32>(vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0)) + a_m * (2.0 * t * k);
+        let x = glare_inv2(mk) * (x0 - a_m * ((a - k * xc) * (2.0 * t)));
+        // the light gathered or spread, the penumbra seen through it
+        let dk = max(abs(determinant(mk)), 1.0 / GLARE_FOCUS_MAX);
+        let pc = pen / sqrt(dk);
+        let fq = (foot + pc) * cpm;
+        let lc = qh + j * (x - xh) - cell;
+        if (any(lc < -fq) || any(lc > vec2<f32>(1.0) + fq)) {
+            continue;
+        }
+        // the roller waves: the bulge across the vertical axis rippled, only where the streaks stay wider than the blur
+        var bright = 1.0 / dk;
+        let fade = clamp(1.0 - 2.0 * (pc + foot) / GLARE_RIPPLE_PITCH, 0.0, 1.0);
+        if (GLARE_RIPPLE * fade > 0.0) {
+            // (a second, longer wave a third as strong: one sine alone read as a ruled pattern)
+            let ph = (x.y - xc.y) / GLARE_RIPPLE_PITCH + glass_hash(cell, salt + 31.7);
+            let kv = k + GLARE_RIPPLE * fade * (cos(6.2831853 * ph) + 0.33 * cos(6.2831853 * (0.382 * ph + glass_hash(cell, salt + 41.3))));
+            let mr = mat2x2<f32>(vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0)) + a_m * mat2x2<f32>(vec2<f32>(2.0 * t * k, 0.0), vec2<f32>(0.0, 2.0 * t * kv));
+            bright = 1.0 / max(abs(determinant(mr)), 1.0 / GLARE_FOCUS_MAX);
+        }
+        // the mirror's outline, blurred by the penumbra (with the pane's own edge by `min`: where they coincide the product
+        // blurred the edge twice)
+        let ol = clamp((hx - abs(x)) / max(2.0 * pc, 1e-4) + vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(1.0));
+        var pane = 0.0;
+        if (frameless) {
+            // the cell's own part (its edge blurred), the pack's roughness at a mip as wide as the blur, read on a sliding
+            // edge: the sharp mask's for a sharp patch, nearly linear (the share of pane) for a blurred one
+            let cw = clamp(min(lc, vec2<f32>(1.0) - lc) / max(2.0 * fq, vec2<f32>(1e-4)) + vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(1.0));
+            let pack = pack_ids(sf.layer);
+            if (flag(4096u) && pack.y >= 0) {
+                let uv = (cell + clamp(lc, vec2<f32>(0.0), vec2<f32>(1.0))) / grid;
+                let fuv = (foot + 2.0 * pc) * sf.uv_per_m;
+                let lod = log2(max(fuv * f32(textureDimensions(tex_hi).x), 1.0));
+                let r = level_sample(tex_hi, uv, pack.y, lod, layer_clamps(sf.layer)).a;
+                let b = clamp(pc / max(pc + foot, 1e-5), 0.0, 1.0);
+                pane = (1.0 - smoothstep(mix(GLASS_ROUGH_EDGE.x, 0.02, b), mix(GLASS_ROUGH_EDGE.y, GLARE_ROUGH_SOFT, b), r)) * min(min(cw.x, ol.x), min(cw.y, ol.y));
+            }
+        } else {
+            pane = glass_grid_pane_w(lc, st0.z, GLASS_ATLAS_FRAME, fq) * ol.x * ol.y;
+        }
+        w += pane * bright;
+    }
+    return w;
+}
+
+// (#801) What `rt_glare` / `rt_bounce` return: `c` the light on the receiver (x its N.d, the normal passed), `u` the same
+// without that cosine and `dir` the directions it comes from, each weighed by its luma (the glare pass stores `u` and the
+// dominant direction; the main pass puts its own normal's cosine back)
+struct GlareSum {
+    c: vec3<f32>,
+    u: vec3<f32>,
+    dir: vec3<f32>,
+}
+
+// (#801) The glare pass's light at a main-pass fragment (rt.wgsl `rt_glare_read`): `u` without the receiver's cosine, `dir`
+// its dominant direction (unit, or 0), `found` false where no texel of the pass matched the fragment's surface
+struct GlareRead {
+    u: vec3<f32>,
+    dir: vec3<f32>,
+    found: bool,
+}
+
+fn glare_luma(c: vec3<f32>) -> f32 {
+    return dot(c, vec3<f32>(0.3, 0.59, 0.11));
+}
+
+// The sun the glass throws onto `p` (linear light), `n` the shading normal, `face_n` the face's turned to the eye, `cone` the
+// pixel's ray cone (`rt_trace`), `px` the pixel (the TAA jitter's noise); (#800 phase 3) `rx_car` the receiver's car slot
+// (`RT_NO_CAR` for none): a car's own windows do not light it
+const RT_NO_CAR: u32 = 0xffffffffu;
+fn rt_glare(p: vec3<f32>, n: vec3<f32>, face_n: vec3<f32>, cone: vec2<f32>, px: vec2<f32>, rx_car: u32) -> GlareSum {
+    let l = g.sun_dir.xyz;
+    let o = p + face_n * GLARE_BIAS;
+    // (phase 2b) the sun disc's half angle, and whether TAA averages jittered rays
+    let theta = RT_SUN_CONE * g.rt_tune.x * GLARE_SOFT;
+    let jit = g.fade.y > 0.0 && theta > 0.0;
+    var c = vec3<f32>(0.0);
+    var u = vec3<f32>(0.0);
+    var dir = vec3<f32>(0.0);
+    let k = u32(g.mirror_n.x + 0.5);
+    for (var i = 0u; i < k; i++) {
+        let m0 = g.mirrors[4u * i];
+        let m1 = g.mirrors[4u * i + 1u];
+        let mn = m1.xyz;
+        let mu = g.mirrors[4u * i + 2u];
+        let mv = g.mirrors[4u * i + 3u];
+        // (#800 phase 2) a car window's mirror, its car's slot; (phase 3) none on its own car
+        let car = m0.w < -0.5;
+        let slot = u32(max(-m0.w - 1.0, 0.0) + 0.5);
+        if (car && slot == rx_car) {
+            continue;
+        }
+        // (the sun on the glass: the CPU kept only mirrors it strikes from the front)
+        let ln = dot(l, mn);
+        let h = dot(o - m0.xyz, mn);
+        // the receiver looks along d = reflect(l, mn) back at the sun's image; it must be in front and face it
+        let d = l - 2.0 * ln * mn;
+        let nd = dot(n, d);
+        if (h <= 0.0 || ln <= 0.0 || nd <= 0.0) {
+            continue;
+        }
+        let t = h / ln;
+        // (phase 3) the light thrown no farther than `g.mirror_n.z`, fading over its last fifth; (#800 phase 3) a bent car
+        // window's until its patch has dimmed away (`glare_throw`)
+        let reach = select(g.mirror_n.z, glare_throw(car, m1.w, ln), car);
+        let thrown = 1.0 - smoothstep(0.8 * reach, reach, t);
+        if (thrown <= 0.0) {
+            continue;
+        }
+        let q = o + d * t - m0.xyz;
+        let x0 = vec2<f32>(dot(q, mu.xyz), dot(q, mv.xyz));
+        let hx = vec2<f32>(mu.w, mv.w);
+        let pen = t * theta;
+        // (#800 phase 2) a car window bulges: the receiver sees the sun at x, the light spread by 1 / det (as a pane's in
+        // `glare_panes`, without the tilt), its penumbra seen through it
+        var xs = x0;
+        var bright = 1.0;
+        var pc = pen;
+        if (car) {
+            let lt = vec2<f32>(dot(l, mu.xyz), dot(l, mv.xyz));
+            let a_m = mat2x2<f32>(vec2<f32>(ln + lt.x * lt.x / ln, lt.x * lt.y / ln), vec2<f32>(lt.x * lt.y / ln, ln + lt.y * lt.y / ln));
+            let mk = mat2x2<f32>(vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0)) + a_m * (2.0 * t * m1.w);
+            let dk = max(abs(determinant(mk)), 1.0 / GLARE_FOCUS_MAX);
+            xs = glare_inv2(mk) * x0;
+            bright = 1.0 / dk;
+            pc = pen / sqrt(dk);
+            if (any(abs(xs) > hx + vec2<f32>(GLARE_EDGE + pc))) {
+                continue;
+            }
+        } else if (any(abs(x0) > hx + vec2<f32>(GLARE_EDGE + pen + GLARE_SPREAD * t))) {
+            continue;
+        }
+        // the ray aims at the image (a point of the sun's disc round it with TAA), kept on the glass: a receiver in the
+        // patch's outer blur still finds the pane it gets its light from
+        var xt = xs;
+        if (jit) {
+            let jv = rt_jitter(px, mn, pen);
+            xt += vec2<f32>(dot(jv, mu.xyz), dot(jv, mv.xyz));
+        }
+        let hi = max(hx - vec2<f32>(GLARE_INSET), vec2<f32>(0.0));
+        xt = clamp(xt, -hi, hi);
+        // (phase 2c) the sun disc as the clouds leave it where its light reaches the glass: a hidden sun throws nothing
+        var veil = 1.0;
+        if (cloud_on()) {
+            veil = mix(1.0, cloud_disc(m0.xyz + mu.xyz * xt.x + mv.xyz * xt.y), GLARE_CLOUD);
+            if (veil < GLARE_CLOUD_MIN) {
+                continue;
+            }
+        }
+        let dv = m0.xyz + mu.xyz * xt.x + mv.xyz * xt.y - o;
+        let dist = length(dv);
+        let dr = dv / max(dist, 1e-4);
+        let slack = select(GLARE_SLACK, CAR_GLARE_SLACK, car);
+        let ht = rt_trace(o, dr, 0.0, dist + slack, RT_ALL, RT_FLAG_NONE, cone);
+        if (!ht.hit || ht.t < dist - slack) {
+            continue;
+        }
+        let sf = rt_surface(ht, dr);
+        if (car) {
+            if (!(sf.kind == RT_CAR && sf.id == slot && abs(sf.env - CAR_GLASS_ENV) < 0.05 && dot(sf.normal, mn) > CAR_GLARE_COS)) {
+                continue;
+            }
+        } else if (!((sf.kind == RT_WORLD || sf.kind == RT_FILL) && sf.env > 10.5 && sf.env < 11.5)) {
+            continue;
+        }
+        let hp = o + dr * ht.t;
+        let foot = cone.x + cone.y * ht.t;
+        let gi = u32(clamp(round((sf.env - 11.0) * 64.0), 0.0, 15.0));
+        var pane = 0.0;
+        if (car) {
+            // (the rectangle's outline blurred by the penumbra, as `glare_panes`' `ol`)
+            let ol = clamp((hx - abs(xs)) / max(2.0 * pc, 1e-4) + vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(1.0));
+            pane = bright * ol.x * ol.y * thrown * CAR_GLARE_GAIN;
+        } else {
+            pane = glare_panes(sf, hp, m0.xyz, mu.xyz, mv.xyz, hx, x0, t, l, ln, pen, foot, gi) * thrown;
+        }
+        if (pane <= 0.0) {
+            continue;
+        }
+        var ls = l;
+        if (jit) {
+            ls = normalize(l + rt_jitter_turn(px, l, theta, 0.5));
+        }
+        let skip = select(vec2<u32>(0u), vec2<u32>(RT_CAR, slot), car);
+        if (rt_blocked(hp + mn * GLARE_BIAS, ls, RT_SHADOW_FAR, RT_ALL, vec2<f32>(foot, 0.0), skip, RT_FLAG_NONE)) {
+            continue;
+        }
+        let st1 = g.glass[3u * gi + 1u];
+        let f0 = select(st1.w, CAR_GLASS_F0, car);
+        // (the coat's colour as `glass_pane` takes it; a car window none)
+        let coat = select(st1.rgb / max(max(st1.r, max(st1.g, st1.b)), 1e-3), vec3<f32>(1.0), car);
+        let k_sun = (f0 + (1.0 - f0) * pow(1.0 - ln, 5.0)) * pane * nd * veil;
+        c += lin(g.sun.rgb) * mix(vec3<f32>(1.0), coat, GLARE_TINT) * k_sun;
+        let ui = lin(g.sun.rgb) * mix(vec3<f32>(1.0), coat, GLARE_TINT) * ((f0 + (1.0 - f0) * pow(1.0 - ln, 5.0)) * pane * veil);
+        u += ui;
+        dir += d * glare_luma(ui);
+    }
+    return GlareSum(c * GLARE_GAIN, u * GLARE_GAIN, dir);
+}
+
+// REMASTER headlight bounce (#798 phase 3, 09-remaster 9.53.12) [design choice]: a car's headlight aimed at a glass front
+// lights what the glass faces, the beam's shape cut by the panes. The CPU pairs each headlight with the mirrors its beam
+// reaches (render.rs `pack_bounces`) and mirrors the light in the glass's plane: a receiver in front of the glass, within
+// the light's range over the whole path (the virtual light's distance), sees it through the point x0 where the line to the
+// virtual light crosses the plane. Near the rectangle, as `rt_glare`: one ray traced to that point (only glass there passes
+// light), the panes' weight (`glare_panes`; a point light moves a tilted pane's image by t s / (t + s), t the receiver's and
+// s the light's distance to the glass, the sun's limit being t; the penumbra is the lens, `RT_HEAD_R`, seen over the whole
+// path), then one ray from the glass to the real headlight (its own car skipped). Light = the spot's own term (`spot_term`:
+// the cookie in the mirrored frame, (1 - d / range)^2, linear and weighed by `g.wlight.w` as `dynamic_light_lin` does) x
+// Schlick (`Reflect`, at the light's angle to the glass) x the panes x the receiver's N.l x the coat's tint x
+// `BOUNCE_GAIN`. APPROX: the cars receive it only where the glare pass runs (#800 phase 3, mode 2); no fog's scatter of the
+// bounced beam.
+const BOUNCE_GAIN: f32 = 1.0;
+
+fn rt_bounce(p: vec3<f32>, n: vec3<f32>, face_n: vec3<f32>, cone: vec2<f32>, px: vec2<f32>) -> GlareSum {
+    let o = p + face_n * GLARE_BIAS;
+    let jit = g.fade.y > 0.0;
+    var c = vec3<f32>(0.0);
+    var u = vec3<f32>(0.0);
+    var dir = vec3<f32>(0.0);
+    let k = u32(g.mirror_n.y + 0.5);
+    for (var i = 0u; i < k; i++) {
+        let a = g.bounces[8u * i];
+        let col = g.bounces[8u * i + 1u];
+        let m0 = g.bounces[8u * i + 4u];
+        let mn = g.bounces[8u * i + 5u].xyz;
+        // the receiver in front of the glass, the virtual light behind it
+        let h = dot(o - m0.xyz, mn);
+        let hv = dot(m0.xyz - a.xyz, mn);
+        let d = o - a.xyz;
+        let dist = length(d);
+        if (h <= 0.0 || hv <= 0.0 || dist >= a.w) {
+            continue;
+        }
+        let l = d / dist;
+        let nl = dot(n, -l);
+        let axis = g.bounces[8u * i + 2u].xyz;
+        let z = dot(l, axis);
+        if (nl <= 0.0 || z <= 0.1) {
+            continue;
+        }
+        let up = g.bounces[8u * i + 3u].xyz;
+        let f = 1.0 - dist / a.w;
+        let term = lin(col.rgb * headlight(dot(l, cross(axis, up)) / z, dot(l, up) / z) * f * f);
+        if (max(term.r, max(term.g, term.b)) <= 0.0) {
+            continue;
+        }
+        // where the path crosses the glass, the receiver's (t) and the light's (s) distance to it
+        let sv = hv / (hv + h);
+        let mu = g.bounces[8u * i + 6u];
+        let mv = g.bounces[8u * i + 7u];
+        let q = a.xyz + d * sv - m0.xyz;
+        let x0 = vec2<f32>(dot(q, mu.xyz), dot(q, mv.xyz));
+        let hx = vec2<f32>(mu.w, mv.w);
+        let t = dist * (1.0 - sv);
+        let te = t * sv;
+        let pen = t * RT_HEAD_R / dist;
+        if (any(abs(x0) > hx + vec2<f32>(GLARE_EDGE + pen + GLARE_SPREAD * te))) {
+            continue;
+        }
+        var xt = x0;
+        if (jit) {
+            let jv = rt_jitter(px, mn, pen);
+            xt += vec2<f32>(dot(jv, mu.xyz), dot(jv, mv.xyz));
+        }
+        let hi = max(hx - vec2<f32>(GLARE_INSET), vec2<f32>(0.0));
+        xt = clamp(xt, -hi, hi);
+        let dv = m0.xyz + mu.xyz * xt.x + mv.xyz * xt.y - o;
+        let dg = length(dv);
+        let dr = dv / max(dg, 1e-4);
+        let ht = rt_trace(o, dr, 0.0, dg + GLARE_SLACK, RT_ALL, RT_FLAG_NONE, cone);
+        if (!ht.hit || ht.t < dg - GLARE_SLACK) {
+            continue;
+        }
+        let sf = rt_surface(ht, dr);
+        if (!((sf.kind == RT_WORLD || sf.kind == RT_FILL) && sf.env > 10.5 && sf.env < 11.5)) {
+            continue;
+        }
+        let hp = o + dr * ht.t;
+        let foot = cone.x + cone.y * ht.t;
+        // the real headlight, the virtual one mirrored back, seen from the glass
+        let lp = a.xyz + mn * (2.0 * hv);
+        let ll = normalize(lp - hp);
+        let ln = dot(ll, mn);
+        if (ln <= 0.0) {
+            continue;
+        }
+        let gi = u32(clamp(round((sf.env - 11.0) * 64.0), 0.0, 15.0));
+        let pane = glare_panes(sf, hp, m0.xyz, mu.xyz, mv.xyz, hx, x0, te, ll, ln, pen, foot, gi);
+        if (pane <= 0.0) {
+            continue;
+        }
+        var lt = lp;
+        if (jit) {
+            lt += rt_jitter_turn(px, ll, RT_HEAD_R, 0.5);
+        }
+        let so = hp + mn * GLARE_BIAS;
+        let sd = lt - so;
+        let sl = length(sd);
+        if (rt_blocked(so, sd / max(sl, 1e-4), max(sl - RT_HEAD_R, 0.0), RT_ALL, vec2<f32>(foot, 0.0), owner_of(col.w), RT_FLAG_NONE)) {
+            continue;
+        }
+        let st1 = g.glass[3u * gi + 1u];
+        let f0 = st1.w;
+        let coat = st1.rgb / max(max(st1.r, max(st1.g, st1.b)), 1e-3);
+        c += term * mix(vec3<f32>(1.0), coat, GLARE_TINT) * ((f0 + (1.0 - f0) * pow(1.0 - ln, 5.0)) * pane * nl);
+        let ui = term * mix(vec3<f32>(1.0), coat, GLARE_TINT) * ((f0 + (1.0 - f0) * pow(1.0 - ln, 5.0)) * pane);
+        u += ui;
+        dir -= l * glare_luma(ui);
+    }
+    let gain = g.wlight.w * BOUNCE_GAIN;
+    return GlareSum(c * gain, u * gain, dir);
+}
+
 // REMASTER ray tracing (#625 phase 5, 09-remaster 9.53.4) [design choice]: the shadows of the lamps and car lights
 // traced, with no limit on their number (the atlas has 4 lamp and 2 headlight layers and only the cars cast into it). The
 // main view (render.rs `rt_bind`) sets `RT_LIGHT_FLAG` for the car lights and the scene objects' lamps (Light shadows:
 // Headlights or All) and `RT_LAMP_FLAG` for the street lamps (All); `remaster` then passes a live `RtRx` to the light
 // functions, whose `light_vis` sends one ray per light that reaches the pixel. The ray stops `RT_LIGHT_END` short of the
 // light, so the lamp head or the bumper around a car light does not block it; with TAA its end is jittered over the
-// light's ball (the halo radii of `rt_lamps`: soft edges by the lamp's size).
+// light's ball (the halo radii of `rt_lamps`: soft edges by the lamp's size), without TAA it goes to fixed points of the
+// ball (#761 phase 4: a mask like the sun's cannot hold an unbounded number of lights).
 const RT_LIGHT_FLAG: u32 = 131072u;
 const RT_LAMP_FLAG: u32 = 262144u;
 const RT_LIGHT_END: f32 = 0.3;
 // a light that adds less than this to the pixel (luma, gamma 0..1: half a step of 8 bits) sends no ray (counts as unblocked)
 const RT_LIGHT_MIN: f32 = 0.002;
 // the size of a light's ball for its shadow ray (a factor on `rad`: the halo radii also size the reflected light balls, so the
-// shadows' softness is tuned here alone; 1 = the ball as drawn). Only with TAA, which averages the jittered rays (#743)
+// shadows' softness is tuned here alone; 1 = the ball as drawn). With TAA the jittered rays (#743), without it the fixed ones
 const RT_LIGHT_SOFT: f32 = 3.0;
 // how many rays a light's shadow takes per pixel and frame with TAA, to the points of its ball evenly turned round its axis
 const RT_LIGHT_RAYS: u32 = 2u;
+// REMASTER (#761 phase 4) [design choice]: how many rays a light's shadow takes per pixel without TAA, to fixed points of
+// its ball (`rt_disk_point`, the same for every pixel and frame: no grain to average, the penumbra is this many hard
+// copies laid over each other)
+const RT_LIGHT_RAYS_FIXED: u32 = 4u;
+// REMASTER (#782) [design choice]: of the fixed rays, the outermost points of the ball go first as probes; when these
+// many all get through (or all are blocked) the pixel is outside the penumbra and the rest are not sent. A soft edge
+// exists only in thin bands, so most lit pixels near a car pay for the probes alone. >= `RT_LIGHT_RAYS_FIXED`: off
+const RT_LIGHT_PROBES: u32 = 2u;
+// REMASTER (#782) [design choice]: without TAA, a light that adds less than this to the pixel (luma, gamma 0..1) takes one
+// ray to its centre, as softness 0 %: one step of its penumbra would be under a step of 8 bits. 0: off
+const RT_LIGHT_SOFT_MIN: f32 = 0.05;
+
+// Point `k` of `n` on the disk of radius `r` across the unit direction `l`: a golden-angle spiral of equal-area rings
+// (as sunmask.wgsl `sm_disk` with 16), the same for every pixel and frame
+fn rt_disk_point(k: u32, n: u32, l: vec3<f32>, r: f32) -> vec3<f32> {
+    let t = normalize(cross(l, select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(l.y) > 0.9)));
+    let b = cross(l, t);
+    let a = f32(k) * 2.39996323;
+    return (t * cos(a) + b * sin(a)) * (r * sqrt((f32(k) + 0.5) / f32(n)));
+}
 
 fn rt_light_on() -> bool {
     return flag(RT_LIGHT_FLAG) && rt_available();
@@ -3757,6 +5052,23 @@ fn rt_lamp_on() -> bool {
 // A ball around each car body (m from its origin, as render.rs `CASTER_RADIUS` with a margin): a shadow ray that only the
 // cars can block (the world's, `RT_CAR`) is sent only when it passes one
 const RT_CAR_BOUND: f32 = 3.0;
+// REMASTER (#813) [design choice]: the casters a headlight's traced shadow adds to the receiver's (`rx.mask`, the cars): the
+// world, the fill and the scene objects, so a barrier or a wall stops the beam (as the fog beams' `FOG_RT_MASK`); the
+// tail lights (4 m) and the lamps keep the cars only. Such a ray is sent wherever the beam lights the pixel, car or not
+// (`rt_light_ray` skips only a cars-only ray). RT_WORLD | RT_FILL | RT_PROP
+const RT_HEAD_CAST: u32 = 11u;
+// REMASTER (#813) [design choice]: how many headlights take the world as a caster: the nearest to the camera (render.rs
+// `dynamic_lights` sorts the car lights by the beam's middle to the eye, so the followed car's own come first); the others
+// keep the cars only (every beam on NeoCity's night grid against the world: +1.35 ms at 1440p)
+const RT_HEAD_WORLD_N: u32 = 2u;
+// The headlights before car light `i` in the list (the tail lights not counted)
+fn head_rank(i: u32) -> u32 {
+    var k = 0u;
+    for (var j = 0u; j < i; j++) {
+        k += select(0u, 1u, g.spots[4u * j + 1u].w < 0.5);
+    }
+    return k;
+}
 
 // Does the segment `p` .. `q` pass a car body's ball (`g.rt_cars`), other than the car `skip` (kind RT_CAR, its slot)?
 fn rt_cars_on(p: vec3<f32>, q: vec3<f32>, skip: vec2<u32>) -> bool {
@@ -3779,26 +5091,60 @@ fn rt_cars_on(p: vec3<f32>, q: vec3<f32>, skip: vec2<u32>) -> bool {
 
 // What reaches `p` of the light at `lp` (ball radius `rad`): 1 = all, 0 = a caster in `mask` other than the instance
 // `skip` is in the way. With TAA two rays go to opposite points of the light's ball and their results are averaged: one
-// hit-or-miss ray a frame leaves visible noise in a soft edge after TAA's history, two halve it (#743)
-fn rt_light_vis(rx: RtRx, p: vec3<f32>, lp: vec3<f32>, rad: f32, mask: u32, skip: vec2<u32>) -> f32 {
+// hit-or-miss ray a frame leaves visible noise in a soft edge after TAA's history, two halve it (#743); without TAA
+// `RT_LIGHT_RAYS_FIXED` rays go to fixed points of the ball (#761 phase 4), the first `RT_LIGHT_PROBES` deciding whether
+// the others are needed (#782); `wide` false (a faint light, `RT_LIGHT_SOFT_MIN`): one ray to the centre without TAA
+fn rt_light_vis(rx: RtRx, p: vec3<f32>, lp: vec3<f32>, rad: f32, mask: u32, skip: vec2<u32>, wide: bool) -> f32 {
     // (one call site of the ray in a loop: two inlined copies cost ~1 ms of the whole shader even without TAA)
     // (#760 phase 2: the softness slider scales the ball; at 0 % one ray to its centre, a hard edge)
-    let soft = g.fade.y > 0.0 && g.rt_tune.x > 0.0;
+    let taa = g.fade.y > 0.0;
+    let soft = g.rt_tune.x > 0.0 && (wide || taa);
     var n = 1u;
     var l0 = vec3<f32>(0.0);
     if (soft) {
-        n = RT_LIGHT_RAYS;
+        n = select(RT_LIGHT_RAYS_FIXED, RT_LIGHT_RAYS, taa);
         l0 = normalize(lp - p);
     }
+    let r = rad * RT_LIGHT_SOFT * g.rt_tune.x;
+    // REMASTER (#813) [design choice]: the casters other than the cars (a headlight's `RT_HEAD_CAST`) take one more ray, to
+    // the light's centre (a hard edge): the soft rays against the world too cost 3.4 ms on NeoCity's night grid at 1440p (2.2
+    // with one ray where no car is near), and the ball's top (0.6 m at 100 %) saw over a barrier beside the car
+    let world = mask & ~RT_CAR;
+    let total = n + select(0u, 1u, world != 0u);
     var sum = 0.0;
-    for (var k = 0u; k < n; k++) {
-        var q = lp;
-        if (soft) {
-            q = lp + rt_jitter_turn(rx.px, l0, rad * RT_LIGHT_SOFT * g.rt_tune.x, f32(k) / f32(n));
+    var keep = 1.0;
+    let fixed = soft && !taa;
+    var k = 0u;
+    loop {
+        if (k >= total) {
+            break;
         }
-        sum += rt_light_ray(rx, p, q, mask, skip);
+        var q = lp;
+        var m = mask & RT_CAR;
+        if (k == n) {
+            m = world;
+        } else if (soft) {
+            if (taa) {
+                q = lp + rt_jitter_turn(rx.px, l0, r, f32(k) / f32(n));
+            } else {
+                // (outermost first: the probes span the ball)
+                q = lp + rt_disk_point(n - 1u - k, n, l0, r);
+            }
+        }
+        let v = rt_light_ray(rx, p, q, m, skip);
+        if (k == n) {
+            keep = v;
+        } else {
+            sum += v;
+        }
+        k++;
+        // (#782: the probes agree, so the rest would too: count them as the probes' result and go on to the world ray)
+        if (fixed && k == RT_LIGHT_PROBES && k < n && (sum == 0.0 || sum == f32(k))) {
+            sum = select(0.0, f32(n), sum > 0.0);
+            k = n;
+        }
     }
-    return sum / f32(n);
+    return sum / f32(n) * keep;
 }
 
 // One shadow ray from `p` to the point `q` of a light: 1 = it gets there, 0 = blocked
@@ -3875,6 +5221,8 @@ fn remaster(i_in: VsOut) -> vec4<f32> {
     let duv_y = dpdy(uv);
     // #528 a layer within one tile is sampled clamped (not under World mapping, which tiles it)
     let clamps = layer_clamps(i.layer) && !(flag(4096u) && wscale.x > 0.0);
+    // (#806 measured: one sample in a branch taken only where it is used, under `@diagnostic(off, derivative_uniformity)`,
+    // was byte-identical but saved nothing measurable, 09-remaster; both stay in uniform flow)
     let t_wrap = textureSample(tex, samp_hq, uv, max(i32(i.layer + 0.5), 0));
     let t_clamp = textureSample(tex, samp_hq_clamp, uv, max(i32(i.layer + 0.5), 0));
     var t = select(t_wrap, t_clamp, clamps);
@@ -3916,7 +5264,7 @@ fn remaster(i_in: VsOut) -> vec4<f32> {
         }
         // REMASTER #663 the night glow map, on the world at a night version (or in the `night` debug view)
         let em = pack_emit(i.layer);
-        if (em >= 0 && !lit && (night_on() || u32(g.spot_n.y + 0.5) == 13u)) {
+        if (em >= 0 && !lit && (g.glow.x > 0.0 || u32(g.spot_n.y + 0.5) == 13u)) {
             if (clamps) {
                 glow = textureSampleGrad(tex_glow, samp_hq_clamp, uv, em, duv_x, duv_y).rgb;
             } else {
@@ -3973,7 +5321,12 @@ fn remaster(i_in: VsOut) -> vec4<f32> {
     // REMASTER ray tracing (#625 phase 4): or trace the sun (`rt_sun_vis`; set only with flag 128 in its sun mode)
     let rt_sh = rt_shadow_on();
     if (rt_sh) {
-        vis = rt_sun_vis(i.wpos, face_n, select(select(RT_CAR | RT_PROP, RT_CAR, cascade_on()), RT_ALL, lit), i.clip.xy, rt_cone.x, select(RT_SUN_RAYS_WORLD, select(1u, RT_SUN_RAYS, g.car_fx.z > 0.5), lit));
+        // (#761 phase 2, 9.53.11: without TAA the sun mask's filtered visibility where this fragment finds its texel in the
+        // prepass, `rt_sun_mask`; elsewhere, with TAA and in every view without the mask, the fragment's own rays)
+        vis = rt_sun_mask(i.clip.xy, i.rel.xyz, dp_x, dp_y, face_n);
+        if (vis < 0.0) {
+            vis = rt_sun_vis(i.wpos, face_n, select(select(RT_CAR | RT_PROP, RT_CAR, cascade_on()), RT_ALL, lit), i.clip.xy, rt_cone.x, select(RT_SUN_RAYS_WORLD, select(1u, RT_SUN_RAYS, g.car_fx.z > 0.5), lit));
+        }
     } else if (flag(128u)) {
         // REMASTER world sun shadows (#444 phase 6 stage B): near the camera the cars' cascade layers, the map only for
         // the weight left past them
@@ -4046,15 +5399,20 @@ fn remaster(i_in: VsOut) -> vec4<f32> {
     // as a sun shadow (not in the overhead mode of the dark tracks: its map and darkness are the lamps', below)
     // (#690: `cloud_v` the clouds' part of the world's `vis`, which the blur keeps)
     var cloud_v = 1.0;
+    // (#798 phase 2c: the share of `vis` that is the clouds', which a pane's sun glint swaps for the sun disc's own)
+    var cloud_k = 1.0;
     if (cloud_on()) {
         if (lit) {
-            vis = vis * cloud_lit(i.wpos);
+            cloud_k = cloud_lit(i.wpos);
+            vis = vis * cloud_k;
         } else if (!storm && cascade_on()) {
             // (#444 phase 6 stage B: within the cascades a sun shadow like any other)
             cloud_v = cloud_cascade(i.wpos);
+            cloud_k = cloud_v;
             vis = vis * cloud_v;
         } else if (!storm && (!flag(128u) || sh_u.p.w <= 0.0)) {
             cloud_v = cloud_world(i.wpos);
+            cloud_k = cloud_v;
             vis = vis * cloud_v;
         }
     }
@@ -4099,9 +5457,18 @@ fn remaster(i_in: VsOut) -> vec4<f32> {
         }
         // REMASTER velocity blur (#690): the same darkening without the cars' part (the clouds and the world's shade stay)
         let free = 1.0 - (1.0 - cloud_v * vis_w) * dark;
-        c_free = c * free;
-        c = c * (1.0 - (1.0 - vis) * dark);
-        px_shade = (1.0 - (1.0 - vis) * dark) / max(free, 1e-3);
+        if (g.glow.y > 0.0 && i.split_sun.a > 0.5) {
+            // REMASTER #856: the sun's part (`dark` of the light) in the sun's hue, the shade's part as baked
+            let sp = sun_hue_k(c * dark);
+            let rest = c * (1.0 - dark);
+            c_free = rest + sp * (cloud_v * vis_w);
+            c = rest + sp * vis;
+            px_shade = shade_ratio(c, c_free);
+        } else {
+            c_free = c * free;
+            c = c * (1.0 - (1.0 - vis) * dark);
+            px_shade = (1.0 - (1.0 - vis) * dark) / max(free, 1e-3);
+        }
     }
     if (!lit && !storm && cloud_on() && select(!cascade_on(), sh_u.p.w > 0.0, flag(128u))) {
         // the clouds' shadow alone: the car shadows off, or in the overhead mode
@@ -4201,6 +5568,9 @@ fn remaster(i_in: VsOut) -> vec4<f32> {
             }
         }
     }
+    // (#798 phase 2: the glass glare's light, kept for its debug view; #801: whether no glare pass texel matched)
+    var glare_px = vec3<f32>(0.0);
+    var glare_miss = false;
     // REMASTER + flashlight (motorview only): the torch cone, before the texture multiplies
     if (g.flash_col.w > 0.0) {
         if (wl) {
@@ -4210,6 +5580,58 @@ fn remaster(i_in: VsOut) -> vec4<f32> {
             dl += fl;
             if (i.env < 1.5 || sign || glass) {
                 c = cap(c + fl * i.albedo);
+            }
+        }
+    }
+    // REMASTER glass glare (#798 phase 2, `rt_glare`): the sun the glass throws, on the world and the scene objects (not the
+    // glass itself), as the flashlight is added. (#801) Mode 2: the glare pass's light at this fragment
+    // (`rt_glare_read`, half size, depth-aware), its dominant direction's cosine on this normal; mode 1: traced here.
+    // (#800 phase 3) The cars too in mode 2 (the glare pass traced their texels; not their windows): into `dl`, which every
+    // finish takes; mode 1 (a view without the pass) leaves them out
+    if (glare_on() && (!car_draw || GLARE == 2u) && !glass && !(car_draw && car_glass(i.env))) {
+        let ng = select(select(n0, nn, packed_n), nw, wl);
+        var gl = vec3<f32>(0.0);
+        if (GLARE == 2u) {
+            let r = rt_glare_read(i.clip.xy, i.rel.xyz, dp_x, dp_y, face_n);
+            gl = r.u * max(dot(ng, r.dir), 0.0);
+            glare_miss = !r.found;
+        } else {
+            let a = rt_glare(i.wpos, ng, face_n, rt_cone, i.clip.xy, RT_NO_CAR);
+            let b = rt_bounce(i.wpos, ng, face_n, rt_cone, i.clip.xy);
+            gl = a.c + b.c;
+        }
+        if (wl) {
+            wlin += gl;
+            glare_px = pow(gl, vec3<f32>(1.0 / GAMMA));
+        } else {
+            // (in gamma space, as the other lights there)
+            glare_px = pow(gl, vec3<f32>(1.0 / GAMMA));
+            dl += glare_px;
+            if (i.env < 1.5 || sign) {
+                c = cap(c + glare_px * i.albedo);
+            }
+        }
+    }
+    // REMASTER RT emissive lights (#842 phase 2): the signs' and lit windows' light (rt.wgsl `rt_emissive_read`, the face
+    // cosine in), on the receivers the glare lights, the cars' bodies too (not their glass), added as the glare is
+    // (phase 4) none on a surface that glows itself (it is drawn lit; the light of its own patch and its neighbours' on it
+    // washed signs and facades out): a texture painted lit or a lamp head (`snormal.w`), a self-lit corner (as `day_glass`
+    // takes it), a glowing texel of a glow map (`EM_SELF_GLOW`)
+    var emis_px = vec3<f32>(0.0);
+    if (emissive_on() && !glass && !(car_draw && car_glass(i.env))) {
+        var em = rt_emissive_read(i.clip.xy, i.rel.xyz, dp_x, dp_y, face_n).u;
+        if (!lit && dot(i.snormal.xyz, i.snormal.xyz) > 0.25) {
+            let self_lit = (1.0 - clamp(i.split_sun.a, 0.0, 1.0)) * step(0.5, min(i.color.r, min(i.color.g, i.color.b)));
+            let glowing = smoothstep(0.5 * EM_SELF_GLOW, EM_SELF_GLOW, max(glow.r, max(glow.g, glow.b)));
+            em = em * (1.0 - max(max(select(0.0, 1.0, i.snormal.w > 0.1), self_lit), glowing));
+        }
+        emis_px = pow(em, vec3<f32>(1.0 / GAMMA));
+        if (wl) {
+            wlin += em;
+        } else {
+            dl += emis_px;
+            if (i.env < 1.5 || sign) {
+                c = cap(c + emis_px * i.albedo);
             }
         }
     }
@@ -4261,7 +5683,33 @@ fn remaster(i_in: VsOut) -> vec4<f32> {
         if (u32(g.spot_n.y + 0.5) >= 18u && u32(g.spot_n.y + 0.5) <= 20u) {
             dbg = rt_debug(i, u32(g.spot_n.y + 0.5) - 18u);
         }
+        // REMASTER sun mask (#761, case 21 sun-mask): does this fragment find its texel in the prepass's image (rt.wgsl
+        // `rt_sun_mask_debug`)
+        if (u32(g.spot_n.y + 0.5) == 21u) {
+            dbg = rt_sun_mask_debug(i.clip.xy, i.rel.xyz, dp_x, dp_y, face_n);
+        }
+        // (#761 phases 2-3, cases 22 sun-vis, 23 sun-vis-raw, 24 sun-blur): the sun mask's visibility at this fragment's
+        // texel, filtered or as traced, or the filter's radius (render.rs sets the filter's mode; rt.wgsl `rt_sun_vis_debug`)
+        if (u32(g.spot_n.y + 0.5) >= 22u && u32(g.spot_n.y + 0.5) <= 24u) {
+            dbg = rt_sun_vis_debug(i.clip.xy, i.rel.xyz, dp_x, dp_y, face_n);
+        }
+        // REMASTER glass glare (#798 phase 2, case 27 rt-glare): the glare's light alone over the dimmed lighting; (#801)
+        // magenta where no texel of the glare pass matched the fragment
+        if (u32(g.spot_n.y + 0.5) == 27u) {
+            dbg = select(min(0.2 * c + glare_px, vec3<f32>(1.0)), vec3<f32>(1.0, 0.0, 1.0), glare_miss);
+        }
+        // REMASTER RT emissive lights (#842 phase 2, case 28 rt-emissive): their light alone over the dimmed lighting
+        if (u32(g.spot_n.y + 0.5) == 28u) {
+            dbg = min(0.2 * c + emis_px, vec3<f32>(1.0));
+        }
         return vec4<f32>(out_rgb(dbg), select(1.0, key, ALPHA_TO_COVERAGE && textured));
+    }
+    // REMASTER rain (#201 phase 5, #770 phase 2): wet paint and mud on a car's body and rims; lamps (4), carbon (6) and tyres
+    // (7) stay as they are. The water's shape first (`car_wet_pre`): the finishes and polished metal mirror along its normal
+    let car_wet_on = lit && g.car_fx.z > 0.5 && g.car_fx.x + g.car_fx.y > 0.0 && i.env < 5.5 && (i.env < 3.5 || i.env > 4.5);
+    var wet = car_wet_none(n);
+    if (car_wet_on) {
+        wet = car_wet_pre(n, i.wpos, dp_x, dp_y, car_glass(i.env));
     }
     // (the baked light before the texel, for the glass's frames and panes)
     let c_lit = c;
@@ -4285,14 +5733,25 @@ fn remaster(i_in: VsOut) -> vec4<f32> {
         // REMASTER ray tracing (#625 phase 3): the pane mirrors the traced scene along its bowed normal; where the ray
         // misses, `glass_env` (the cube within the style's reach, the sky past it). The screen-space pass is not drawn
         // then (render.rs `rt_reflects`); the see-through panes trace here too, in their pass (#739, `rt_see_pipes`)
+        let gi = u32(clamp(round((i.env - 11.0) * 64.0), 0.0, 15.0));
         if (flag(RT_REFL_FLAG)) {
             gp.sky = rt_env(i.wpos, face_n, reflect(-vd, gp.gn), rt_cone, gp.sky);
+        } else {
+            // REMASTER glass glints (#798 phase 1) [design choice]: without RT reflections the car lights and street
+            // lamps still show in the pane, as the traced reflection shows them (`rt_lamps`, the same balls, gain and
+            // facing), within the style's `Reach`. APPROX: no occlusion (a lamp behind a wall glints too: that needs a ray)
+            gp.sky += rt_lamps(i.wpos, reflect(-vd, gp.gn), min(g.glass[3u * gi + 2u].x, RT_REFL_FAR)) * GLASS_GLINT_GAIN;
         }
         let gn = gp.gn;
         let pane_w = gp.pane_w;
+        // REMASTER (#798 phase 2c) [design choice]: the sharp glint is the sun disc's image, so the clouds dim it by the disc's
+        // own visibility (`cloud_disc`) in place of the soft share they take from diffuse light (`cloud_k`)
+        var glint_vis = vis;
+        if (cloud_on()) {
+            glint_vis = vis / max(cloud_k, 1e-3) * mix(1.0, cloud_disc(i.wpos), GLARE_CLOUD);
+        }
         // REMASTER frameless glass (#694): the frames are the textured world as drawn without glass (exactly so where
         // pane_w is 0, the pack's highlight too); the panes the darkened, tinted texel under the reflection
-        let gi = u32(clamp(round((i.env - 11.0) * 64.0), 0.0, 15.0));
         if (g.glass[3u * gi + 2u].y > 0.5) {
             spec_k = 1.0 - pane_w;
             if (pane_w > 0.0) {
@@ -4307,13 +5766,13 @@ fn remaster(i_in: VsOut) -> vec4<f32> {
                 }
                 c = glass_colour(c, c_lit, gp, true, see_w);
                 let hv = normalize(g.sun_dir.xyz + vd);
-                let glint = select(0.0, pow(max(dot(gn, hv), 0.0), GLASS_SHINE) * g.sun.w * GLASS_SPEC * vis * pane_w, dot(gn, g.sun_dir.xyz) > 0.0);
+                let glint = select(0.0, pow(max(dot(gn, hv), 0.0), GLASS_SHINE) * g.sun.w * GLASS_SPEC * glint_vis * pane_w, dot(gn, g.sun_dir.xyz) > 0.0);
                 retro = glint * g.sun.rgb;
             }
         } else {
         c = glass_colour(c, c_lit, gp, false, 0.0);
         let hv = normalize(g.sun_dir.xyz + vd);
-        let glint = select(0.0, pow(max(dot(gn, hv), 0.0), GLASS_SHINE) * g.sun.w * GLASS_SPEC * vis * pane_w, dot(gn, g.sun_dir.xyz) > 0.0);
+        let glint = select(0.0, pow(max(dot(gn, hv), 0.0), GLASS_SHINE) * g.sun.w * GLASS_SPEC * glint_vis * pane_w, dot(gn, g.sun_dir.xyz) > 0.0);
         retro = glint * g.sun.rgb;
         }
     } else if (sign) {
@@ -4398,7 +5857,8 @@ fn remaster(i_in: VsOut) -> vec4<f32> {
         } else if (i.env > 5.15) {
             finish = fin_pearl();
         }
-        let r = fin_reflect_dir(n, vd);
+        // (#770 phase 2: along the water's normal, `wet.n`; `n` on a dry car)
+        let r = car_wet_reflect(wet, n, vd);
         var env = (g.ambient.rgb + 0.5 * g.sun.rgb) * PAINT_PLAIN_ENV;
         var env_soft = env;
         if (g.env.x > 1.5) {
@@ -4409,8 +5869,9 @@ fn remaster(i_in: VsOut) -> vec4<f32> {
             env_soft = env;
         }
         // REMASTER ray tracing (#625 phase 2): the traced scene where the mirrored ray hits it (`rt_env`); the
-        // flakes' softened picture stays the cube's
-        if (flag(RT_REFL_FLAG)) {
+        // flakes' softened picture stays the cube's. (#770 phase 2: not under a water bead, whose dome scatters the
+        // rays: the cube there)
+        if (flag(RT_REFL_FLAG) && wet.mask <= 0.5) {
             env = rt_env(i.wpos, face_n, r, rt_cone, env);
         }
         let nl = max(dot(n, g.sun_dir.xyz), 0.0) * vis;
@@ -4426,27 +5887,28 @@ fn remaster(i_in: VsOut) -> vec4<f32> {
             let fl = paint_flake(car_space(i.wpos), n, h, dp_x, dp_y, select(METALLIC_FLAKE_CELL, PEARL_FLAKE_CELL, pearl), select(METALLIC_FLAKE_TILT, PEARL_FLAKE_TILT, pearl), select(METALLIC_FLAKE_SHINE, PEARL_FLAKE_SHINE, pearl));
             flakes = fl * select(METALLIC_FLAKE_GAIN, PEARL_FLAKE_GAIN, pearl) * sun * mix(vec3<f32>(1.0), fin_hue(zone), PAINT_FLAKE_SUN_TINT);
         }
-        c = cap(fin_shade(finish, FinishIn(zone, n, vd, g.sun_dir.xyz, light, sun, env, env_soft, flakes, vis)));
+        c = cap(fin_shade(finish, FinishIn(zone, wet.n, vd, g.sun_dir.xyz, light, sun, env, env_soft, flakes, vis)));
     } else if (i.env > 3.5) {
         // self-lit lamp parts keep their colour
     } else if (i.env > 2.5) {
         // polished metal: the surroundings mirrored with a metal's Fresnel (this frame's cube,
         // else the sphere-mapped env layer, else a grey from the track's light), a sharp sun
         // highlight and a little diffuse
+        // (#770 phase 2: along the water's normal, `wet.n`; `n` on a dry car; the cube under a bead, as the paint)
         var env = g.ambient.rgb + 0.5 * g.sun.rgb;
         if (g.env.x > 1.5) {
-            env = env_gamma(cube_soft(reflect(-vd, n), METAL_SPREAD));
+            env = env_gamma(cube_soft(car_wet_reflect(wet, n, vd), METAL_SPREAD));
         } else if (g.env.x > 0.5) {
             env = e.rgb;
         }
         // REMASTER ray tracing (#625 phase 3): the traced scene in the cube's place (one sharp ray)
-        if (flag(RT_REFL_FLAG)) {
-            env = rt_env(i.wpos, face_n, reflect(-vd, n), rt_cone, env);
+        if (flag(RT_REFL_FLAG) && wet.mask <= 0.5) {
+            env = rt_env(i.wpos, face_n, car_wet_reflect(wet, n, vd), rt_cone, env);
         }
         env = mix(env, vec3<f32>(dot(env, vec3<f32>(0.3, 0.59, 0.11))), METAL_GREY);
         let hue = i.albedo / max(max(i.albedo.r, max(i.albedo.g, i.albedo.b)), 1e-3);
         let f0 = METAL_F0 * hue;
-        let fr = f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - ndv, 5.0);
+        let fr = f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - clamp(dot(wet.n, vd), 0.0, 1.0), 5.0);
         let nl = max(dot(n, g.sun_dir.xyz), 0.0) * vis;
         let diffuse = METAL_BASE * hue * cap(max(amb + nl * g.sun.rgb + dl, vec3<f32>(0.0))) * METAL_DIFFUSE;
         let h = normalize(g.sun_dir.xyz + vd);
@@ -4457,11 +5919,32 @@ fn remaster(i_in: VsOut) -> vec4<f32> {
         let fr = select(0.0, GLOSS_F0 + (1.0 - GLOSS_F0) * pow(1.0 - ndv, 5.0), flag(4u));
         c = cap(mix(c * (0.4 + 1.1 * e.rgb), e.rgb, fr));
     }
-    // REMASTER rain (#201 phase 5): wet paint and mud on a car's body and rims (`car_weather`); lamps (4), carbon (6) and
-    // tyres (7) stay as they are
-    if (lit && g.car_fx.z > 0.5 && g.car_fx.x + g.car_fx.y > 0.0 && i.env < 5.5 && (i.env < 3.5 || i.env > 4.5)) {
+    // REMASTER rain (#201 phase 5, #770 phase 2): the mud, the film and the beads over the shaded colour (`car_weather`);
+    // the finishes (4.5..5.5) and polished metal (3) mirrored along the water's normal already
+    if (car_wet_on) {
         let wnl = max(dot(n, g.sun_dir.xyz), 0.0) * vis;
-        c = cap(car_weather(c, n, vd, i.wpos, dp_x, dp_y, cap(max(amb + wnl * g.sun.rgb + dl, vec3<f32>(0.0))), e.rgb, vis));
+        let bent = i.env > 4.5 || (i.env > 2.5 && i.env < 3.5);
+        c = cap(car_weather(c, wet, bent, n, vd, i.wpos, cap(max(amb + wnl * g.sun.rgb + dl, vec3<f32>(0.0))), e.rgb, vis));
+    }
+    // REMASTER car window glints (#800 phase 1) [design choice]: the sun's sharp glint and the car lights' and street lamps'
+    // glints on a car's glass (Reflection and Enhanced shading), added after the surface limit like the building glass's
+    // (`retro`: reaches the bloom). The sun disc's own visibility replaces the clouds' soft share (#798 phase 2c). The lamps
+    // are `rt_lamps` (no ray) under a Schlick reflection, unless the traced reflection of Enhanced already shows them
+    // (`rt_env`). APPROX: no occlusion for the lamps; a car's own lights face away from its windows' mirror rays
+    if (lit && car_glass(i.env)) {
+        var gvis = vis;
+        if (cloud_on()) {
+            gvis = vis / max(cloud_k, 1e-3) * mix(1.0, cloud_disc(i.wpos), GLARE_CLOUD);
+        }
+        let gr = car_wet_reflect(wet, n, vd);
+        let gh = normalize(g.sun_dir.xyz + vd);
+        if (dot(wet.n, g.sun_dir.xyz) > 0.0) {
+            retro += g.sun.rgb * (pow(max(dot(wet.n, gh), 0.0), CAR_GLASS_SHINE) * g.sun.w * CAR_GLASS_SPEC * gvis);
+        }
+        if (!(i.env > 4.5 && flag(RT_REFL_FLAG) && wet.mask <= 0.5)) {
+            let gf = CAR_GLASS_F0 + (1.0 - CAR_GLASS_F0) * pow(1.0 - ndv, 5.0);
+            retro += rt_lamps(i.wpos, gr, min(CAR_GLASS_REACH, RT_REFL_FAR)) * (gf * CAR_GLASS_GLINT_GAIN);
+        }
     }
     // REMASTER texture pack: the sun's highlight on the smoother patches of a roughness map (plain
     // asphalt, r about 1, gets none)
@@ -4479,10 +5962,10 @@ fn remaster(i_in: VsOut) -> vec4<f32> {
         // a darkens a black blend in gamma space
         a = 1.0 - pow(1.0 - a, GAMMA);
     }
-    // REMASTER #663 night versions: a pack texture's night glow map, the window's own light at the night's excess (after the
+    // REMASTER #663 night versions (#852: and a night track's own night, `Globals::glow`): a pack texture's night glow map, the window's own light (after the
     // shading, so no shadow or reflection dims it; under the fog)
-    if (night_on()) {
-        c = c + glow * (g.night.w * NIGHT_EMIT);
+    if (g.glow.x > 0.0) {
+        c = c + glow * (g.glow.x * NIGHT_EMIT * pack_emit_gain(i.layer));
     }
     let fog = select(i.rel.w, fog_at(i.wpos), flag(2u));
     // the fog is mixed in gamma space, like the original, so the tracks keep their haze
@@ -4728,10 +6211,16 @@ fn flare_shape(q: vec2<f32>, kind: i32) -> vec3<f32> {
 // REMASTER: halos with a computed shape (flag 16) instead of the 32-colour sprites; the
 // texture's tint comes in the normal (render.rs halo_quads). Lens flares and additive
 // particles share the pass and have no tint: they keep their textures, as in fs_halo.
-// the bolt's profile across its quad (-1..1): the core's and the glow's falloff, and the glow's share
+// the bolt's profile across its ribbons (-1..1): the core ribbon (uv.x 0, three core widths to each side) a white
+// gaussian; the glow ribbon (uv.x 1, render.rs BOLT_GLOW_REACH core widths, #810) a power law
+// BOLT_GLOW * (BOLT_GLOW_R / (|q| + BOLT_GLOW_R))^BOLT_GLOW_POW (a long soft tail, faded out over the ribbon's outer part
+// from BOLT_GLOW_FADE on) in a cold tint
 const BOLT_CORE: f32 = 30.0;
-const BOLT_SPREAD: f32 = 4.0;
-const BOLT_GLOW: f32 = 0.3;
+const BOLT_GLOW: f32 = 0.7;
+const BOLT_GLOW_R: f32 = 0.1;
+const BOLT_GLOW_POW: f32 = 1.5;
+const BOLT_GLOW_FADE: f32 = 0.6;
+const BOLT_GLOW_TINT: vec3<f32> = vec3<f32>(0.35, 0.55, 1.0);
 
 @fragment
 fn fs_halo_remaster(i: VsOut) -> @location(0) vec4<f32> {
@@ -4745,10 +6234,14 @@ fn fs_halo_remaster(i: VsOut) -> @location(0) vec4<f32> {
     }
     if (i.color.a > 4.5 && i.color.a < 5.5) {
         // REMASTER lightning bolt (#201 phase 7, render.rs `bolt_quads`, alpha 5): a white-hot core across the channel in a
-        // soft glow; the colour carries the bolt's brightness (hot over the bloom threshold in HDR)
-        let q = i.uv.y * 2.0 - 1.0;
-        let shape = exp(-q * q * BOLT_CORE) + BOLT_GLOW * exp(-q * q * BOLT_SPREAD);
-        return vec4<f32>(i.color.rgb * shape, 1.0);
+        // soft bluish glow (#810: power-law falloff, after the distance glow of Shadertoy WscyWB, idea only); the colour
+        // carries the bolt's brightness (hot over the bloom threshold in HDR)
+        let q = abs(i.uv.y * 2.0 - 1.0);
+        if (i.uv.x > 0.5) {
+            let glow = BOLT_GLOW * pow(BOLT_GLOW_R / (q + BOLT_GLOW_R), BOLT_GLOW_POW) * (1.0 - smoothstep(BOLT_GLOW_FADE, 1.0, q));
+            return vec4<f32>(i.color.rgb * BOLT_GLOW_TINT * glow, 1.0);
+        }
+        return vec4<f32>(i.color.rgb * exp(-q * q * BOLT_CORE), 1.0);
     }
     if (flag(16u) && i.color.a > 1.5 && i.color.a < 3.5) {
         let q = i.uv * 2.0 - 1.0;
@@ -4792,6 +6285,23 @@ fn map_normal(nr: vec4<f32>, n: vec3<f32>, dp_x: vec3<f32>, dp_y: vec3<f32>, duv
 // REMASTER sparks (09-remaster 9.16) [design choice]: thin hot streaks, head at uv.x = 1, fading
 // to the tail (vblur.wgsl `fs_spark` is the same shape, drawn after the velocity blur).
 const SPARK_HDR_GAIN: f32 = 4.0;
+// The quad is SPARK_WIDEN times wider than the hot core (fx.rs `SPARK_WIDEN`, keep the same), so a soft glow of
+// SPARK_HALO (its brightness against the core's) fits round it: the Shadertoy spark fountain's wide falloff
+// [design choice]. The core keeps the width it had before (6 * SPARK_WIDEN^2 below). The twin is in vblur.wgsl.
+const SPARK_WIDEN: f32 = 3.0;
+const SPARK_HALO: f32 = 0.3;
+
+// brightness of a spark fragment: `across` -1..1 over the quad's width, `along` 0 tail .. 1 head
+fn spark_shape(across: f32, along: f32) -> f32 {
+    // (#823) a sub-pixel streak under MSAA is shaded at a pixel centre outside its triangle, where uv runs past 0..1:
+    // pow(negative, 1.5) is NaN, which the post pass drew black and the bloom as 60000 (a white glow round black cores)
+    let al = clamp(along, 0.0, 1.0);
+    let ac = clamp(across, -1.0, 1.0);
+    let fade = pow(al, 1.5) * smoothstep(1.0, 0.9, al);
+    let core = exp(-ac * ac * 6.0 * SPARK_WIDEN * SPARK_WIDEN);
+    let halo = SPARK_HALO * exp(-ac * ac * 3.0) * smoothstep(1.0, 0.6, abs(ac));
+    return (core + halo) * fade;
+}
 
 // REMASTER (#757 phase 3) the Olympos VTOL's jets, drawn with the sparks [design choice: the look of the user's reference
 // GIF, a pale blue-white column of even width with white shock diamonds, fading through lavender to a pink tail]. The
@@ -4862,7 +6372,7 @@ fn fs_spark(i: VsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(out_rgb(j.rgb) * j.a * i.color.a * select(1.0, SPARK_HDR_GAIN, linear()), 1.0);
     }
     let across = i.uv.y * 2.0 - 1.0;
-    let shape = exp(-across * across * 6.0) * pow(i.uv.x, 1.5) * smoothstep(1.0, 0.9, i.uv.x);
+    let shape = spark_shape(across, i.uv.x);
     return vec4<f32>(out_rgb(i.color.rgb) * shape * i.color.a * select(1.0, SPARK_HDR_GAIN, linear()), 1.0);
 }
 
@@ -4909,6 +6419,74 @@ fn smoke_light(i: VsOut) -> vec3<f32> {
     return light;
 }
 
+// REMASTER rain (#767 phase 2) [design choice; the footage in reference_materials/rain-road/ref_far_haze_t7.4.png]: the mist of
+// the wheels' spray (fx.rs `Kind::Spray`) is computed, not the smoke frames (round cotton puffs). render.rs `sprite_quads`
+// sends in the vertex normal: y = 1 (the spray's mark) + the puff's number (whole part: its pattern) + its noise time
+// (fraction x MIST_TIME), z = its half width in metres. The wisps are value noise scaled by the square root of that width: a
+// young puff (1.0 m, #768) already has four wisps across it (a single one is a ball), an old one (3.2 m) eight (a
+// blown-up texture would grow blobs); two octaves drift apart with the puff's age; the noise breaks up a soft round
+// falloff. The quad is flatter than wide, so the wisps lie along the road.
+// wisps across a puff of 1 m half width (the coarsest octave; x the square root of the half width)
+const MIST_FREQ: f32 = 2.2;
+// the wisps' shape: the noise's scale across and up the quad (wider than high: streaks along the road, not balls)
+const MIST_FLAT: vec2<f32> = vec2<f32>(0.7, 1.4);
+// how much the noise breaks the puff up (0 = a smooth round puff, 1 = down to nothing between the wisps)
+const MIST_BREAK: f32 = 0.45;
+// the share of the puff's radius that is its full core (the falloff runs from here to the rim)
+const MIST_CORE: f32 = 0.05;
+// the range of the noise time the vertex sends in the fraction (render.rs `MIST_TIME`)
+const MIST_TIME: f32 = 4.0;
+// under this opacity (1 / 255) a mist pixel is dropped (`mist_thin`)
+const MIST_CUT: f32 = 0.004;
+// the light of the mist: its share of the sun from every side, and more of it looking towards the sun through the mist
+// (water drops scatter light forwards: Henyey-Greenstein lobe `hg_phase`, MIST_G its sharpness), and its brightness as a
+// whole (a grey haze under the sky's light, not a white cloud)
+const MIST_SUN_BACK: f32 = 0.5;
+const MIST_SUN_FWD: f32 = 2.5;
+const MIST_G: f32 = 0.6;
+const MIST_BRIGHT: f32 = 0.7;
+
+// the mist puff's round falloff, before the noise: 1 in its core, 0 at the rim (squared: no rim to see, the puff melts into its
+// neighbours)
+fn mist_fall(i: VsOut) -> f32 {
+    let edge = 1.0 - smoothstep(MIST_CORE, 1.0, length(i.uv * 2.0 - 1.0));
+    return edge * edge;
+}
+
+// whether a mist pixel is too thin to show whatever its noise: dropped before the noise and the light are computed (more than
+// half of a quad: its corners and thin rim; an old, faint puff almost whole. [O] #767 phase 2: without it the noise alone cost
+// 0.4 ms at 2560x1440 behind a pack of seven)
+fn mist_thin(fall: f32, alpha: f32) -> bool {
+    return fall * alpha * (1.0 + MIST_BREAK) < MIST_CUT;
+}
+
+// the mist puff's opacity before its contact fade, `fall` its `mist_fall`
+fn mist_density(i: VsOut, fall: f32) -> f32 {
+    let q = i.uv * 2.0 - 1.0;
+    let phase = max(i.wnormal.y - 1.0, 0.0);
+    let id = i32(floor(phase));
+    let t = fract(phase) * MIST_TIME;
+    let p = q * MIST_FLAT * (sqrt(max(i.wnormal.z, 0.0)) * MIST_FREQ) + vec2<f32>(skid_hash(vec2<i32>(id, 7)), skid_hash(vec2<i32>(id, 13))) * 97.0;
+    // (two octaves: a third, finer one cost 0.2 ms more behind a pack and showed only in close-ups)
+    let n = skid_noise(p + t * vec2<f32>(0.9, 0.35)) * 0.6 + skid_noise(p * 2.6 + vec2<f32>(17.0, 3.0) - t * vec2<f32>(0.5, 1.1)) * 0.4;
+    return clamp(fall * mix(1.0, 2.0 * n, MIST_BREAK), 0.0, 1.0);
+}
+
+// the light on the mist: the sky's ambient and the sun, most of it scattered forwards (`MIST_SUN_*`), where it is (#641)
+fn mist_light(i: VsOut) -> vec3<f32> {
+    var sh = vec2<f32>(1.0);
+    if (probe_on()) {
+        sh = particle_shelter(i.wpos);
+    }
+    var sun = sh.x;
+    if (cloud_on()) {
+        sun = sun * cloud_lit(i.wpos);
+    }
+    let ray = normalize(i.wpos - g.cam_pos.xyz);
+    let lobe = MIST_SUN_BACK + MIST_SUN_FWD * hg_phase(dot(ray, g.sun_dir.xyz), MIST_G);
+    return (min(g.ambient.rgb * sh.y + g.sun.rgb * (SMOKE_SUN * sun * lobe), vec3<f32>(1.6)) + vec3<f32>(SMOKE_FLOOR)) * MIST_BRIGHT;
+}
+
 // REMASTER shelter (#641): the light share of a particle at `p` (smoke, spray): x of the sun, y of the sky ambient
 // (towards up, so the open road stays as it was).
 fn particle_shelter(p: vec3<f32>) -> vec2<f32> {
@@ -4923,9 +6501,22 @@ fn smoke_colour(i: VsOut, light: vec3<f32>) -> vec3<f32> {
 // (the mirror, the viewports and a frame without a depth to read; soft.wgsl `fs_smoke_soft` in the main view)
 @fragment
 fn fs_smoke(i: VsOut) -> @location(0) vec4<f32> {
-    let dens = smoke_density(i);
+    var dens = 0.0;
+    var light = vec3<f32>(0.0);
+    if (i.wnormal.y > 0.5) {
+        // REMASTER rain (#767 phase 2): the wheels' mist is computed (`mist_density`), lit forwards (`mist_light`)
+        let fall = mist_fall(i);
+        if (mist_thin(fall, i.color.a)) {
+            discard;
+        }
+        dens = mist_density(i, fall);
+        light = mist_light(i);
+    } else {
+        dens = smoke_density(i);
+        light = smoke_light(i);
+    }
     let ground = smoothstep(0.0, SMOKE_SOFT, i.wpos.y - i.wnormal.x);
-    let c = smoke_colour(i, smoke_light(i));
+    let c = smoke_colour(i, light);
     return vec4<f32>(out_rgb(c), dens * ground * i.color.a);
 }
 
@@ -4974,7 +6565,11 @@ fn dome_radiance(d: vec3<f32>, lod: f32) -> vec3<f32> {
     let u = (atan2(d.x, -d.z) - g.fog3.y) / 6.2831853 + 0.5;
     let half = 0.5 / f32(textureDimensions(sky_hdri).y);
     let v = clamp(acos(clamp(d.y, -1.0, 1.0)) / 3.1415927, half, 1.0 - half);
-    let c = min(textureSampleLevel(sky_hdri, samp, vec2<f32>(u, v), lod).rgb * g.fog3.z * (1.0 + STORM_DOME * g.gain.w), vec3<f32>(DOME_MAX));
+    var c = min(textureSampleLevel(sky_hdri, samp, vec2<f32>(u, v), lod).rgb * g.fog3.z * (1.0 + STORM_DOME * g.gain.w), vec3<f32>(DOME_MAX));
+    // REMASTER rain lightning (#810 phase 2): the glow in the clouds round the bolt's top
+    if (g.storm_glow.w > 0.0) {
+        c += c * storm_glow_at(d) * STORM_GLOW_HDRI;
+    }
     if (g.night_sky.w > 0.0) {
         return c + night_floor(d);
     }
@@ -5366,6 +6961,10 @@ fn fs_sky_dynamic(i: SkyOut) -> @location(0) vec4<f32> {
         // several frames, a flash must not lag: it is added here, where the sky is drawn)
         let lit = m.rgb * g.fog3.z * (1.0 + STORM_DOME * g.gain.w) + STORM_TINT * (STORM_CLOUD * g.gain.w * (1.0 - m.a)) * g.fog3.z;
         var behind = min(lit, vec3<f32>(DOME_MAX));
+        // #810 phase 2: the glow lit inside the clouds round the bolt's top, a little of it in clear air
+        if (g.storm_glow.w > 0.0) {
+            behind += storm_glow_at(d) * (storm_glow_lumps(d) * mix(STORM_GLOW_CLOUD, STORM_GLOW_AIR, m.a) * g.fog3.z);
+        }
         if (g.night_sky.w > 0.0) {
             behind += night_floor(d) * mix(NIGHT_SKY_CLOUD, 1.0, m.a);
         }

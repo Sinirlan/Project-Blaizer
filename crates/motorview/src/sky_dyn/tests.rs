@@ -166,6 +166,8 @@ fn round_trip() {
         sun_size: 1.25,
         exposure: -0.5,
         tint: [1.1, 0.9, 0.8],
+        sun_tint: [1.2, 1.0, 0.75],
+        sun_hue: 0.6,
         cloud_cover: 0.7,
         cloud_base: 1200.0,
         cloud_thickness: 1800.0,
@@ -174,6 +176,7 @@ fn round_trip() {
         wind_speed: 7.5,
         cirrus_cover: 0.6,
         cirrus_height: 9500.0,
+        god_rays: 2.5,
         city_glow: [0.25, 0.125, 0.5],
         moon_size: 4.5,
         moon_azimuth: 120.0,
@@ -199,6 +202,21 @@ fn round_trip() {
         let t = track_default(track);
         assert_eq!(from_text(&to_text(&t), Recipe::BASE).0, t, "track {track}");
     }
+}
+
+/// #836 phase 4: the tracks' own god rays: none on the night and on the decks without gaps (RedRock, Goldbridge), some on the
+/// rest; NolbyHills (a high sun out of the picture) fainter than Atlantika, RuhrStadt's dense deck the strongest
+#[test]
+fn god_rays_per_track() {
+    let g = |t: u32| track_default(t).god_rays;
+    for t in [1, 3, 8] {
+        assert_eq!(g(t), 0.0, "track {t}");
+    }
+    for t in [2, 4, 5, 6, 7] {
+        assert!(g(t) > 0.0, "track {t}");
+    }
+    assert!(g(2) < g(4), "NolbyHills fainter than Atlantika");
+    assert!(g(7) > g(4), "RuhrStadt's dense deck needs more gain");
 }
 
 #[test]
@@ -232,10 +250,12 @@ fn clouds_load_and_stay_out_of_the_air() {
     let (r, w) = from_text("Mie 9\nSun 12\n", track_default(8));
     assert!(w.is_empty(), "{w:?}");
     assert_eq!((r.cloud_cover, r.wind_speed), (track_default(8).cloud_cover, track_default(8).wind_speed));
-    let (r, w) = from_text("CloudCover 0.2\nCloudBase 900\nWindHeading 270\nCirrusCover 0.1\nCirrusHeight 7000\nCityGlow 0.5 0.25 0.125\n", Recipe::BASE);
+    let (r, w) = from_text("CloudCover 0.2\nCloudBase 900\nWindHeading 270\nCirrusCover 0.1\nCirrusHeight 7000\nCityGlow 0.5 0.25 0.125\nGodRays 0.4\n", Recipe::BASE);
     assert!(w.is_empty(), "{w:?}");
     assert_eq!((r.cloud_cover, r.cloud_base, r.wind_heading), (0.2, 900.0, 270.0));
     assert_eq!((r.cirrus_cover, r.cirrus_height, r.city_glow), (0.1, 7000.0, [0.5, 0.25, 0.125]));
+    // #836: the god rays are the clouds' too
+    assert_eq!(r.god_rays, 0.4);
     // the clouds are not part of the atmosphere's key
     assert_eq!(r.air(), Recipe::BASE);
     assert_ne!(Recipe { mie: 9.0, ..r }.air(), Recipe::BASE);
@@ -270,4 +290,36 @@ fn stars_load_and_stay_out_of_the_air() {
     assert_eq!((r.star_gain, r.star_twinkle, r.star_twinkle_speed, r.star_moon_dim, r.star_latitude), (2.0, 0.1, 4.0, 0.0, 10.0));
     // the stars are not part of the atmosphere's key
     assert_eq!(r.air(), Recipe::BASE);
+}
+
+/// #856: `SunTint` is a colour key kept by a file that lacks it; only Olympos' table row is warm (red over blue), and the
+/// atmosphere key (`air`) ignores it, so a change rebuilds nothing
+#[test]
+fn sun_tint_key() {
+    let (r, w) = from_text("SunTint 1.2 1 0.8\n", track_default(2));
+    assert!(w.is_empty(), "{w:?}");
+    assert_eq!(r.sun_tint, [1.2, 1.0, 0.8]);
+    assert_eq!(from_text("Mie 5\n", track_default(6)).0.sun_tint, track_default(6).sun_tint);
+    assert_eq!(from_text("SunTint 1 1\n", Recipe::BASE).1.len(), 1);
+    for t in [1, 2, 3, 4, 5, 7, 8] {
+        assert_eq!(track_default(t).sun_tint, [1.0; 3], "track {t}");
+    }
+    let o = track_default(6).sun_tint;
+    assert!(o[0] > o[1] && o[1] > o[2]);
+    assert_eq!(track_default(6).air(), Recipe { sun_tint: [1.0; 3], ..track_default(6) }.air());
+}
+
+/// #856: `SunHue` is a number key kept by a file that lacks it; only Olympos' table row uses it, and the atmosphere key (`air`)
+/// ignores it
+#[test]
+fn sun_hue_key() {
+    let (r, w) = from_text("SunHue 0.4\n", track_default(2));
+    assert!(w.is_empty(), "{w:?}");
+    assert_eq!(r.sun_hue, 0.4);
+    assert_eq!(from_text("Mie 5\n", track_default(6)).0.sun_hue, track_default(6).sun_hue);
+    for t in [1, 2, 3, 4, 5, 7, 8] {
+        assert_eq!(track_default(t).sun_hue, 0.0, "track {t}");
+    }
+    assert!(track_default(6).sun_hue > 0.0);
+    assert_eq!(track_default(6).air(), Recipe { sun_hue: 0.0, ..track_default(6) }.air());
 }

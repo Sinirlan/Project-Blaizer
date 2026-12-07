@@ -21,7 +21,7 @@ motor_tune::tunable! {
     /// Headlight scatter relative to the street lamps' gain [design choice, tuned from shots].
     /// range: 0..1
     /// area: Graphics/Fog
-    pub HEAD_SCATTER: f32 = 0.15;
+    pub HEAD_SCATTER: f32 = 0.2;
 }
 
 // Weight of the reprojected history in the temporal blend [design choice, tuned from shots].
@@ -83,6 +83,8 @@ pub struct VolU {
     /// REMASTER Dynamic sky light of `Globals` (#439 phase 3, `Cumulus::shade_rows`): the cloud shadow map's place;
     /// [0].z 0 = off
     pub sky_shade: [[f32; 4]; 2],
+    /// REMASTER headlight beam shape of `Globals::head_beam` (#777)
+    pub head_beam: [f32; 4],
 }
 
 /// `volfog_rt.wgsl` `FlU` (#743): the traced fog lights' uniform, filled from `VolU` (`VolFog::write`).

@@ -25,6 +25,7 @@ mod loading;
 pub(crate) use loading::LoadFacts;
 #[path = "menu_modern/pause_settings.rs"]
 mod pause_settings;
+pub(crate) use pause_settings::glass_panel;
 // REMASTER point-and-click in the Glass menus (#557)
 #[path = "menu_modern/menu_hits.rs"]
 pub(crate) mod menu_hits;
@@ -37,6 +38,9 @@ mod hud_edit;
 pub(crate) use hud_edit::HudEdit;
 #[path = "menu_modern/personal.rs"]
 mod personal;
+// #784 phase 3: the Discord poster's art pack (`--card-art DIR`)
+#[path = "menu_modern/card_art.rs"]
+mod card_art;
 // REMASTER Multi page (#7 phase 5): the lobby's entry page
 #[path = "menu_modern/multi.rs"]
 mod multi;
@@ -61,7 +65,7 @@ mod weekly_draw;
 // page whose connection logic it shares
 #[path = "menu_modern/multi_classic.rs"]
 mod multi_classic;
-pub(crate) use multi::{is_password, FieldKind, MultiUi, EDIT_FIRST, EDIT_LAST};
+pub(crate) use multi::{is_password, multi_owns, FieldKind, MultiUi};
 pub(crate) use multi_classic::classic_owns;
 pub(crate) use multi_room::{digit_of, ChatLine};
 pub(crate) use personal::PaintPick;

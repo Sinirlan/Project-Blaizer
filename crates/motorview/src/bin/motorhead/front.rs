@@ -6,7 +6,7 @@
 use crate::talk_key::{self, Recorder, TalkKey};
 use crate::controls::{task, Code, Controls, Device, DEFAULT_LAYOUT_NAME, PadIn, PadTune, CAR_TASKS, DEFAULT_PAD_BIND, TASKS, TASK_LABELS};
 use crate::league::{self, League, Locks, Outcome, Profile};
-use crate::hud_layout::{HudSettings, HudWidth, HUD_WIDTHS, MapMode, INFO_CUSTOM, MAP_MODES, MARGIN_STEP, SCALE_RANGE, SCALE_STEP};
+use crate::hud_layout::{HudSettings, HudWidth, HUD_WIDTHS, MapMode, PerfStyle, PERF_SCOPES, PERF_STYLES, INFO_CUSTOM, MAP_MODES, MARGIN_STEP, SCALE_RANGE, SCALE_STEP};
 use self::menu_modern::{Ask, PaintPick};
 pub(crate) use self::menu_modern::Want;
 use crate::movie::Movie;
@@ -24,12 +24,13 @@ use crate::playback::{self, Playback};
 use motor_sim::AiRow;
 use motorview::race_audio::EngineSound;
 use motorview::drive::{lineup, CamMode, FrameParts, Session};
+use motorview::frame_stats::{percent, FrameStats};
 use motorview::label_forge;
 use motorview::loading::{Progress, Stage, CANCELLED};
 use motorview::minimap;
 use motorview::render::{aa_stop, SceneLoad, SceneUpload, CarDetail, CarShading, Camera, CloudQuality, FogStyle, Frame, Gpu, GlassLevel, GrassLevel, LightShadows, LivePaint, PostAaKind, RemasterView, RenderAaKind, RenderMode, ShadowQuality, SkySource, Tonemap, View, AA_STOPS, AA_STOP_STRENGTH};
 use motorview::scene::{self, Vertex, CAR_MESHES};
-use motorview::view_settings::{self, pick, BLUR_STYLES, CAR_MODELS, HUD_STYLES, SHADOW_STYLES, SKID_STYLES};
+use motorview::view_settings::{self, pick, BLUR_STYLES, CAR_MODELS, CAR_WATER, HUD_STYLES, RAIN_DETAIL, SHADOW_STYLES, SKID_STYLES};
 use motorview::ui::{pic_key, Assets, Batch, Canvas, UiVertex, WHITE};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -513,7 +514,7 @@ impl Settings {
              PlayerName {}\nTeamName {}\nPlayerColour {}\nCustomCarColours {}\nCarColour1 {}\nCarColour2 {}\nCarColour3 {}\nCarFinish1 {}\nCarFinish2 {}\nCarFinish3 {}\n\
              Brightness {bright} {bright} {bright}\nInfoDetail {}\nCheckpointInfo {}\nCheckpointDelay {}\nRoadMap {}\n\
              DetailMode {}\nSkidMarks {}\nNamePlates {}\nSkyImage {}\nMotionBlur {}\nLensFlares {}\nSparks {}\nSmoke {}\nTrackDetail {}\nCarDetail {}\nPerspectiveOn {}\nPerspective {}\n\
-             GraphicsMode {}\nGraphicsModeSwitch {}\nRemasterCarPaint {}\nRemasterDynamicLights {}\nRemasterRenderAA {}\nRemasterRenderAAStrength {}\nRemasterPostAA {}\nRemasterPostAAStrength {}\nRemasterAnisotropy {}\nRemasterPixelLight {}\nRemasterPixelFog {}\nRemasterFogStyle {}\nRemasterFogStrength {}\nRemasterSky {}\nRemasterCloudQuality {}\nRemasterClearCoat {}\nRemasterSigns {}\nRemasterWorldFill {}\nRemasterWater {}\nRemasterWaterReflections {}\nRemasterGlass {}\nRemasterRt {}\nRemasterRtReflections {}\nRemasterRtShadows {}\nRemasterRtLampShadows {}\nRemasterRtFogBeams {}\nRemasterRtAo {}\nRemasterRtSoftness {}\nRemasterRtReflDistance {}\nRemasterRtAoReach {}\nRemasterLocalLight {}\nRemasterTexturePack {}\nRemasterGrass {}\nRemasterGrassRange {}\nRemasterColourGrade {}\nRemasterVignette {}\nRemasterGrain {}\nRemasterCameraDrops {}\nRemasterHDR {}\nRemasterTonemap {}\nRemasterExposure {}\nRemasterBloom {}\nRemasterSSAO {}\nRemasterHalos {}\nRemasterFlares {}\nRemasterShadows {}\nRemasterHud {}\nRemasterMenu {}\nRemasterMotionBlur {}\nRemasterSkidMarks {}\nRemasterCarModels {}\nRemasterCarLodDistance {}\nRemasterLightShadows {}\nRemasterShadowQuality {}\nRemasterRevMeter {}\n\
+             GraphicsMode {}\nGraphicsModeSwitch {}\nRemasterCarPaint {}\nRemasterDynamicLights {}\nRemasterRenderAA {}\nRemasterRenderAAStrength {}\nRemasterPostAA {}\nRemasterPostAAStrength {}\nRemasterAnisotropy {}\nRemasterPixelLight {}\nRemasterPixelFog {}\nRemasterFogStyle {}\nRemasterFogStrength {}\nRemasterSky {}\nRemasterCloudQuality {}\nRemasterGodRays {}\nRemasterSunBeams {}\nRemasterClearCoat {}\nRemasterSigns {}\nRemasterWorldFill {}\nRemasterWater {}\nRemasterWaterReflections {}\nRemasterGlass {}\nRemasterRt {}\nRemasterRtReflections {}\nRemasterRtShadows {}\nRemasterRtLampShadows {}\nRemasterRtFogBeams {}\nRemasterRtAo {}\nRemasterRtGlare {}\nRemasterRtCarGlare {}\nRemasterRtEmissive {}\nRemasterRtSoftness {}\nRemasterRtReflDistance {}\nRemasterRtAoReach {}\nRemasterLocalLight {}\nRemasterTexturePack {}\nRemasterGrass {}\nRemasterGrassRange {}\nRemasterColourGrade {}\nRemasterVignette {}\nRemasterGrain {}\nRemasterCameraDrops {}\nRemasterCarWater {}\nRemasterRain {}\nRemasterHDR {}\nRemasterTonemap {}\nRemasterExposure {}\nRemasterBloom {}\nRemasterSSAO {}\nRemasterHalos {}\nRemasterFlares {}\nRemasterShadows {}\nRemasterHud {}\nRemasterMenu {}\nRemasterMotionBlur {}\nRemasterSkidMarks {}\nRemasterCarModels {}\nRemasterCarLodDistance {}\nRemasterLightShadows {}\nRemasterShadowQuality {}\nRemasterRevMeter {}\n\
              HudCluster {}\nHudClocks {} {} {}\nHudLap {}\nHudPos {}\nHudMap {}\nHudProximity {}\nHudScale {}\nHudMargin {}\nHudMapMode {}\nHudMapRotate {}\nHudMapNumbers {}\nHudPlateFrame {}\nHudLapDelay {}\nHudLiveGaps {}\nHudSectorDelay {}\n{}\
              Intro {}\nCDLoop {}\nMenuConfirmation {}\nUnits {}\nMenuCDTrack {}\nCameraStart {}\nCameraMirror {}\nCameraFreeLook {}\nCameraPullIn {}\nCameraFollow {}\n{}\
              PadStickDeadZone {}\nPadTriggerDeadZone {}\nPadSteerSensitivity {}\nPadVibration {}\n{}{}{}",
@@ -525,7 +526,7 @@ impl Settings {
             self.ai_style.name(),
             self.horn,
             b(self.music),
-            self.fps_limit,
+            if self.fps_limit == FRAME_SCREEN { "screen".to_string() } else { self.fps_limit.to_string() },
             self.vol_sfx,
             self.vol_music,
             self.vol_ambient,
@@ -591,6 +592,8 @@ impl Settings {
             v.remaster.fog_strength,
             v.remaster.sky.name(),
             v.remaster.cloud_quality.name(),
+            v.remaster.god_rays,
+            v.remaster.sun_beams,
             b(v.remaster.clear_coat),
             b(v.remaster.retro_signs),
             b(v.remaster.world_fill),
@@ -603,6 +606,9 @@ impl Settings {
             b(v.remaster.rt_lamp_shadows),
             b(v.remaster.rt_fog_beams),
             b(v.remaster.rt_ao),
+            b(v.remaster.rt_glare),
+            b(v.remaster.rt_car_glare),
+            b(v.remaster.rt_emissive),
             v.remaster.rt_softness,
             v.remaster.rt_refl_distance,
             v.remaster.rt_ao_reach,
@@ -614,6 +620,8 @@ impl Settings {
             v.remaster.vignette,
             v.remaster.grain,
             b(v.remaster.camera_drops),
+            CAR_WATER[v.remaster.car_water as usize],
+            RAIN_DETAIL[v.remaster.rain_full as usize],
             b(v.remaster.hdr),
             v.remaster.tonemap.name(),
             v.remaster.exposure,
@@ -668,7 +676,7 @@ impl Settings {
             // the modern Controller page's car tasks
             self.pad.iter().zip(TASKS).filter_map(|(c, t)| Some(format!("Pad{t} {}\n", c.as_ref()?.name()))).collect::<String>(),
             self.short_keys.iter().enumerate().filter(|(_, k)| !k.is_empty()).map(|(i, k)| format!("ShortKey{i} {k}\n")).collect::<String>(),
-            self.track_cd.iter().map(|(t, c)| format!("TrackCDTrack {t} {c}\n")).collect::<String>() + &self.net_text() + &self.talk_text() + &format!("LogLevel {}\nRandomWeather {}\n", self.log_level.name(), b(self.random_weather)),
+            self.track_cd.iter().map(|(t, c)| format!("TrackCDTrack {t} {c}\n")).collect::<String>() + &self.net_text() + &self.talk_text() + &format!("LogLevel {}\nRandomWeather {}\nPerfKey {}\n", self.log_level.name(), b(self.random_weather), self.perf_key.name()),
         )
     }
 
@@ -716,7 +724,10 @@ impl Settings {
                 "horn" => self.horn = n.map_or(self.horn, |x| x.clamp(0, horns.max(1) as i64 - 1) as usize),
                 "cdmusic" => self.music = on.unwrap_or(self.music),
                 "menupicture" => self.menu_stretch = v != "keep",
-                "framelimit" => self.fps_limit = n.map(|x| x as u32).filter(|x| FRAME_LIMITS.contains(x)).unwrap_or(self.fps_limit),
+                "framelimit" => {
+                    let new = if v.eq_ignore_ascii_case("screen") { Some(FRAME_SCREEN) } else { n.map(|x| x as u32) };
+                    self.fps_limit = new.filter(|x| FRAME_LIMITS.contains(x)).unwrap_or(self.fps_limit)
+                }
                 "sfxvolume" => self.vol_sfx = u(100).unwrap_or(self.vol_sfx),
                 "musicvolume" => self.vol_music = u(100).unwrap_or(self.vol_music),
                 "ambientvolume" => self.vol_ambient = u(100).unwrap_or(self.vol_ambient),
@@ -781,6 +792,7 @@ impl Settings {
                 "infodetail" => self.info_detail = pick(v, &INFO_LEVELS).unwrap_or(self.info_detail),
                 "checkpointinfo" => self.checkpoint_info = pick(v, &LEVELS).unwrap_or(self.checkpoint_info),
                 "checkpointdelay" => self.checkpoint_delay = u(DELAY_MAX as i64).unwrap_or(self.checkpoint_delay),
+                "perfkey" => self.perf_key = PerfKey::parse(v).unwrap_or(self.perf_key),
                 "roadmap" => self.road_map = pick(v, &LEVELS).unwrap_or(self.road_map),
                 "detailmode" => self.detail_mode = pick(v, &DETAIL_MODES).unwrap_or(self.detail_mode),
                 "skidmarks" => self.skid_marks = on.unwrap_or(self.skid_marks),
@@ -820,6 +832,11 @@ impl Settings {
                 // #703: an unknown value keeps Full
                 "hudwidth" => self.hud.width = if pick(v, &HUD_WIDTHS) == Some(1) { HudWidth::Box16x9 } else { HudWidth::Full },
                 "hudplates" => self.hud.plates = on.unwrap_or(self.hud.plates),
+                // REMASTER (#545): the FPS counter piece; an unknown value keeps the setting
+                "perfstyle" => self.hud.perf_style = pick(v, &PERF_STYLES).map_or(self.hud.perf_style, |i| if i == 0 { PerfStyle::Original } else { PerfStyle::Modern }),
+                "perfcontrols" => self.hud.perf_controls = on.unwrap_or(self.hud.perf_controls),
+                "perfscope" => self.hud.perf_scope = pick(v, &PERF_SCOPES).map_or(self.hud.perf_scope, |i| i == 1),
+                "perfbackground" => self.hud.perf_back = on.unwrap_or(self.hud.perf_back),
                 "hudplace" => {
                     self.hud.layout.apply_place(v, &mut it);
                 }
@@ -1024,7 +1041,7 @@ pub struct Settings {
     pub horn: usize,
     /// play the CD soundtrack from the Music folder
     pub music: bool,
-    /// frames per second cap, 0 = unlimited (one of FRAME_LIMITS)
+    /// frames per second cap, 0 = unlimited, FRAME_SCREEN = the screen's rate (one of FRAME_LIMITS)
     pub fps_limit: u32,
     /// CLASSIC menus fill the window (the original's fullscreen mode does), else keep their 16:10 shape
     /// with black bars (Display row "Menu picture", key `MenuPicture`)
@@ -1090,6 +1107,8 @@ pub struct Settings {
     pub road_map: usize,
     /// CheckpointDelay in seconds, 0..`DELAY_MAX` (+0x99c, kept in ms by the original, which offers 0..10: `DELAY_CLASSIC_MAX`)
     pub checkpoint_delay: u32,
+    /// PerfKey (#545): how the FPS counter's key works
+    pub perf_key: PerfKey,
     /// DetailMode: an index into DETAIL_MODES (+0x9a4); the presets are `apply_detail`
     pub detail_mode: usize,
     /// design choice (09-remaster 9.1 rule 2): F9 fades between the modes over 0.3 s
@@ -1326,7 +1345,7 @@ impl Default for Settings {
             ai_style: AiStyle::Rivals,
             horn: 2,
             music: true,
-            fps_limit: 60,
+            fps_limit: FRAME_SCREEN,
             menu_stretch: true,
             vol_sfx: 80,
             vol_music: 70,
@@ -1380,6 +1399,7 @@ impl Default for Settings {
             checkpoint_info: 2,
             road_map: 2,
             checkpoint_delay: 4,
+            perf_key: PerfKey::Hold,
             // Custom keeps our rows as they are (design choice)
             detail_mode: CUSTOM_DETAIL,
             mode_dissolve: false,
@@ -1446,7 +1466,7 @@ impl Settings {
 /// the pause mockup's `QUALITY` (pause.js). PLACEHOLDER [design choice]: still to be tuned; High = the defaults. A value is
 /// the row's `preset_value`: a choice's index in its Remaster list, 0 / 1 for a switch, percent for View distance and SSAO.
 /// Name plates, track and car detail and motion blur stay as they are, like the display and film-look rows.
-pub(super) const REMASTER_PRESETS: [(GfxRow, [u32; 4]); 28] = [
+pub(super) const REMASTER_PRESETS: [(GfxRow, [u32; 4]); 30] = [
     (GfxRow::ViewDistance, [60, 80, 100, 150]),
     // Off, MSAA 2x, MSAA 8x, MSAA 16x (`GfxRow::merged`)
     (GfxRow::RenderAa, [0, 1, 3, 4]),
@@ -1474,6 +1494,10 @@ pub(super) const REMASTER_PRESETS: [(GfxRow, [u32; 4]); 28] = [
     (GfxRow::Grass, [0, 1, 2, 3]),
     (GfxRow::WorldFill, [0, 1, 1, 1]),
     (GfxRow::CarModels, [0, 1, 1, 1]),
+    // Simple, Simple, Full, Full (PLACEHOLDER [design choice], like the rest of the table)
+    (GfxRow::CarWater, [0, 0, 1, 1]),
+    // Simple, Full, Full, Full (PLACEHOLDER [design choice]: the distant rain costs about 0.7 ms at 1440p)
+    (GfxRow::Rain, [0, 1, 1, 1]),
     // Reflection, Enhanced, Enhanced, Enhanced
     (GfxRow::CarShading, [1, 2, 2, 2]),
     (GfxRow::ClearCoat, [0, 1, 1, 1]),
@@ -1564,6 +1588,82 @@ pub fn resolutions(ratio: Ratio) -> &'static [(u32, u32)] {
     }
 }
 
+/// CLASSIC 0x45cb06..0x45cfd1: the original's debug FPS counter, myfont (12 px) on the 480-line HUD canvas, bottom
+/// left, each string in black one pixel right and down, then in white [O]. Wheel / Throttle / Brake are the viewed
+/// car's processed controls and show only while that is the player's car (0x45ccda). Design choice: the original
+/// draws it unscaled in screen pixels, the same picture at 640 x 480 (as #448).
+fn perf_overlay(b: &mut Batch, r: &RaceState) {
+    let (w, h) = (b.canvas.w, b.canvas.h);
+    let column = (w / 5.0).floor();
+    let mut line = |s: String, x: f32, y: f32| {
+        b.text(&s, x + 1.0, y + 1.0, 1.0, [0.0, 0.0, 0.0, 1.0]);
+        b.text(&s, x, y, 1.0, WHITE);
+    };
+    line(format!("FPS: {}", r.perf.fps()), 5.0, h - 37.0);
+    line(format!("AFPS: {}", r.perf.afps()), 5.0, h - 25.0);
+    let players = r.sess.race.racers.get(r.sess.focus).is_some_and(|x| x.human);
+    if let Some(c) = r.controls.filter(|_| players) {
+        line(format!("Wheel: {}%", percent(c.steer)), column, h - 36.0);
+        line(format!("Throttle: {}%", percent(c.throttle)), column, h - 24.0);
+        line(format!("Brake: {}%", percent(c.brake)), column, h - 12.0);
+    }
+}
+
+/// PerfKey (#545): the FPS counter shows while its key is held (the original, 0x45cb06) or a press turns it on and
+/// off (ours; the state is not saved, off at every start).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PerfKey {
+    Hold,
+    Toggle,
+}
+
+impl PerfKey {
+    pub fn name(self) -> &'static str {
+        match self {
+            PerfKey::Hold => "Hold",
+            PerfKey::Toggle => "Toggle",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<PerfKey> {
+        [PerfKey::Hold, PerfKey::Toggle].into_iter().find(|k| k.name().eq_ignore_ascii_case(s))
+    }
+}
+
+/// The FPS counter's key on this screen (#545).
+#[derive(Default)]
+pub struct PerfShow {
+    /// the key was down at the last update
+    held: bool,
+    /// the Toggle option's state
+    on: bool,
+    /// the key is down and means the counter (not typing a chat line or a name, not binding a control)
+    down: bool,
+    /// `--perf`: shown whatever the key does, and fed a fixed 1/60 s per update, so a shot reproduces
+    pub shot: bool,
+    /// `--perf-frames`: these made-up frames and controls instead (#545)
+    pub demo: Option<motorview::frame_stats::Profile>,
+}
+
+impl PerfShow {
+    /// This frame's key: `down` is the bound control, `blocked` while the keyboard means something else,
+    /// `in_race` on a race screen (a press elsewhere toggles nothing).
+    fn update(&mut self, down: bool, blocked: bool, in_race: bool) {
+        if down && !self.held && !blocked && in_race {
+            self.on ^= true;
+        }
+        (self.held, self.down) = (down, down && !blocked);
+    }
+
+    fn shown(&self, key: PerfKey) -> bool {
+        self.shot
+            || match key {
+                PerfKey::Hold => self.down,
+                PerfKey::Toggle => self.on,
+            }
+    }
+}
+
 pub struct RaceState {
     pub sess: Session,
     /// #335 the race's sounds decoded on the loading worker, taken by the audio at the start
@@ -1593,6 +1693,8 @@ pub struct RaceState {
     /// the player's laps already offered to the records, and the race
     rec_laps: u32,
     rec_finished: bool,
+    /// which laps and the race saw rain, for the Rankings rows' WET mark (#701)
+    wet: hiscore::WetLaps,
     /// the race has put its rows into the Rankings tables (`enter_hiscores`, `enter_best_lap`, a weekly or network run's):
     /// leaving it afterwards writes nothing more; a restart clears it
     hiscored: bool,
@@ -1633,6 +1735,11 @@ pub struct RaceState {
     run: stats::Run,
     /// #578: the race is a weekly run: its best-lap ghosts and numbers (`drive` brings them up to date)
     pub daily_run: Option<crate::net::DailyRun>,
+    /// the FPS counter's frame times (#545): new with the race, reset by a restart
+    pub perf: FrameStats,
+    /// the controls the latest stepped frame gave the player's car (a replay's recorded ones); `None` before the
+    /// first one and while nobody's controls drive it (demo play, the attract demo, `--demo`)
+    pub controls: Option<Input>,
 }
 
 /// (mesh index, model matrix) pairs, as the renderer takes them.
@@ -1725,6 +1832,11 @@ impl RaceState {
     /// Watching a recording (an `.mhr` replay or an `.MDE` demo): no input, no records, no results.
     pub fn watching(&self) -> bool {
         self.playback.is_some() || self.watch.is_some()
+    }
+
+    /// #614: a watched race still has frames to show: an .mhr until the game leaves it, a demo until it pauses at its end
+    pub fn watch_running(&self) -> bool {
+        self.playback.is_some() || (self.watch.is_some() && !self.pb.as_ref().is_some_and(|p| p.ended))
     }
 
     /// The ghost icon of the HUD: the recorded cars are playing.
@@ -1843,6 +1955,8 @@ const RANK_LEAGUE: usize = 3;
 const RANK_DIVISIONS: [hiscore::Kind; 3] = [hiscore::Kind::LeagueDiv3, hiscore::Kind::LeagueDiv23, hiscore::Kind::LeagueTotal];
 
 /// The laps the rankings offer (" 1 3 5 10 15 25" at file offset 0xbc6e9).
+/// Classic Rankings: where the WET mark of a row sits, from the race-time column (#701).
+const RANK_WET_DX: f32 = 127.0;
 const RANK_LAPS: [u32; 6] = [1, 3, 5, 10, 15, 25];
 
 /// One drawable layer, painted in order.
@@ -2026,8 +2140,11 @@ struct LoadJob {
     upload: Option<SceneLoad>,
     /// the scene is on the GPU: the next `poll_load` starts the race
     uploaded: bool,
-    /// #571 / #596 `Gpu::warm_race` has been asked for (`prepare`, the first loading frame)
-    warm_started: bool,
+    /// #571 / #596 when `Gpu::warm_race` was asked for (`prepare`, the first loading frame)
+    warm_at: Option<std::time::Instant>,
+    /// #788 phase 3 when it was asked again for the race's scene (its traced see-through, water and running-drop
+    /// pipelines), once the scene was up and the first worker done
+    scene_warm_at: Option<std::time::Instant>,
     /// #596 its worker still runs (#597 or the modern HUD's distance fields are not up yet): READY waits for it
     warming: bool,
     /// #597 REMASTER the modern HUD's distance fields and pipeline are built (`prepare`)
@@ -2039,7 +2156,38 @@ struct LoadJob {
     up_longest: f32,
     /// REMASTER loading screen (#90): when READY was first shown (for `READY_BEAT`) and the stage timings then
     ready_at: Option<(std::time::Instant, String)>,
+    /// #786 a network race's rehearsal frames drawn behind the loading screen (`Game::rehearse`) and their time (ms):
+    /// the game says it has loaded only after them, so the race's first-use shader work is done before the start
+    rehearsed: std::cell::Cell<u8>,
+    rehearse_ms: std::cell::Cell<f32>,
+    /// #788 loading frames drawn before the first rehearsal frame: they say what is about to hold the thread
+    announced: std::cell::Cell<u8>,
+    /// #788 this load's shader work is slow (the warm worker or a rehearsal frame): the screen says it is compiling
+    cold: std::cell::Cell<bool>,
+    /// #788 when the scene was up on the GPU (the shader line's seconds)
+    uploaded_at: Option<std::time::Instant>,
 }
+
+/// #788 the loading screen's shader line (`Game::shader_wait`).
+#[derive(Clone, Copy)]
+pub(crate) struct ShaderWait {
+    /// the work is slow: shaders are being compiled, not found in a cache
+    pub(crate) cold: bool,
+    /// seconds since the scene was up
+    pub(crate) secs: u32,
+}
+
+/// #786 rehearsal frames: the race from the fly-by's start camera, then from the driving camera.
+const REHEARSAL_FRAMES: u8 = 2;
+
+/// #788 loading frames with the shader line before the first rehearsal frame (one to be presented, one so the line is
+/// on the screen while the next blocks) [design choice]
+const ANNOUNCE_FRAMES: u8 = 2;
+
+/// #788 a `warm_race` worker still running this long after it was asked for, or a rehearsal frame this long, is a
+/// compile: a warm shader cache takes a few hundred ms for either [design choice]
+const COLD_WORKER: std::time::Duration = std::time::Duration::from_secs(2);
+const COLD_FRAME: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// REMASTER loading screen (#90): how long READY and the full bar stay up before the race (s) [design choice]
 const READY_BEAT: f32 = 0.5;
@@ -2092,7 +2240,7 @@ impl LoadPlan {
         }
         p.set(Stage::TrackData, 1.0)?;
         let mut sc = scene::load_progress(&self.root, self.track, &scene_ids, &paint, scene::SceneCheat { weather: sess.race.weather(), ..self.cheat }, p)?;
-        sc.set_weather(&self.root, self.track, sess.race.weather(), Some(&sess.race.world), Some(&sess.race.line));
+        sc.set_weather(&self.root, self.track, sess.race.weather(), Some(&sess.race.world));
         if let Some(d) = &mut demo {
             d.set_radii(&sc);
         }
@@ -2108,8 +2256,8 @@ impl LoadPlan {
         // the cheat `makeitrain` wets the race later, when the scene is gone (a wet race has its road already). The road is
         // 25 to 55 ms of ray casts: made beside the sounds' decoding, not after it
         let (sounds, wet_kit) = std::thread::scope(|th| {
-            let (world, line) = (&sess.race.world, &sess.race.line);
-            let kit = (!self.net).then(|| th.spawn(|| if sess.race.weather().wet() { sc.wet_kit_now() } else { sc.wet_kit(world, line) }));
+            let world = &sess.race.world;
+            let kit = (!self.net).then(|| th.spawn(|| if sess.race.weather().wet() { sc.wet_kit_now() } else { sc.wet_kit(world) }));
             let sounds = crate::audio::race_sounds(&self.root, self.track, &world.materials, p);
             (sounds, kit.and_then(|k| k.join().ok()))
         });
@@ -2333,8 +2481,11 @@ impl CamOpts {
     }
 }
 
-/// Frame-rate caps offered in graphic options (0 = unlimited).
-pub const FRAME_LIMITS: [u32; 6] = [30, 60, 90, 120, 240, 0];
+/// Frame limit value "Screen" (#790): follow the screen's refresh rate (VSync on: the present paces,
+/// off: a sleep limit at the refresh rate). A number would judder on a screen it does not divide.
+pub const FRAME_SCREEN: u32 = u32::MAX;
+/// Frame-rate caps offered in graphic options (0 = unlimited, FRAME_SCREEN = the screen's rate).
+pub const FRAME_LIMITS: [u32; 7] = [30, 60, 90, 120, 240, 0, FRAME_SCREEN];
 /// Setting rows of the graphic options screen.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum GfxRow {
@@ -2392,6 +2543,12 @@ pub(super) enum GfxRow {
     RtAoReach,
     /// REMASTER ray tracing (#742): the ambient occlusion's first pass traced, listed only on a GPU that traces (`rt_gpu`)
     RtAo,
+    /// REMASTER ray tracing (#798 phase 2): the sun mirrored by the building glass lights what faces it
+    RtGlare,
+    /// REMASTER ray tracing (#800 phase 2): the sun mirrored by the generated cars' windows
+    RtCarGlare,
+    /// REMASTER ray tracing (#842 phase 5): lit windows and neon signs light the scene at night, with shadows
+    RtEmissive,
     Signs,
     WorldFill,
     Water,
@@ -2405,6 +2562,11 @@ pub(super) enum GfxRow {
     Grain,
     /// REMASTER (#638 phase 4): the rain drops on the camera's lens
     CameraDrops,
+    /// REMASTER (#770 phase 5): the running drops on the cars near the camera, Simple (still beads only) or Full
+    CarWater,
+    /// REMASTER (#774 phase 4): the rain, Simple (the near drops only) or Full (with the distant rain, the wet air and the
+    /// splashes)
+    Rain,
     Hdr,
     Tonemap,
     Exposure,
@@ -2417,6 +2579,10 @@ pub(super) enum GfxRow {
     LightShadows,
     ShadowQuality,
     CloudQuality,
+    /// REMASTER (#836): the Dynamic sky's god rays, percent of the track's strength
+    GodRays,
+    /// REMASTER (#839): sunlight in the dusty air under cover, percent of the track's dust
+    SunBeams,
     InfoDetail,
     CheckpointInfo,
     CheckpointDelay,
@@ -2456,6 +2622,14 @@ pub(super) enum GfxRow {
     UnitSystem,
     /// the delta against the best lap at each checkpoint and the line (Modern HUD, #409)
     SectorDelta,
+    /// REMASTER (#545): the FPS counter's style
+    PerfStyle,
+    /// the FPS counter's key: Hold (the original) or Toggle, both HUD styles (`Settings::perf_key`)
+    PerfKeyMode,
+    /// REMASTER (#545): the Modern counter's controls gauge, frame-time graph and background
+    PerfControls,
+    PerfScope,
+    PerfBack,
 }
 
 /// The map row of the modern HUD page, as the HUD draws it: Off when the map toggle is off, Nearby when RoadMap
@@ -2535,6 +2709,8 @@ impl GfxRow {
             Glass => r.glass as usize,
             Grass => r.grass as usize,
             CarModels => r.generated_cars as usize,
+            CarWater => r.car_water as usize,
+            Rain => r.rain_full as usize,
             LocalLight => r.local_light as usize,
             DynamicLights => r.dynamic_lights as usize,
             Signs => r.retro_signs as usize,
@@ -2589,6 +2765,8 @@ impl GfxRow {
             Glass => r.glass = GlassLevel::ALL[i.min(GlassLevel::ALL.len() - 1)],
             Grass => r.grass = GrassLevel::ALL[i.min(GrassLevel::ALL.len() - 1)],
             CarModels => r.generated_cars = on,
+            CarWater => r.car_water = on,
+            Rain => r.rain_full = on,
             LocalLight => r.local_light = on,
             DynamicLights => r.dynamic_lights = on,
             Signs => r.retro_signs = on,
@@ -2618,11 +2796,11 @@ impl GfxRow {
             GfxRow::RenderAaStrength => v.remaster.render_aa.kind == RenderAaKind::Off,
             GfxRow::PostAaStrength => v.remaster.post_aa.kind == PostAaKind::Off,
             // only the Dynamic sky has clouds (#439 phase 4)
-            GfxRow::CloudQuality => !(v.sky_image && v.remaster.sky == SkySource::Dynamic),
+            GfxRow::CloudQuality | GfxRow::GodRays => !(v.sky_image && v.remaster.sky == SkySource::Dynamic),
             // REMASTER ray tracing (#625): the RT rows only where the GPU traces
             GfxRow::RtMaster => !rt_gpu(),
             // (#760: and under the master, which only hides them: they keep their values)
-            GfxRow::RtReflections | GfxRow::RtShadows | GfxRow::RtLampShadows | GfxRow::RtFogBeams | GfxRow::RtSoftness | GfxRow::RtReflDistance | GfxRow::RtAo | GfxRow::RtAoReach => !rt_gpu() || !v.remaster.rt,
+            GfxRow::RtReflections | GfxRow::RtShadows | GfxRow::RtLampShadows | GfxRow::RtFogBeams | GfxRow::RtSoftness | GfxRow::RtReflDistance | GfxRow::RtAo | GfxRow::RtAoReach | GfxRow::RtGlare | GfxRow::RtCarGlare | GfxRow::RtEmissive => !rt_gpu() || !v.remaster.rt,
             _ => false,
         }
     }
@@ -2648,6 +2826,8 @@ impl GfxRow {
             HudMargin => need(v.modern_hud(), MODERN).or(need(!s.hud.layout.custom, "Needs Edit layout: Stock. An edited layout places every piece itself.")),
             MapView | MapNumbers => need(map_row(s) > 0, MAP),
             PlateFrame => need(v.modern_hud(), MODERN).or(need(s.name_plates == 2, "Needs Name plates: See-through.")),
+            PerfStyle => need(v.modern_hud(), MODERN),
+            PerfControls | PerfScope | PerfBack => need(v.modern_hud(), MODERN).or(need(s.hud.perf_style == crate::hud_layout::PerfStyle::Modern, "Needs Counter style: Modern.")),
             MapTurns => need(map_row(s) > 0, MAP).or(need(s.hud.map_mode == MapMode::Close, "Needs Map view: Close.")),
             CheckpointDelay => need(s.checkpoint_info > 0, "Needs Checkpoint splits: Nearby or All cars."),
             LightShadows => need(r.dynamic_lights, LIGHTS),
@@ -2664,9 +2844,13 @@ impl GfxRow {
                 .or(need(r.post_aa.kind == PostAaKind::Taa, "Needs Post AA: TAA, on the Display page.")),
             RtReflDistance => need(r.rt_reflections, "Needs Reflections: On."),
             RtAo => need(r.ssao > 0, "Needs Ambient occlusion."),
+            RtGlare => need(r.glass != motorview::render::GlassLevel::Off, "Needs Glass reflections."),
+            RtCarGlare => need(r.generated_cars, "Needs Car models: Generated, on the Cars page."),
             RtAoReach => need(r.ssao > 0, "Needs Ambient occlusion.").or(need(r.rt_ao, "Needs Traced occlusion: On.")),
             ShadowQuality => need(r.dynamic_lights, LIGHTS).or(need(r.light_shadows != motorview::render::LightShadows::Off, "Needs Light shadows: Headlights or All.")),
-            CloudQuality => need(v.sky_image && r.sky == SkySource::Dynamic, "Needs Sky image: Dynamic."),
+            CloudQuality | GodRays => need(v.sky_image && r.sky == SkySource::Dynamic, "Needs Sky image: Dynamic."),
+            // (#839) the beams read the world sun shadows, like the traced sun shadows
+            SunBeams => rt_sun_why(s),
             CarLodDistance => need(self.active(v), "Needs Car models: Generated, on the Cars page."),
             FogStrength => need(self.active(v), "Needs Fog: Enhanced or Volumetric, on the World page."),
             GrassRange => need(self.active(v), "Needs Grass: Short, Full or Ultra, on the World page."),
@@ -2692,21 +2876,23 @@ impl GfxRow {
             LapDelay | SectorDelta => &[10],
             CheckpointInfo | CheckpointDelay | LiveGaps => &[9],
             UnitSystem => &[0],
-            _ => &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
+            PerfStyle | PerfKeyMode | PerfControls | PerfScope | PerfBack => &[15],
+            _ => &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
         }
     }
     /// a Remaster-only option: hidden in Classic mode (a Remaster style of an original option, like
     /// the shadows, is a value of that option's row instead)
     pub(super) fn remaster(self) -> bool {
         use GfxRow::*;
-        matches!(self, CamPullIn | CamFollow | DynamicLights | LocalLight | TexturePack | RenderAa | RenderAaStrength | PostAa | PostAaStrength | Anisotropic | PixelLight | PixelFog | ClearCoat | RtMaster | RtReflections | RtShadows | RtLampShadows | RtFogBeams | RtSoftness | RtReflDistance | RtAo | RtAoReach | Signs | WorldFill | Water | WaterReflect | Glass | Grass | GrassRange | FogStrength | ColourGrade | Vignette | Grain | CameraDrops | Hdr | Tonemap | Exposure | Bloom | Ssao | HudStyle | MenuStyle | CarModels | CarLodDistance | LightShadows | ShadowQuality | CloudQuality | HudScale | HudMargin | HudLayout | HudCluster | HudTotal | HudLapTime | HudBest | HudLap | HudPos | HudMap | MapView | MapTurns | MapNumbers | Proximity | PlateFrame | LapDelay | LiveGaps | UnitSystem | SectorDelta)
+        matches!(self, CamPullIn | CamFollow | DynamicLights | LocalLight | TexturePack | RenderAa | RenderAaStrength | PostAa | PostAaStrength | Anisotropic | PixelLight | PixelFog | ClearCoat | RtMaster | RtReflections | RtShadows | RtLampShadows | RtFogBeams | RtSoftness | RtReflDistance | RtAo | RtAoReach | RtGlare | RtCarGlare | RtEmissive | Signs | WorldFill | Water | WaterReflect | Glass | Grass | GrassRange | FogStrength | ColourGrade | Vignette | Grain | CameraDrops | CarWater | Rain | Hdr | Tonemap | Exposure | Bloom | Ssao | HudStyle | MenuStyle | CarModels | CarLodDistance | LightShadows | ShadowQuality | CloudQuality | GodRays | SunBeams | HudScale | HudMargin | HudLayout | HudCluster | HudTotal | HudLapTime | HudBest | HudLap | HudPos | HudMap | MapView | MapTurns | MapNumbers | Proximity | PlateFrame | LapDelay | LiveGaps | UnitSystem | SectorDelta | PerfStyle | PerfControls | PerfScope | PerfBack)
     }
     /// REMASTER (#760): the section caption of a traced effect on Graphics > Lighting; its row hangs under the master
     pub(super) fn rt_section(self) -> Option<&'static str> {
         match self {
             GfxRow::RtShadows | GfxRow::RtLampShadows | GfxRow::RtFogBeams | GfxRow::RtSoftness => Some("Shadows"),
-            GfxRow::RtReflections | GfxRow::RtReflDistance => Some("Reflections"),
+            GfxRow::RtReflections | GfxRow::RtReflDistance | GfxRow::RtGlare | GfxRow::RtCarGlare => Some("Reflections"),
             GfxRow::RtAo | GfxRow::RtAoReach => Some("Ambient occlusion"),
+            GfxRow::RtEmissive => Some("Lights"),
             _ => None,
         }
     }
@@ -2714,7 +2900,7 @@ impl GfxRow {
     /// master has on, or that they are kept while it is off.
     pub(super) fn note(self, s: &Settings) -> Option<String> {
         let r = &s.view.remaster;
-        let effects = [r.rt_sun_shadows, r.rt_lamp_shadows, r.rt_fog_beams, r.rt_reflections, r.rt_ao];
+        let effects = [r.rt_sun_shadows, r.rt_lamp_shadows, r.rt_fog_beams, r.rt_reflections, r.rt_ao, r.rt_glare, r.rt_car_glare, r.rt_emissive];
         (self == GfxRow::RtMaster).then(|| if r.rt { format!("{} OF {} EFFECTS ON", effects.iter().filter(|&&on| on).count(), effects.len()) } else { "YOUR EFFECT SETTINGS ARE KEPT".into() })
     }
     /// REMASTER (#717): a row of the Graphics sub-pages that is a dropdown (Enter or a click opens its list): Render AA
@@ -2840,6 +3026,11 @@ impl GfxRow {
             LiveGaps => s.hud.live_gaps = def.hud.live_gaps,
             UnitSystem => s.units = def.units,
             SectorDelta => s.hud.sector_delay = def.hud.sector_delay,
+            PerfStyle => s.hud.perf_style = def.hud.perf_style,
+            PerfKeyMode => s.perf_key = def.perf_key,
+            PerfControls => s.hud.perf_controls = def.hud.perf_controls,
+            PerfScope => s.hud.perf_scope = def.hud.perf_scope,
+            PerfBack => s.hud.perf_back = def.hud.perf_back,
             Proximity => s.hud.proximity = def.hud.proximity,
             Mode | MenuStyle => {}
             ModeSwitch => s.mode_dissolve = def.mode_dissolve,
@@ -2866,6 +3057,9 @@ impl GfxRow {
             RtLampShadows => r.rt_lamp_shadows = true,
             RtFogBeams => r.rt_fog_beams = true,
             RtAo => r.rt_ao = true,
+            RtGlare => r.rt_glare = true,
+            RtCarGlare => r.rt_car_glare = true,
+            RtEmissive => r.rt_emissive = true,
             RtSoftness => r.rt_softness = q.rt_softness,
             RtReflDistance => r.rt_refl_distance = q.rt_refl_distance,
             RtAoReach => r.rt_ao_reach = q.rt_ao_reach,
@@ -2877,6 +3071,8 @@ impl GfxRow {
             Vignette => r.vignette = q.vignette,
             Grain => r.grain = q.grain,
             CameraDrops => r.camera_drops = q.camera_drops,
+            CarWater => r.car_water = q.car_water,
+            Rain => r.rain_full = q.rain_full,
             Hdr => r.hdr = q.hdr,
             Tonemap => r.tonemap = q.tonemap,
             Exposure => r.exposure = q.exposure,
@@ -2888,6 +3084,8 @@ impl GfxRow {
             LightShadows => r.light_shadows = q.light_shadows,
             ShadowQuality => r.shadow_quality = q.shadow_quality,
             CloudQuality => r.cloud_quality = q.cloud_quality,
+            GodRays => r.god_rays = q.god_rays,
+            SunBeams => r.sun_beams = q.sun_beams,
         }
     }
     /// the tooltip under the list while the row is selected [design choice]
@@ -2901,7 +3099,7 @@ impl GfxRow {
             MenuPicture => "The classic menus: Stretch fills the window like the original on its monitor, Keep shape keeps the 16:10 picture with black bars.",
             Resolution => "The size of the window or fullscreen mode. Takes effect on Apply or OK.",
             VSync => "Waits for the monitor's refresh: no tearing, but more input lag. Takes effect on Apply or OK.",
-            FrameLimit => "Caps the frame rate to save power and heat. The race simulation does not depend on it.",
+            FrameLimit => "Caps the frame rate to save power and heat. Screen follows the monitor's refresh rate. A cap that does not divide the refresh rate (60 on a 144 Hz screen) makes fast scenery judder. The race simulation does not depend on it.",
             Brightness => "Overall brightness of the 3D view.",
             CdMusic => "Plays the CD soundtrack in menus and races.",
             DetailMode => "Presets for the options below. Changing any of them makes the mode Custom.",
@@ -2946,6 +3144,9 @@ impl GfxRow {
             RtSoftness => "How soft the traced shadow edges are, growing with the distance from what casts them. 0% is a hard edge.",
             RtReflDistance => "How far a reflected ray looks. Past it the surface mirrors the sky and the distant view.",
             RtAoReach => "How far from a surface something still darkens it.",
+            RtGlare => "Sunlight bounced off glass fronts: a sunlit window throws a bright patch the shape of its panes onto the road and the walls facing it, brightest when the sun skims the glass. Needs Glass reflections and a graphics card that can ray trace.",
+            RtEmissive => "At night lit windows and neon signs light the road, the walls and the cars near them in their own colours, and the things in front of them cast shadows. Nothing happens by day. Needs a graphics card that can ray trace.",
+            RtCarGlare => "Sunlight bounced off car windows: a sunlit window throws a small soft patch onto the road and the walls beside the car, moving with it. Needs the generated car models and a graphics card that can ray trace.",
             RtAo => "Ambient occlusion traced on the graphics card: the soft shade under the cars, in wheel arches and where walls meet the road no longer changes as the camera turns, and thin posts and struts shade what is near them. The Ambient occlusion slider still sets how dark it gets. Needs Ambient occlusion and a graphics card that can ray trace.",
             Grass => "Turf with depth and a light wind sway over the grass verges, fading back to the plain texture in the distance. Short draws half the layers to half the distance. Ultra grows real blades near the car.",
             GrassRange => "How far out the grass reaches before it fades to the flat texture. At Ultra the real blades reach farther too; high values cost a lot of GPU time with Ultra.",
@@ -2953,6 +3154,8 @@ impl GfxRow {
             ColourGrade => "A film-style colour grade over the image.",
             Vignette => "Darkens the corners of the screen.",
             Grain => "Adds film grain.",
+            CarWater => "Water on the cars in a wet race. Simple: still beads only. Full: the cars near the camera also carry single drops that run with the wind, the braking and the corners and leave a wet streak behind.",
+            Rain => "The falling rain in a wet race. Simple: the drops near the camera only. Full: also the rain in the distance, the grey wet air that shortens the view, a low mist over the road and splashes on the ground near you.",
             CameraDrops => "Rain drops on the camera lens in a wet race, seen from the chase, in-car and bumper cameras. Off keeps the rest of the rain.",
             Hdr => "Lights in linear high dynamic range, then tonemaps to the screen. Needed for bloom.",
             Tonemap => "Maps HDR to the screen: Neutral keeps colours, ACES is filmic, AgX softens bright colours.",
@@ -2963,6 +3166,8 @@ impl GfxRow {
             MenuStyle => "Classic: the original menu pictures. Modern: the redesigned front end, screen by screen (Main so far).",
             LightShadows => "Night shadows of cars from their headlights and the street lamps. Headlights: only the cars' own beams; All: the lamps too.",
             ShadowQuality => "Sharpness of the night shadows. Higher uses larger shadow maps (more video memory) and softer filtering at Ultra.",
+            GodRays => "Straight beams of sunlight that fan out from the sun past the edges of the Dynamic sky's clouds, brightest looking towards the sun. 100 % is each track's own strength (some tracks and the night have none). 0 % turns them off.",
+            SunBeams => "Slanted beams of sunlight in the dusty air of tunnels and covered stretches, where the sun shines in through an opening: brightest looking towards the sun, cut by passing cars and faded by clouds. 100 % is each track's own strength (open road and night tracks have none). 0 % turns them off.",
             CloudQuality => "Detail of the Dynamic sky's clouds. Low marches fewer steps (softer, cheaper). High marches more and refreshes the moving clouds twice as often.",
             CarModels => "Original: the 1998 car meshes. Generated: smooth high-polygon wheels built at the original size.",
             CarLodDistance => "How far away other cars switch from the detailed Generated body to the original model. Higher keeps the detail out to a greater distance; lower runs faster with many cars on screen. Needs Car models: Generated.",
@@ -2993,6 +3198,11 @@ impl GfxRow {
             PlateFrame => "The glass frame round each See-through name plate. Off leaves only the colour bar and the name. Modern HUD only.",
             LapDelay => "How long BEST LAP and LAST LAP stay at the top of the screen after each lap. Modern HUD only.",
             SectorDelta => "How long the time difference stays on screen at each checkpoint and on BEST / LAP / LAST LAP, against your best earlier lap of this race: green when you are ahead of it, red when behind. From the second lap on. Off hides it. Modern HUD only.",
+            PerfStyle => "The FPS counter's look. Original: the game's own white text, movable. Modern: a glass card with the frame rate, the average, the 1 % low, the frame time and a graph of the last 240 frames. Hold or toggle the FPS counter key to see it. Modern HUD only.",
+            PerfKeyMode => "Hold: the FPS counter shows while its key is down, as the original does. Toggle: a press turns it on or off (off again at every start).",
+            PerfControls => "The steering arc and the brake and throttle columns on the Modern counter.",
+            PerfScope => "The graph on the Modern counter. Frame time: the last 240 frames, slow ones in orange. Off leaves a short card.",
+            PerfBack => "The glass card behind the Modern counter. Off draws the readings straight over the race.",
             UnitSystem => "Metric shows km/h and km, Imperial mph and miles, on the speedometer, the replays, the lap analysis, the statistics and the track lengths. Patch 3.0 has the same choice for its speedometer (Metric (KPH) / Imperial (MPH)).",
             LiveGaps => "The gap to the car ahead and the car behind, bottom left, all race, as the Checkpoint splits row says: Nearby = the cars either side of you, All cars = the whole field, Off = none. It replaces the checkpoint list in races (a chime still marks each checkpoint); Time Attack keeps its list. Modern HUD only.",
         }
@@ -3038,8 +3248,8 @@ pub(super) const GFX_PAGES: [(&str, &[GfxRow]); 4] = {
         (
             "Detail",
             &[
-                Mode, ModeSwitch, Fog, CarModels, CarLodDistance, ClearCoat, RtMaster, RtShadows, RtLampShadows, RtFogBeams, RtSoftness, RtReflections, RtReflDistance, RtAo, RtAoReach, PixelLight, DynamicLights, LocalLight, TexturePack, LightShadows, ShadowQuality, PixelFog, FogStrength, CloudQuality, Signs, WorldFill, Water, WaterReflect, Glass, Grass, GrassRange, Ssao, Hdr, Tonemap, Exposure, Bloom,
-                ColourGrade, Vignette, Grain, CameraDrops, HudStyle, MenuStyle,
+                Mode, ModeSwitch, Fog, CarModels, CarLodDistance, ClearCoat, RtMaster, RtShadows, RtLampShadows, RtFogBeams, RtSoftness, RtReflections, RtReflDistance, RtGlare, RtCarGlare, RtAo, RtAoReach, RtEmissive, PixelLight, DynamicLights, LocalLight, TexturePack, LightShadows, ShadowQuality, PixelFog, FogStrength, CloudQuality, GodRays, SunBeams, Signs, WorldFill, Water, WaterReflect, Glass, Grass, GrassRange, Ssao, Hdr, Tonemap, Exposure, Bloom,
+                ColourGrade, Vignette, Grain, CameraDrops, CarWater, Rain, HudStyle, MenuStyle,
             ],
         ),
         // the race camera: where it starts and how it behaves (the keys are in the controls)
@@ -3085,10 +3295,10 @@ pub(super) const GFX_SUBPAGES: [(&str, &[GfxRow]); 7] = {
     [
         ("General", &[Mode, DetailMode, ViewDistance, ScreenMode, Resolution, VSync, FrameLimit, Brightness]),
         ("Display", &[Monitor, Ratio, MenuStyle, MenuPicture, RenderAa, PostAa, Anisotropic, Hdr]),
-        ("Lighting", &[RtMaster, RtShadows, RtLampShadows, RtFogBeams, RtSoftness, RtReflections, RtReflDistance, RtAo, RtAoReach, Shadows, LightShadows, ShadowQuality, LocalLight, DynamicLights, Ssao]),
-        ("World", &[SkyImage, CloudQuality, Fog, Water, Glass, Grass, WorldFill, Signs]),
+        ("Lighting", &[RtMaster, RtShadows, RtLampShadows, RtFogBeams, RtSoftness, RtReflections, RtReflDistance, RtGlare, RtCarGlare, RtAo, RtAoReach, RtEmissive, Shadows, LightShadows, ShadowQuality, LocalLight, DynamicLights, Ssao]),
+        ("World", &[SkyImage, CloudQuality, GodRays, SunBeams, Fog, Water, Glass, Grass, WorldFill, Signs]),
         ("Cars", &[CarModels, CarShading, ClearCoat, PixelLight, SkidMarks, Smoke, Sparks]),
-        ("Effects", &[MotionBlur, Halos, LensFlares, Bloom, ColourGrade, Vignette, Grain, CameraDrops]),
+        ("Effects", &[MotionBlur, Halos, LensFlares, Bloom, ColourGrade, Vignette, Grain, CameraDrops, CarWater, Rain]),
         ("Advanced", &[ModeSwitch, CarLodDistance, FogStrength, PixelFog, GrassRange, Tonemap, Exposure, TexturePack]),
     ]
 };
@@ -3097,22 +3307,23 @@ const WATER_LEVELS: [&str; 3] = ["Off", "On", "Reflective"];
 /// The modern pause menu's CAMERA tab.
 pub(super) const CAMERA_ROWS: &[GfxRow] = &[GfxRow::CamStart, GfxRow::CamMirror, GfxRow::CamFreeLook, GfxRow::CamPullIn, GfxRow::CamFollow];
 /// The modern pause menu's HUD tab: every option of the race HUD in four groups (concept C, #300).
-pub(super) const HUD_SECTIONS: [(&str, &[GfxRow]); 4] = {
+pub(super) const HUD_SECTIONS: [(&str, &[GfxRow]); 5] = {
     use GfxRow::*;
     [
         ("Look", &[HudStyle, HudScale, HudMargin, HudWidth, HudLayout]),
         ("On screen", &[InfoDetail, HudCluster, UnitSystem, HudTotal, HudLapTime, HudBest, HudLap, HudPos, LapDelay, SectorDelta]),
         ("Map", &[HudMap, MapView, MapTurns, MapNumbers]),
         ("Rivals", &[NamePlates, PlateFrame, Proximity, LiveGaps, CheckpointInfo, CheckpointDelay]),
+        ("Counter", &[PerfStyle, PerfKeyMode, PerfControls, PerfScope, PerfBack]),
     ]
 };
 /// The rows of a modern screen in groups for this view: Graphics (the main menu's screen and the pause tab) shows
 /// sub-page `page` of `GFX_SUBPAGES` (its name is the bar over the list, not a caption); HUD = `HUD_SECTIONS`, Camera
 /// = its rows without a caption (see `gfx_rows`).
 pub(super) fn modern_sections(screen: Screen, page: usize, v: &View) -> Vec<(&'static str, Vec<GfxRow>)> {
-    // Cloud quality stays listed, dimmed with its reason (#717); the Classic list still leaves it out
+    // Cloud quality (and God rays, #836) stay listed, dimmed with their reason (#717); the Classic list still leaves them out
     let keep = |rows: &[GfxRow]| -> Vec<GfxRow> {
-        rows.iter().copied().filter(|&r| !(v.mode == RenderMode::Classic && r.remaster()) && (r == GfxRow::CloudQuality || !r.hidden(v))).collect()
+        rows.iter().copied().filter(|&r| !(v.mode == RenderMode::Classic && r.remaster()) && (matches!(r, GfxRow::CloudQuality | GfxRow::GodRays) || !r.hidden(v))).collect()
     };
     match screen {
         Screen::PauseCam => vec![("", CAMERA_ROWS.to_vec())],
@@ -3445,6 +3656,8 @@ pub struct Game {
     arrows_held: (bool, bool),
     /// the start camera changed in a race (#419): the settings are written on the next input frame
     cam_dirty: bool,
+    /// the FPS counter's key (#545)
+    pub perf: PerfShow,
     /// REMASTER pause menu: the Restart / Exit hold
     pub pause_hold: Hold,
     /// REMASTER HUD layout editor (#542) while `Screen::HudEdit` is up
@@ -3498,6 +3711,10 @@ pub struct Game {
     /// REMASTER local light (#575): the race scene's probe volume is still coming from the disk cache (the loading
     /// screen holds READY for it); set by `prepare` every frame
     light_pending: bool,
+    /// #786 a network race started on the race screen (the classic menus) says it has loaded in the `prepare` after its
+    /// first race frame was drawn (`race_drawn`, set by `render`), so its first-use shader work is done before the start
+    net_load_after_draw: bool,
+    race_drawn: std::cell::Cell<bool>,
     loaded: Loaded,
     /// the race loading on a worker (#335)
     loading: Option<LoadJob>,
@@ -3507,8 +3724,12 @@ pub struct Game {
     load_facts: Option<menu_modern::LoadFacts>,
     /// `--load-progress`: the bar a shot of the loading screen shows (no load runs in a shot)
     pub load_preview: Option<f32>,
+    /// #788 `--multi-state loading-shaders` / `loading-compiling`: the shader line a shot's loading screen shows
+    pub(crate) shader_demo: Option<ShaderWait>,
     /// `--multi-state loading[:K]`: a shot of a network race's loading screen with K of its demo players loaded (#552)
     pub load_demo: Option<usize>,
+    /// #788 `--multi-state loading-peer-compiling`: the first player of `load_demo` still loading builds its shaders
+    pub load_demo_compiling: bool,
     /// `--multi-state loading-rejoin`: the same shot as a rejoin's (#554)
     pub load_rejoin: bool,
     /// the menu scene's parked car: position (view space, on the road) and heading
@@ -3725,10 +3946,13 @@ pub struct Game {
     pub crash_notice: Option<motor_log::Previous>,
     /// #637: `--log-level` was given, so the Driver tab's Log detail row changes settings.cfg but not this run's detail
     pub log_level_flag: bool,
-    /// #201: `--weather dry|rain`: every offline race takes it instead of a roll (a demo keeps its own, online stays dry)
+    /// #201: `--weather dry|rain`: every offline race takes it instead of a roll, a watched demo instead of its own (#614:
+    /// the `makeitrain` cheat's toggle in a race is not recorded, only the start's weather); online stays dry
     pub weather_flag: Option<Weather>,
-    /// #201 phase 7: `--lightning T`: one extra strike at race time T in a wet race (`Session::lightning_force`)
-    pub lightning_flag: Option<f32>,
+    /// #614: `--film` is filming: demo play draws no DEMO tag and no playback controls (they are for the window)
+    pub filming: bool,
+    /// #201 phase 7: `--lightning T[,cloud]`: one extra strike at race time T in a wet race (`Session::lightning_force`)
+    pub lightning_flag: Option<motorview::lightning::Force>,
     /// #201: the weather of the race the Loading screen builds, rolled when it opens (`roll_weather`)
     pub next_weather: Weather,
     /// the loaded race's weather without `makeitrain`, and its wet road for the cheat (`Scene::wet_kit`)
@@ -4021,6 +4245,7 @@ impl Game {
             sound_silent: false,
             arrows_held: (false, false),
             cam_dirty: false,
+            perf: PerfShow::default(),
             pause_hold: Hold::default(),
             hud_edit: None,
             shift: false,
@@ -4049,11 +4274,15 @@ impl Game {
             pending: None,
             pending_bake: None,
             light_pending: false,
+            net_load_after_draw: false,
+            race_drawn: Default::default(),
             loaded: Loaded::None,
             loading: None,
             load_facts: None,
             load_preview: None,
+            shader_demo: None,
             load_demo: None,
+            load_demo_compiling: false,
             load_rejoin: false,
             load_from: (Screen::Main, 0),
             spot: (Vec3::ZERO, Vec3::NEG_Z),
@@ -4164,6 +4393,7 @@ impl Game {
             crash_notice: None,
             log_level_flag: false,
             weather_flag: None,
+            filming: false,
             lightning_flag: None,
             next_weather: Weather::Dry,
             base_weather: Weather::Dry,
@@ -4448,6 +4678,8 @@ impl Game {
         }
         o[t] = Some(c);
         self.capture = None;
+        // a control just bound is still down: not a press of the FPS counter (#545)
+        self.perf.held = true;
         self.sync_controls();
         self.save_settings();
         self.sfx.push(Sfx::Menu(if other.is_some() { ev::CONTROL_SWITCH } else { ev::CONTROL_OK }));
@@ -4473,6 +4705,7 @@ impl Game {
         }
         self.settings.pad[t] = Some(p);
         self.capture = None;
+        self.perf.held = true;
         self.sync_controls();
         self.save_settings();
         self.sfx.push(Sfx::Menu(ev::SELECT));
@@ -4992,6 +5225,13 @@ impl Game {
         if let Some(w) = self.weather_push.take() {
             self.push_weather(gpu, w);
         }
+        // #786 the loading barrier of a network race started on the race screen: after its first race frame
+        if self.net_load_after_draw && self.race_drawn.get() {
+            self.net_load_after_draw = false;
+            if let Some(n) = self.net.as_mut().filter(|_| self.game_type == GameType::Multi) {
+                n.player.loaded();
+            }
+        }
         // #543 REMASTER: the Car screen's preview pipelines built with the first menu frame, where the start-up and
         // the menu hologram's load hide them, not when the Car screen first opens
         // #571 and the modern menu's own first-use work: the distance fields on a worker from the first frame, then one
@@ -5021,9 +5261,15 @@ impl Game {
         // #571 / #596 REMASTER: the race's first-frame pipelines, built on a worker while the loader builds the scene and the
         // loading screen is up (one set is 50 to 80 ms: built here, it stopped the loading screen's animation)
         if let Some(job) = self.loading.as_mut() {
-            if self.prefetch && !job.warm_started {
-                gpu.warm_race(&self.settings.view);
-                job.warm_started = true;
+            if self.prefetch && job.warm_at.is_none() {
+                gpu.warm_race(&self.settings.view, false);
+                job.warm_at = Some(std::time::Instant::now());
+            }
+            // #788 phase 3 REMASTER ray tracing: again once the race's scene is up and the first worker is done, for the
+            // traced pipelines that depend on the scene (several seconds on a cold cache, in the rehearsal frames before)
+            if self.prefetch && job.uploaded && job.scene_warm_at.is_none() && !gpu.race_warm_pending() {
+                gpu.warm_race(&self.settings.view, true);
+                job.scene_warm_at = Some(std::time::Instant::now());
             }
             // #597 REMASTER the modern HUD's distance fields (not built yet after the classic menu style) on a worker, then
             // its pipeline in the loading frame that finds them done (about 0.2 s in the race's first frame otherwise)
@@ -5035,7 +5281,11 @@ impl Game {
                     job.hud_warmed = true;
                 }
             }
-            job.warming = gpu.race_warm_pending() || (hud && !job.hud_warmed) || job.freeing.as_ref().is_some_and(|h| !h.is_finished());
+            let worker = gpu.race_warm_pending();
+            if worker && job.scene_warm_at.or(job.warm_at).is_some_and(|t| t.elapsed() >= COLD_WORKER) {
+                job.cold.set(true);
+            }
+            job.warming = worker || (hud && !job.hud_warmed) || job.freeing.as_ref().is_some_and(|h| !h.is_finished());
         }
         // #571 the menu scene, for the screens that draw from it (also after F9 to Remaster: the 3D car replaces the
         // photo): built and uploaded off the main thread in the window, a slice a frame; at once in a headless shot.
@@ -5062,6 +5312,7 @@ impl Game {
                 if swapped {
                     job.upload = None;
                     job.uploaded = true;
+                    job.uploaded_at = Some(std::time::Instant::now());
                     let src = done.bake.take().or_else(|| done.sess.shelter.clone()).unwrap_or_else(|| std::sync::Arc::new(motorview::probes::BakeSource::new(&sc, &done.sess.race.world)));
                     gpu.set_local_source(Some(src));
                     self.loaded = Loaded::Race;
@@ -5113,7 +5364,7 @@ impl Game {
         gpu.update_sky(&self.settings.view);
         // #653 REMASTER the loaded race's clouds marched from its start camera behind the loading screen, a share a frame
         // (the race's first frame marched a whole layer otherwise), once the warm worker has handed the clouds over
-        if let Some(cam) = self.loading.as_ref().filter(|j| self.prefetch && j.uploaded && !j.warming).and_then(|j| j.done.as_ref()).map(|d| d.sess.camera().pos) {
+        if let Some(cam) = self.loading.as_ref().filter(|j| self.prefetch && j.uploaded && !j.warming && self.shaders_announced(j)).and_then(|j| j.done.as_ref()).map(|d| d.sess.camera().pos) {
             gpu.step_race_sky(&self.settings.view, cam);
         }
         self.light_pending = gpu.local_light_pending();
@@ -5509,6 +5760,15 @@ impl Game {
     /// the later ones wait for it; the race starts when it is done.
     fn poll_load(&mut self) {
         let beat = self.settings.view.modern_menu();
+        let rehearses = self.rehearses();
+        // #788 a network race's rehearsal frames can hold this game, and so its connection, for tens of seconds: the
+        // server is told before the first of them (the shader line's `ANNOUNCE_FRAMES` give a poll that sends it), so it
+        // waits up to its load timeout instead of dropping the game, and the others see it compiling
+        if self.multi() && self.rehearsal_pending().is_some() {
+            if let Some(n) = self.net.as_mut() {
+                n.player.compiling();
+            }
+        }
         let Some(job) = &mut self.loading else {
             let planned = match self.watch_next.take() {
                 Some(m) => self.watch_plan(m),
@@ -5522,7 +5782,7 @@ impl Game {
                     std::thread::spawn(move || {
                         let _ = tx.send(plan.run(&worker));
                     });
-                    self.loading = Some(LoadJob { rx, progress, finish, started: std::time::Instant::now(), frames: 0, done: None, worker_ms: 0.0, upload: None, uploaded: false, warm_started: false, warming: false, hud_warmed: false, freeing: None, up_frames: 0, up_longest: 0.0, ready_at: None });
+                    self.loading = Some(LoadJob { rx, progress, finish, started: std::time::Instant::now(), frames: 0, done: None, worker_ms: 0.0, upload: None, uploaded: false, warm_at: None, scene_warm_at: None, warming: false, hud_warmed: false, freeing: None, up_frames: 0, up_longest: 0.0, ready_at: None, rehearsed: Default::default(), rehearse_ms: Default::default(), announced: Default::default(), cold: Default::default(), uploaded_at: None });
                 }
                 Err(e) => {
                     log::error!(target: "phys", "race: {e}");
@@ -5565,8 +5825,15 @@ impl Game {
         if job.warming {
             return;
         }
+        // #786 the race starts only once it has been drawn behind the loading screen (`rehearse`): a cold shader cache
+        // (a first start on Windows: 20 to 35 s) froze the game in its first race frames while the others raced.
+        // #788 offline REMASTER races too (their first frames stalled with READY left on the screen)
+        if rehearses && job.rehearsed.get() < REHEARSAL_FRAMES {
+            return;
+        }
         // REMASTER #552: a network race says it has loaded and stays on the loading screen (players card, WAITING FOR
-        // PLAYERS) until the server sets the start; Classic says it in `finish_race` and waits on the race screen
+        // PLAYERS) until the server sets the start; Classic says it after its first race frame and waits on the race
+        // screen
         if let (true, GameType::Multi, Some(n)) = (beat, self.game_type, self.net.as_mut()) {
             n.player.loaded();
             if n.player.go_ms().is_none() {
@@ -5587,14 +5854,15 @@ impl Game {
         self.finish_race(job.finish, load, true);
         log::info!(
             target: "render",
-            "load: {:.0} ms on the worker, upload {} frames (longest {:.1} ms), {:.0} ms in all, {} frames drawn meanwhile; {}{}",
+            "load: {:.0} ms on the worker, upload {} frames (longest {:.1} ms), {:.0} ms in all, {} frames drawn meanwhile; {}{}{}",
             job.worker_ms,
             job.up_frames,
             job.up_longest,
             job.started.elapsed().as_secs_f32() * 1000.0,
             job.frames,
             job.ready_at.as_ref().map_or_else(|| job.progress.timings(), |r| r.1.clone()),
-            job.ready_at.as_ref().map_or_else(String::new, |r| format!(", READY {:.0} ms", r.0.elapsed().as_secs_f32() * 1000.0))
+            job.ready_at.as_ref().map_or_else(String::new, |r| format!(", READY {:.0} ms", r.0.elapsed().as_secs_f32() * 1000.0)),
+            if job.rehearsed.get() > 0 { format!(", rehearsal {:.0} ms{}", job.rehearse_ms.get(), if job.cold.get() { " (slow shader compile)" } else { "" }) } else { String::new() }
         );
         self.go(Screen::Race);
     }
@@ -5665,11 +5933,11 @@ impl Game {
         if self.game_type == GameType::Multi {
             return self.net.as_ref().and_then(|n| n.load.as_ref()).map_or(Weather::Dry, |l| l.weather);
         }
-        if let Some(m) = &self.watch_next {
-            return mde_weather(&m.header);
-        }
         if let Some(w) = self.weather_flag {
             return w;
+        }
+        if let Some(m) = &self.watch_next {
+            return mde_weather(&m.header);
         }
         if self.attract || !self.settings.random_weather || self.settings.view.mode != RenderMode::Remaster {
             return Weather::Dry;
@@ -6167,8 +6435,42 @@ impl Game {
 
     /// `race_plan` of a network race (#7): the server's track, laps and grid; you in your slot, the other players'
     /// cars in theirs. No field draw and no AI.
+    /// #835: what the race report says about this player (`motor_net::proto::Profile`): team tag, gearbox, controller and
+    /// the paint of car `car` as raced (the player's own with CustomCarColours, else the car file's, as in `net_race_plan`).
+    pub(crate) fn net_profile(&self, car: u8) -> motor_net::proto::Profile {
+        let s = &self.settings;
+        let paint = if s.custom_car_colours { s.car_colours } else { scene::car_colours(&self.root, u32::from(car)) };
+        motor_net::proto::Profile { team: s.team.clone(), manual: s.manual, controller: Game::net_controller(&self.controls), paint }
+    }
+
+    /// #835: the device the player drives with. The game has no wheel device: a layout that binds a steering wheel
+    /// (the SteeringWheel .clo, which binds joystick codes) counts as one; a pad (any binding of its own, or the active
+    /// layout's joystick codes) as `Pad`; the mouse layout as the keyboard (the report has no mouse). [I]
+    pub(crate) fn net_controller(c: &Controls) -> motor_net::proto::Controller {
+        use motor_net::proto::Controller;
+        if c.layout_uses_pad() && c.layout().name.to_ascii_lowercase().contains("wheel") {
+            Controller::Wheel
+        } else if c.layout_uses_pad() || c.last != Device::Keyboard {
+            Controller::Pad
+        } else {
+            Controller::Keyboard
+        }
+    }
+
+    /// #835: tell the server this player's profile for car `car` (it sends it once per change).
+    pub(crate) fn net_send_profile(&mut self, car: u8) {
+        let profile = self.net_profile(car);
+        if let Some(n) = &mut self.net {
+            n.player.set_profile(profile);
+        }
+    }
+
     fn net_race_plan(&mut self) -> Result<(LoadPlan, Finish), String> {
         let l = self.net.as_ref().and_then(|n| n.load.clone()).ok_or("no network race to load")?;
+        // #835: the car the server gave, for the report's paint
+        if let Some(&car) = l.cars.get(l.me) {
+            self.net_send_profile(car as u8);
+        }
         let track_idx = self.tracks.iter().position(|t| t.n == l.track).ok_or_else(|| format!("track {} is not installed", l.track))?;
         if let Some(c) = l.cars.iter().find(|&&c| !self.cars.iter().any(|x| x.id == c)) {
             return Err(format!("car {c} is not installed"));
@@ -6269,6 +6571,7 @@ impl Game {
                         ai_style,
                         weather: sess.race.weather(),
                         shelter: sess.race.world.shelter_grip,
+                        water: sess.race.world.water_drag,
                         player: Some(p),
                         cars: ids.clone(),
                         track_name: track_name.clone(),
@@ -6299,14 +6602,14 @@ impl Game {
                 sess.lightning_force = self.lightning_flag;
                 // #653 the race's first frame is drawn from its start camera (it was the world origin until the first update)
                 let cam = sess.camera();
-                self.race = Some(RaceState { sess, sounds: sounds.take(), track: track_idx, finished_for: None, lap_flash: None, split: None, sector_flash: None, last_lap: 1, last_cp: None, cam, records, ta_gaps: [None; 3], prox: Vec::new(), map_zoom: crate::hud::MAP_ZOOM_MIN, eggs: Default::default(), rec_laps: 0, rec_finished: false, hiscored: false, recording, notice: back.then(|| (4.0, "Back in the race".to_string())).or(demo.is_some().then_some("Ghost play started!").or((demo_rec.is_some() || net_rec).then_some("Race recording started!")).map(|s| (4.0, s.to_string()))), demo, demo_rec, net_rec, demo_over: false, watch: None, pb: None, chat: Default::default(), pending_respawn: None, pending_skip: false, playback: None, ghost, lap_rec: ta_ghost.then(LapRecorder::default), ghost_laps: 0, run: stats::Run::default(), daily_run: daily_run.then(crate::net::DailyRun::default) });
+                self.race = Some(RaceState { sess, sounds: sounds.take(), track: track_idx, finished_for: None, lap_flash: None, split: None, sector_flash: None, last_lap: 1, last_cp: None, cam, records, ta_gaps: [None; 3], prox: Vec::new(), map_zoom: crate::hud::MAP_ZOOM_MIN, eggs: Default::default(), rec_laps: 0, rec_finished: false, wet: Default::default(), hiscored: false, recording, notice: back.then(|| (4.0, "Back in the race".to_string())).or(demo.is_some().then_some("Ghost play started!").or((demo_rec.is_some() || net_rec).then_some("Race recording started!")).map(|s| (4.0, s.to_string()))), demo, demo_rec, net_rec, demo_over: false, watch: None, pb: None, chat: Default::default(), pending_respawn: None, pending_skip: false, playback: None, ghost, lap_rec: ta_ghost.then(LapRecorder::default), ghost_laps: 0, run: stats::Run::default(), daily_run: daily_run.then(crate::net::DailyRun::default), perf: Default::default(), controls: None });
                 self.steer = SteerKeys::default();
         self.pedals = Pedals::default();
                 self.controls.reset();
-                // the loading barrier: this game is ready for the start
-                if let Some(n) = self.net.as_mut().filter(|_| multi) {
-                    n.player.loaded();
-                }
+                // the loading barrier: this game is ready for the start once it has drawn the race (#786, `prepare`;
+                // the modern loading screen said it already, after its rehearsal)
+                self.net_load_after_draw = multi;
+                self.race_drawn.set(false);
             }
             Finish::Watch(WatchFinish { track_idx, track_name, block, name, laps }) => {
                 {
@@ -6325,7 +6628,7 @@ impl Game {
                 sess.lightning_force = self.lightning_flag;
                 // #653 the race's first frame is drawn from its start camera (it was the world origin until the first update)
                 let cam = sess.camera();
-                self.race = Some(RaceState { sess, sounds: sounds.take(), track: track_idx, finished_for: None, lap_flash: None, split: None, sector_flash: None, last_lap: 1, last_cp: None, cam, records, ta_gaps: [None; 3], prox: Vec::new(), map_zoom: crate::hud::MAP_ZOOM_MIN, eggs: Default::default(), rec_laps: 0, rec_finished: false, hiscored: false, playback: None, recording: None, demo, demo_rec: None, net_rec: false, demo_over: false, watch: Some(block), pb, notice: Some((4.0, "Demo play started!".into())), chat: Default::default(), pending_respawn: None, pending_skip: false, ghost: None, lap_rec: None, ghost_laps: 0, run: stats::Run::default(), daily_run: None });
+                self.race = Some(RaceState { sess, sounds: sounds.take(), track: track_idx, finished_for: None, lap_flash: None, split: None, sector_flash: None, last_lap: 1, last_cp: None, cam, records, ta_gaps: [None; 3], prox: Vec::new(), map_zoom: crate::hud::MAP_ZOOM_MIN, eggs: Default::default(), rec_laps: 0, rec_finished: false, wet: Default::default(), hiscored: false, playback: None, recording: None, demo, demo_rec: None, net_rec: false, demo_over: false, watch: Some(block), pb, notice: Some((4.0, "Demo play started!".into())), chat: Default::default(), pending_respawn: None, pending_skip: false, ghost: None, lap_rec: None, ghost_laps: 0, run: stats::Run::default(), daily_run: None, perf: Default::default(), controls: None });
                 self.steer = SteerKeys::default();
         self.pedals = Pedals::default();
                 self.controls.reset();
@@ -6849,6 +7152,8 @@ impl Game {
                 v.remaster.modern_menu,
                 v.remaster.generated_cars,
                 v.remaster.camera_drops,
+                v.remaster.car_water,
+                v.remaster.rain_full,
                 s.cd_loop,
                 s.custom_car_colours,
                 s.hud.cluster,
@@ -6991,6 +7296,13 @@ impl Game {
         let text = self.settings.to_text(&self.car_ids(), &self.track_ids());
         let items: Vec<&str> = text.lines().map(str::trim).filter(|l| l.split_whitespace().next().is_some_and(|k| KEYS.contains(&k) || k.starts_with("Remaster"))).collect();
         items.chunks(8).map(|c| format!("graphics: {}", c.join(", "))).collect()
+    }
+
+    /// A settings file's text over the current settings, as `load_settings` reads it (#614 `--settings`: no saving, no locks).
+    pub fn apply_settings_text(&mut self, text: &str) {
+        let (c, t, h) = (self.car_ids(), self.track_ids(), self.horns.len());
+        self.settings.apply(text, &c, &t, h);
+        view_settings::migrate_rt(&mut self.settings.view.remaster, text);
     }
 
     /// Load saved settings and keep saving them from now on.
@@ -7140,7 +7452,7 @@ impl Game {
         let paint: Vec<_> = sess.race.racers.iter().enumerate().filter(|(_, r)| !r.human).filter_map(|(i, r)| r.driver.car_colours.map(|c| (i, scene::CarPaint::gloss(c)))).collect();
         let mut sc = scene::load(&self.root, h.track, &h.cars, &paint)?;
         // #201: the recording's weather (`for_recording` wet the race)
-        sc.set_weather(&self.root, h.track, h.weather, Some(&sess.race.world), Some(&sess.race.line));
+        sc.set_weather(&self.root, h.track, h.weather, Some(&sess.race.world));
         sess.set_wheels(&sc);
         self.pending = Some((sc, None));
         self.loaded = Loaded::Race;
@@ -7149,7 +7461,7 @@ impl Game {
         sess.lightning_force = self.lightning_flag;
         // #653 the race's first frame is drawn from its start camera (it was the world origin until the first update)
         let cam = sess.camera();
-        self.race = Some(RaceState { sess, sounds: None, track: ti, finished_for: None, lap_flash: None, split: None, sector_flash: None, last_lap: 1, last_cp: None, cam, records, ta_gaps: [None; 3], prox: Vec::new(), map_zoom: crate::hud::MAP_ZOOM_MIN, eggs: Default::default(), rec_laps: 0, rec_finished: false, hiscored: false, playback: Some((rec, 0)), recording: None, demo: None, demo_rec: None, net_rec: false, demo_over: false, watch: None, pb: None, notice: None, chat: Default::default(), pending_respawn: None, pending_skip: false, ghost: None, lap_rec: None, ghost_laps: 0, run: stats::Run::default(), daily_run: None });
+        self.race = Some(RaceState { sess, sounds: None, track: ti, finished_for: None, lap_flash: None, split: None, sector_flash: None, last_lap: 1, last_cp: None, cam, records, ta_gaps: [None; 3], prox: Vec::new(), map_zoom: crate::hud::MAP_ZOOM_MIN, eggs: Default::default(), rec_laps: 0, rec_finished: false, wet: Default::default(), hiscored: false, playback: Some((rec, 0)), recording: None, demo: None, demo_rec: None, net_rec: false, demo_over: false, watch: None, pb: None, notice: None, chat: Default::default(), pending_respawn: None, pending_skip: false, ghost: None, lap_rec: None, ghost_laps: 0, run: stats::Run::default(), daily_run: None, perf: Default::default(), controls: None });
         self.steer = SteerKeys::default();
         self.pedals = Pedals::default();
         self.controls.reset();
@@ -7251,8 +7563,8 @@ impl Game {
         let block = slots.iter().position(|&s| s == slot).unwrap_or(0);
         let info = h.cars[slot].clone();
         let (pid, laps, catchup) = (car_of(&info.car), h.laps, h.catchup());
-        // #201: the recording's weather (flag bit 1; the original's and older ones are dry)
-        let weather = mde_weather(h);
+        // #201: the recording's weather (flag bit 1; the original's and older ones are dry); `--weather` wins (#614)
+        let weather = self.weather_flag.unwrap_or_else(|| mde_weather(h));
         let rgb = |v: u32| [(v >> 16) as u8, (v >> 8) as u8, v as u8];
         let paint: Vec<(usize, scene::CarPaint)> = Some(&info).filter(|i| i.colours[..3].iter().any(|&v| v != 0)).map(|i| (0, scene::CarPaint::gloss([rgb(i.colours[0]), rgb(i.colours[1]), rgb(i.colours[2])]))).into_iter().collect();
         let demo = DemoPlan { mde: m, first_mesh: 1, skip: Some(slot), cars: self.car_table(), fallback: own };
@@ -7740,7 +8052,7 @@ impl Game {
     }
 
     /// CHEAT makeitrain [design choice, #201]: the running race turns heavy rain (or back to the weather it was loaded with)
-    /// without a restart: the grip, the puddles and the rain sound at once, the GPU's look and wet road at the next `prepare`
+    /// without a restart: the grip, the water map and the rain sound at once, the GPU's look and wet road at the next `prepare`
     /// (the scene is gone, so the road comes from `wet_kit`). Races loaded while it is on start wet (`race_plan`).
     fn set_cheat_rain(&mut self, on: bool) {
         let w = if on { Weather::Rain } else { self.base_weather };
@@ -7753,8 +8065,6 @@ impl Game {
         if r.recording.take().is_some() {
             log::info!(target: "ui", "cheat makeitrain: the race recording is dropped (the weather changed)");
         }
-        let look = motorview::weather::look(&self.root, self.tracks[r.track].n, w);
-        r.sess.fx.puddles = look.map_or(0.0, |l| l.puddles.clamp(0.0, 1.0));
         self.weather_push = Some(w);
     }
 
@@ -7763,7 +8073,7 @@ impl Game {
         let Some(track) = self.race.as_ref().map(|r| self.tracks[r.track].n) else { return };
         let none = scene::WetKit::default();
         let kit = if w.wet() { self.wet_kit.as_ref().unwrap_or(&none) } else { &none };
-        gpu.set_weather_parts(motorview::weather::look(&self.root, track, w), &kit.road, kit.cut.as_deref(), kit.lap);
+        gpu.set_weather_parts(motorview::weather::look(&self.root, track, w), &kit.road, kit.cut.as_deref());
         // #639: and the weather's sky photo. APPROX: decoded here, a short hitch on the cheat's toggle
         gpu.set_sky_weather(&self.root, track, w);
     }
@@ -7794,7 +8104,7 @@ impl Game {
             return Some((row, &mut r.chat.text, motor_net::proto::CHAT_CHARS, Allow::Field(menu_modern::FieldKind::Text)));
         }
         // the Multi page's fields (#7; the Classic page's address book, phase 8)
-        if (menu_modern::EDIT_FIRST..=menu_modern::EDIT_LAST).contains(&row) || menu_modern::classic_owns(row) {
+        if menu_modern::multi_owns(row) || menu_modern::classic_owns(row) {
             let (f, max, kind) = self.multi_field(row)?;
             return Some((row, f, max, Allow::Field(kind)));
         }
@@ -7888,7 +8198,7 @@ impl Game {
             return self.classic_edit_key(row, old, k);
         }
         // REMASTER (#621): the saved servers' requester types into the address book's two fields
-        if (menu_modern::EDIT_FIRST..=menu_modern::EDIT_LAST).contains(&row) || (menu_modern::classic_owns(row) && self.settings.view.modern_menu() && self.screen == Screen::Multi) {
+        if menu_modern::multi_owns(row) || (menu_modern::classic_owns(row) && self.settings.view.modern_menu() && self.screen == Screen::Multi) {
             return self.multi_edit_key(row, old, k);
         }
         if row == 2 {
@@ -8110,6 +8420,9 @@ impl Game {
             GfxRow::RtLampShadows => v.remaster.rt_lamp_shadows ^= true,
             GfxRow::RtFogBeams => v.remaster.rt_fog_beams ^= true,
             GfxRow::RtAo => v.remaster.rt_ao ^= true,
+            GfxRow::RtGlare => v.remaster.rt_glare ^= true,
+            GfxRow::RtCarGlare => v.remaster.rt_car_glare ^= true,
+            GfxRow::RtEmissive => v.remaster.rt_emissive ^= true,
             GfxRow::Grass => {
                 let mut i = v.remaster.grass as usize;
                 Self::cycle(&mut i, GrassLevel::ALL.len(), !left);
@@ -8119,6 +8432,8 @@ impl Game {
             GfxRow::HudStyle => v.remaster.modern_hud ^= true,
             GfxRow::MenuStyle => v.remaster.modern_menu ^= true,
             GfxRow::CarModels => v.remaster.generated_cars ^= true,
+            GfxRow::CarWater => v.remaster.car_water ^= true,
+            GfxRow::Rain => v.remaster.rain_full ^= true,
             GfxRow::LightShadows => {
                 let mut i = v.remaster.light_shadows as usize;
                 Self::cycle(&mut i, LightShadows::ALL.len(), !left);
@@ -8138,6 +8453,16 @@ impl Game {
                 let mut i = v.remaster.tonemap as usize;
                 Self::cycle(&mut i, Tonemap::ALL.len(), !left);
                 v.remaster.tonemap = Tonemap::ALL[i];
+            }
+            GfxRow::GodRays if !enter && !row.hidden(v) => {
+                let (lo, hi) = RemasterView::GOD_RAYS;
+                let p = &mut v.remaster.god_rays;
+                *p = if left { p.saturating_sub(10).max(lo) } else { (*p + 10).min(hi) };
+            }
+            GfxRow::SunBeams if !enter && row.active(v) => {
+                let (lo, hi) = RemasterView::SUN_BEAMS;
+                let p = &mut v.remaster.sun_beams;
+                *p = if left { p.saturating_sub(10).max(lo) } else { (*p + 10).min(hi) };
             }
             GfxRow::FogStrength if !enter && row.active(v) => {
                 let (lo, hi) = RemasterView::FOG_STRENGTH;
@@ -8224,16 +8549,21 @@ impl Game {
             GfxRow::MapTurns if active => s.hud.map_rotate ^= true,
             GfxRow::MapNumbers if active => s.hud.map_numbers ^= true,
             GfxRow::PlateFrame if active => s.hud.plate_frame ^= true,
+            GfxRow::PerfStyle if active => s.hud.perf_style = if s.hud.perf_style == PerfStyle::Modern { PerfStyle::Original } else { PerfStyle::Modern },
+            GfxRow::PerfKeyMode => s.perf_key = if s.perf_key == PerfKey::Hold { PerfKey::Toggle } else { PerfKey::Hold },
+            GfxRow::PerfControls if active => s.hud.perf_controls ^= true,
+            GfxRow::PerfScope if active => s.hud.perf_scope ^= true,
+            GfxRow::PerfBack if active => s.hud.perf_back ^= true,
             GfxRow::Proximity if active => s.hud.proximity ^= true,
             GfxRow::LiveGaps if active => s.hud.live_gaps ^= true,
             GfxRow::UnitSystem => {
                 let imperial = if enter { !s.units.imperial() } else { !left };
                 s.units = if imperial { Units::Imperial } else { Units::Metric };
             }
-            GfxRow::HudScale | GfxRow::HudMargin | GfxRow::MapView | GfxRow::MapTurns | GfxRow::MapNumbers | GfxRow::PlateFrame | GfxRow::Proximity | GfxRow::LiveGaps => {}
+            GfxRow::HudScale | GfxRow::HudMargin | GfxRow::MapView | GfxRow::MapTurns | GfxRow::MapNumbers | GfxRow::PlateFrame | GfxRow::Proximity | GfxRow::LiveGaps | GfxRow::PerfStyle | GfxRow::PerfControls | GfxRow::PerfScope | GfxRow::PerfBack => {}
             // Enter on it opens the editor (`graphics_key_modern`)
             GfxRow::HudLayout => {}
-            GfxRow::ViewDistance | GfxRow::GrassRange | GfxRow::CarLodDistance | GfxRow::FogStrength | GfxRow::ColourGrade | GfxRow::Vignette | GfxRow::Grain | GfxRow::Exposure | GfxRow::Bloom | GfxRow::Ssao | GfxRow::RtSoftness | GfxRow::RtReflDistance | GfxRow::RtAoReach => {}
+            GfxRow::ViewDistance | GfxRow::GrassRange | GfxRow::CarLodDistance | GfxRow::FogStrength | GfxRow::GodRays | GfxRow::SunBeams | GfxRow::ColourGrade | GfxRow::Vignette | GfxRow::Grain | GfxRow::Exposure | GfxRow::Bloom | GfxRow::Ssao | GfxRow::RtSoftness | GfxRow::RtReflDistance | GfxRow::RtAoReach => {}
         }
         if row.preset() {
             s.detail_mode = CUSTOM_DETAIL;
@@ -8442,7 +8772,7 @@ impl Game {
                 p.restart();
                 (r.demo_over, r.notice) = (false, None);
             }
-            (r.ta_gaps, r.rec_laps, r.rec_finished, r.hiscored) = ([None; 3], 0, false, false);
+            (r.ta_gaps, r.rec_laps, r.rec_finished, r.hiscored, r.wet) = ([None; 3], 0, false, false, Default::default());
             if let Some(d) = &mut r.demo_rec {
                 d.clear();
             }
@@ -8453,6 +8783,8 @@ impl Game {
                 rec.frames.clear();
             }
             (r.pending_respawn, r.pending_skip) = (None, false);
+            r.perf.reset();
+            r.controls = None;
             if let Some(p) = &mut r.playback {
                 p.1 = 0;
             }
@@ -9507,8 +9839,9 @@ impl Game {
     }
 
     /// The Rankings row of the human player: name, the car, the times (0 = none).
-    fn hiscore_entry(&self, car: &str, lap_ms: u32, race_ms: u32) -> hiscore::Entry {
-        hiscore::Entry { name: self.settings.player_name.clone(), car: car.to_string(), lap_ms, race_ms, ..hiscore::Entry::default() }
+    /// `wet`: the run saw rain, the row carries the WET mark (#701).
+    fn hiscore_entry(&self, car: &str, lap_ms: u32, race_ms: u32, wet: bool) -> hiscore::Entry {
+        hiscore::Entry { flag: if wet { hiscore::WET_FLAG } else { 0 }, name: self.settings.player_name.clone(), car: car.to_string(), lap_ms, race_ms, ..hiscore::Entry::default() }
     }
 
     /// The race is over (`0x46e66a`): a finished race goes into BR (and SR in a single race),
@@ -9527,7 +9860,10 @@ impl Game {
         log::info!(target: "phys", "race over: track {}, {} lap(s), race {} ms, best lap {} ms, {} respawn(s)", tr.name, p.laps, p.finished_ms.map_or(-1, i64::from), p.best_lap_ms.map_or(-1, i64::from), me.respawns);
         // without a HiScores folder (a headless shot) the tables are only worked out for the Results screen
         let dir = hiscore::dir(self.persist);
-        let entry = self.hiscore_entry(&self.cars[s.car].name, p.best_lap_ms.unwrap_or(0), p.finished_ms.unwrap_or(0));
+        // #701: the race rows are wet when any lap was, the best-lap row when its lap was
+        let (race_wet, lap_wet) = (r.wet.race, r.wet.best);
+        let entry = self.hiscore_entry(&self.cars[s.car].name, p.best_lap_ms.unwrap_or(0), p.finished_ms.unwrap_or(0), race_wet);
+        let lap_entry = hiscore::Entry { flag: if lap_wet { hiscore::WET_FLAG } else { 0 }, ..entry.clone() };
         let mut todo = Vec::new();
         if let Some(t) = p.finished_ms {
             if self.game_type == GameType::Single {
@@ -9540,7 +9876,8 @@ impl Game {
         }
         let mut ranks = Vec::new();
         for (kind, t) in todo {
-            let (before, after, at) = hiscore::enter(dir.as_deref(), kind, &tr.name, p.laps, s.difficulty, &entry, t);
+            let e = if kind == hiscore::Kind::BestLap { &lap_entry } else { &entry };
+            let (before, after, at) = hiscore::enter(dir.as_deref(), kind, &tr.name, p.laps, s.difficulty, e, t);
             ranks.push(hiscore::RankView::new(kind, kind == hiscore::Kind::BestLap, at, &before, &after, &hiscore::Table::defaults(kind.scale(p.laps))));
         }
         // REMASTER Results: the Records tab lists the tables best lap first (the order the mockup has)
@@ -9565,7 +9902,7 @@ impl Game {
         }
         let Some(r) = self.race.as_ref().filter(|r| !r.watching() && !r.hiscored) else { return };
         let Some(ms) = r.sess.race.racers.iter().find(|x| x.human).and_then(|x| x.progress.best_lap_ms) else { return };
-        let entry = self.hiscore_entry(&self.cars[self.settings.car].name, ms, 0);
+        let entry = self.hiscore_entry(&self.cars[self.settings.car].name, ms, 0, r.wet.best);
         hiscore::enter(hiscore::dir(self.persist).as_deref(), hiscore::Kind::BestLap, &self.tracks[r.track].name, self.settings.laps, self.settings.difficulty, &entry, ms);
         if let Some(r) = &mut self.race {
             r.hiscored = true;
@@ -9580,12 +9917,14 @@ impl Game {
         let Some(&(_, _, finished, best)) = self.results.iter().find(|x| x.0 == l.me) else { return };
         let car = self.cars.iter().find(|c| Some(&c.id) == l.cars.get(l.me)).map_or_else(String::new, |c| c.name.clone());
         let (dir, track, laps, diff) = (hiscore::dir(self.persist), self.tracks[r.track].name.clone(), l.laps, self.settings.difficulty);
+        // #701: the server's weather is one value for the whole race
+        let wet = l.weather.wet();
         if let Some(t) = finished {
-            let entry = self.hiscore_entry(&car, best.unwrap_or(0), t);
+            let entry = self.hiscore_entry(&car, best.unwrap_or(0), t, wet);
             hiscore::enter(dir.as_deref(), hiscore::Kind::BestRace, &track, laps, diff, &entry, t);
         }
         if let Some(t) = best {
-            let entry = self.hiscore_entry(&car, t, finished.unwrap_or(0));
+            let entry = self.hiscore_entry(&car, t, finished.unwrap_or(0), wet);
             hiscore::enter(dir.as_deref(), hiscore::Kind::BestLap, &track, laps, diff, &entry, t);
         }
     }
@@ -9596,7 +9935,7 @@ impl Game {
         let (Some(n), Some(r)) = (self.net.as_ref(), self.race.as_ref().filter(|r| !r.hiscored)) else { return };
         let Some(ms) = best else { return };
         let car = self.cars.iter().find(|c| n.load.as_ref().is_some_and(|l| l.cars.get(me) == Some(&c.id))).map_or_else(String::new, |c| c.name.clone());
-        let entry = self.hiscore_entry(&car, ms, 0);
+        let entry = self.hiscore_entry(&car, ms, 0, n.load.as_ref().is_some_and(|l| l.weather.wet()));
         hiscore::enter(hiscore::dir(self.persist).as_deref(), hiscore::Kind::BestLap, &self.tracks[r.track].name, 0, self.settings.difficulty, &entry, ms);
         if let Some(r) = &mut self.race {
             r.hiscored = true;
@@ -9744,6 +10083,8 @@ impl Game {
         }
         // pad rumble (#383): `drive` fills it in during a race; every other frame stops the motors
         self.rumble_cmd = (0.0, 0.0);
+        let blocked = self.race_typing() || self.capture.is_some() || self.editing.is_some();
+        self.perf.update(self.controls.down(task::FPS_COUNTER, keys), blocked, self.screen.in_race());
         match self.screen {
             Screen::Loading if self.t > 0.05 => self.poll_load(),
             Screen::Analysis => self.ana_poll(),
@@ -9761,10 +10102,27 @@ impl Game {
             }
             _ => {}
         }
+        if self.perf.shot || self.perf.demo.is_some() {
+            self.perf_frame(1.0 / 60.0);
+        }
         if self.screen != Screen::Race {
             self.rumble.reset();
         }
         self.controls.set_rumble(self.rumble_cmd.0, self.rumble_cmd.1);
+    }
+
+    /// One rendered frame of `dt` real seconds for the FPS counter (#545), counted on the race screens; the mean
+    /// leaves out the frames with a pause menu up or the F8 freeze.
+    pub fn perf_frame(&mut self, dt: f32) {
+        let (in_race, paused) = (self.screen.in_race(), self.screen != Screen::Race || self.frozen);
+        if let Some(r) = self.race.as_mut().filter(|_| in_race) {
+            // `--perf-frames`: a made-up ring stands in for the frames
+            match self.perf.demo {
+                // with the mockup's controls, so the gauge shows lit
+                Some(p) => (r.perf, r.controls) = (FrameStats::demo(p), Some(motor_sim::Input { steer: -0.24, throttle: 0.72, ..Default::default() })),
+                None => r.perf.push(dt, paused),
+            }
+        }
     }
 
     fn drive(&mut self, dt: f32, keys: &HashSet<KeyCode>) {
@@ -9928,6 +10286,7 @@ impl Game {
             log::info!(target: "ui", "cheat greatscott: the race recording is dropped (the cars hover)");
         }
         r.sess.fx.remaster = self.settings.view.mode == RenderMode::Remaster;
+        r.sess.fx.car_water = self.settings.view.remaster.car_water;
         // REMASTER #703: the lens's drops reach the side edges of a window wider than 21:9 (`grime::Lens::area_x`)
         r.sess.lens.aspect = self.view_size.0 as f32 / self.view_size.1.max(1) as f32;
         // playback: the recorded frame replaces the keys and the frame length; past the last
@@ -9960,6 +10319,7 @@ impl Game {
             None if r.watch.is_some() => (dt, Input::default(), None),
             None => (dt, input, None),
         };
+        r.controls = (r.watch.is_none() && !self.demo && !self.attract).then_some(input);
         if let Some(rec) = &mut r.recording {
             rec.push(dt, input, r.pending_respawn.take(), std::mem::take(&mut r.pending_skip));
         }
@@ -9995,9 +10355,12 @@ impl Game {
             // a network race (#7): the other players' samples in, ours out, the race clock on the server's (it waits
             // at the start of the fly-by until the server sets the start)
             let multi = self.game_type == GameType::Multi;
+            let controller = Game::net_controller(&self.controls);
             let step = match self.net.as_mut().filter(|_| multi) {
                 Some(n) => {
                     let now = n.now_ms();
+                    // #835: the report names the device it finishes with
+                    n.player.set_controller(controller);
                     let step = n.player.race_frame(&mut r.sess.race, now, dt);
                     // #554: the rejoined car is on its lap now: no lap message for the laps it did before the restart
                     if n.player.took_resume() {
@@ -10143,6 +10506,13 @@ impl Game {
         let done = p.finished_ms.map_or(p.lap - 1, |_| p.laps);
         if new_lap && done > 0 {
             r.ta_gaps = r.records.gaps(&lap_splits(&p.splits), done as usize * 4);
+        }
+        // #701: which laps saw rain, for the WET mark of the Rankings rows
+        let wet_now = r.sess.race.weather().wet();
+        if let Some(h) = r.sess.race.racers.iter().find(|x| x.human).filter(|_| !r.watching()) {
+            let hp = &h.progress;
+            let done = hp.finished_ms.map_or(hp.lap - 1, |_| hp.laps);
+            r.wet.frame(wet_now, done, hp.best_lap_ms);
         }
         // the player's laps and race go into the track records (0x425b44, every mode)
         // (not a network race's, #7: no records from multiplayer)
@@ -10468,7 +10838,9 @@ impl Game {
                     self.settings.view.modern_menu().then(|| self.pause_frost(size))
                 } else {
                     // REMASTER (#719): and the race behind the podium emblem's callout panels
-                    crate::hud_emblem::callouts(self, r, canvas.w).and_then(|c| c.frost(size))
+                    let frost = crate::hud_emblem::callouts(self, r, canvas.w).and_then(|c| c.frost(size));
+                    // REMASTER (#545): and behind the Modern FPS card
+                    if self.perf.shown(self.settings.perf_key) { hud::perf_frost(self, r, size, frost) } else { frost }
                 };
                 let mut out = vec![Layer::Scene { cam: r.cam, parts: Box::new(parts), viewport: None, mirror: false }];
                 let paused = self.screen != Screen::Race;
@@ -10492,6 +10864,17 @@ impl Game {
                     out.push(self.ui(canvas, |g, b| g.pause_hud(b, r)));
                 } else if paused {
                     out.push(self.ui(canvas, |g, b| g.pause_overlay(b)));
+                }
+                // the FPS counter, over the pause screens too (races and replays; the layout editor draws its own, #545)
+                if self.screen != Screen::HudEdit && self.perf.shown(self.settings.perf_key) {
+                    if self.settings.view.modern_hud() {
+                        // REMASTER: the piece of the HUD layout, in the chosen style
+                        let px = 1.0 / canvas.transform(size).0;
+                        out.push(self.ui_in(Batch::new_for(&self.assets, canvas, true), |g, b| hud::draw_perf(g, r, b, px)));
+                    } else {
+                        // CLASSIC 0x45cb06: the original's text at the original place, whatever the style and layout say
+                        out.push(self.ui(canvas, |_, b| perf_overlay(b, r)));
+                    }
                 }
                 out
             }
@@ -10565,6 +10948,13 @@ impl Game {
             menu_text(b, "Weather:", 310.0, 50.0, 2, Align::Left);
             menu_text(b, facts.map_or(Weather::Rain, |f| f.weather).label(), 460.0, 50.0, 2, Align::Left);
         }
+        // #788 (design choice, no original): REMASTER graphics under the Classic menus say that shaders are being built
+        if let Some(w) = self.shader_wait() {
+            // (the row under a gap; under the rejoin row when that one is up)
+            let y = if self.net_rejoining() { 100.0 } else { 90.0 };
+            menu_text(b, "Shaders:", 310.0, y, 2, Align::Left);
+            menu_text(b, if w.cold { "Compiling..." } else { "Preparing..." }, 460.0, y, 2, Align::Left);
+        }
         // CLASSIC #554 (design choice, no original): a game back in a running race says so
         if self.net_rejoining() {
             menu_text(b, "Race:", 310.0, 90.0, 2, Align::Left);
@@ -10595,9 +10985,10 @@ impl Game {
     pub fn render(&self, gpu: &Gpu, enc: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, depth: &wgpu::TextureView, size: (u32, u32)) {
         // #653 REMASTER the loaded race's render targets made behind the loading screen for this output (in the race's
         // first frame otherwise), once its scene is up and the warm worker is done
-        if self.loading.as_ref().is_some_and(|j| self.prefetch && j.uploaded && !j.warming) {
+        if self.loading.as_ref().is_some_and(|j| self.prefetch && j.uploaded && !j.warming && self.shaders_announced(j)) {
             gpu.warm_race_targets(&self.settings.view, size);
         }
+        self.rehearse(gpu, enc, target, depth, size);
         let layers = self.layers(size);
         let is_3d: Vec<bool> = layers.iter().map(Layer::is_3d).collect();
         let mut ui_k = 0;
@@ -10654,6 +11045,98 @@ impl Game {
                 gpu.queue.submit([done.finish()]);
             }
         }
+        // #788 this loading frame shows the shader line: after `ANNOUNCE_FRAMES` of them the thread may be held
+        if let Some(j) = self.rehearsal_pending() {
+            j.announced.set(j.announced.get().saturating_add(1).min(ANNOUNCE_FRAMES));
+        }
+        // #786 the race screen has drawn the race once (`prepare` then says `loaded` for a network race)
+        if self.screen == Screen::Race && self.race.is_some() {
+            self.race_drawn.set(true);
+        }
+    }
+
+    /// #786 a load's rehearsal behind the loading screen (`rehearses`): once the loaded race's scene is up, its warm
+    /// worker done, its light volume in and the shader line shown (#788), the race is drawn into this frame's target, first from the fly-by's start
+    /// camera (the race's first frame), then from the driving camera with the car shadows and, in the wet, a lens drop
+    /// (the view after the fly-by), one a frame. Every pipeline and target those frames build on first use is built
+    /// here, behind the loading screen (in a network race while the server still waits for this game at the loading
+    /// barrier: `poll_load` says `loaded` only after them), not in the countdown. The loading screen's one UI layer
+    /// clears the target over it, so nothing of it shows. Classic graphics draw through the same `Gpu::draw` (a network
+    /// race under the modern menu rehearses in either mode).
+    fn rehearse(&self, gpu: &Gpu, enc: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, depth: &wgpu::TextureView, size: (u32, u32)) {
+        let Some(job) = self.rehearsal_due() else { return };
+        let Some(sess) = job.done.as_ref().map(|d| &d.sess) else { return };
+        let t0 = std::time::Instant::now();
+        let first = job.rehearsed.get() == 0;
+        let cam = if first { sess.camera() } else { sess.driving_camera() };
+        let mut parts = sess.frame_parts(&cam, false, self.settings.skid_marks, self.settings.view.skids_detailed());
+        if !first {
+            // as `race_parts` gives them once the race runs
+            if self.settings.view.shadows && !self.settings.view.car_shadows() {
+                parts.shadows = sess.shadows_except(&[]);
+            }
+            parts.lens = sess.lens_drops();
+            if parts.lens.is_empty() && sess.race.world.wet {
+                parts.lens.push(motorview::render::LensDrop::default());
+            }
+        }
+        gpu.draw(enc, target, depth, size, &cam, &self.settings.view, &parts.frame());
+        // its uniform values are taken at submit, before the loading screen's layers write theirs
+        let done = std::mem::replace(enc, gpu.device.create_command_encoder(&Default::default()));
+        gpu.queue.submit([done.finish()]);
+        job.rehearsed.set(job.rehearsed.get() + 1);
+        let took = t0.elapsed();
+        job.rehearse_ms.set(job.rehearse_ms.get() + took.as_secs_f32() * 1000.0);
+        if took >= COLD_FRAME {
+            job.cold.set(true);
+        }
+        log::info!(target: "render", "load: rehearsal frame {} held the game {:.0} ms", job.rehearsed.get(), took.as_secs_f32() * 1000.0);
+    }
+
+    /// #786 / #788 this load draws its race behind the loading screen before it starts: a network race under the modern
+    /// menu (it waits at the loading barrier there), and with REMASTER graphics, which build shaders on first use, every
+    /// network race and every load of the window (`prefetch`; a headless offline shot loads as before).
+    fn rehearses(&self) -> bool {
+        let (multi, view) = (self.game_type == GameType::Multi, &self.settings.view);
+        (multi && view.modern_menu()) || (view.mode == RenderMode::Remaster && (multi || self.prefetch))
+    }
+
+    /// #786 the loading job that still has rehearsal frames to draw and could draw them.
+    fn rehearsal_pending(&self) -> Option<&LoadJob> {
+        if !(self.screen == Screen::Loading && !self.light_pending && self.rehearses()) {
+            return None;
+        }
+        self.loading.as_ref().filter(|j| j.uploaded && !j.warming && j.rehearsed.get() < REHEARSAL_FRAMES && j.done.is_some())
+    }
+
+    /// #786 the loading job whose next rehearsal frame (`rehearse`) the next `render` draws.
+    fn rehearsal_due(&self) -> Option<&LoadJob> {
+        self.rehearsal_pending().filter(|j| self.shaders_announced(j))
+    }
+
+    /// #788 work that holds the game's thread may start: the load does not rehearse, or its shader line has been drawn.
+    fn shaders_announced(&self, j: &LoadJob) -> bool {
+        !self.rehearses() || j.announced.get() >= ANNOUNCE_FRAMES
+    }
+
+    /// #788 REMASTER's shader work behind the loading screen, for its line: from the scene being up to the rehearsal's
+    /// end (`--multi-state loading-shaders` / `loading-compiling` for the shots).
+    pub(crate) fn shader_wait(&self) -> Option<ShaderWait> {
+        if self.shader_demo.is_some() {
+            return self.shader_demo;
+        }
+        if !(self.screen == Screen::Loading && self.settings.view.mode == RenderMode::Remaster && self.rehearses()) {
+            return None;
+        }
+        let j = self.loading.as_ref().filter(|j| j.uploaded && j.rehearsed.get() < REHEARSAL_FRAMES)?;
+        Some(ShaderWait { cold: j.cold.get(), secs: j.uploaded_at.map_or(0, |t| t.elapsed().as_secs() as u32) })
+    }
+
+    /// #786 a load waits for a drawn frame (the rehearsal behind the loading screen; a network race under the Classic
+    /// menus also the race screen's first frame, then the `prepare` after it): a headless run's wait loop renders one
+    /// when this says so, as the window does every frame.
+    pub fn load_frame_wanted(&self) -> bool {
+        self.rehearsal_pending().is_some() || self.net_load_after_draw
     }
 
     /// F5 rear mirror: the view behind the car, mirrored, in a framed strip at the top centre
@@ -10677,7 +11160,7 @@ impl Game {
             b.rect(x + W, TOP, BORDER, H, c);
         });
         // the env cube and the grass trail are the race view's (no `env_probe`, `trail`)
-        let parts = FrameParts { cars, fades: r.net_fades(eye), props: r.sess.prop_models(), glows: r.sess.prop_glows(), brakes: r.sess.car_brakes(), spins: r.sess.wheel_spins().to_vec(), blurs: r.sess.wheel_blurs(), motion: r.sess.car_motions(), grime: r.sess.grime.values(), hidden, ghost, ghost_tint, sprites: r.sess.sprites(), tron: r.sess.tron(), light_walls: r.sess.light_walls(), ..Default::default() };
+        let parts = FrameParts { cars, fades: r.net_fades(eye), props: r.sess.prop_models(), glows: r.sess.prop_glows(), brakes: r.sess.car_brakes(), spins: r.sess.wheel_spins().to_vec(), blurs: r.sess.wheel_blurs(), motion: r.sess.car_motions(), grime: r.sess.grime.values(), water: r.sess.water.draws(), hidden, ghost, ghost_tint, sprites: r.sess.sprites(), tron: r.sess.tron(), light_walls: r.sess.light_walls(), ..Default::default() };
         [Layer::Scene { cam, parts: Box::new(parts), viewport, mirror: true }, frame]
     }
 
@@ -11112,6 +11595,9 @@ impl Game {
                     Some(("RT occlusion reach:", Control::Slider((p - lo) as f32 / (hi - lo) as f32, format!("{:.1} m", p as f32 / 100.0))))
                 }
                 GfxRow::RtAo => Some(("Ray-traced occlusion:", Control::Switch(v.remaster.rt_ao))),
+                GfxRow::RtGlare => Some(("Ray-traced glass glare:", Control::Switch(v.remaster.rt_glare))),
+                GfxRow::RtCarGlare => Some(("Ray-traced car glass glare:", Control::Switch(v.remaster.rt_car_glare))),
+                GfxRow::RtEmissive => Some(("RT sign/window light:", Control::Switch(v.remaster.rt_emissive))),
                 GfxRow::ViewDistance => {
                     let d = v.distance;
                     Some(("View distance:", Control::Slider((d - 0.3) / (View::MAX_DISTANCE - 0.3), format!("{}%", (d * 100.0).round() as u32))))
@@ -11124,6 +11610,16 @@ impl Game {
                     let (lo, hi) = RemasterView::FOG_STRENGTH;
                     let p = v.remaster.fog_strength;
                     Some(("Fog strength:", Control::Slider((p - lo) as f32 / (hi - lo) as f32, format!("{p}%"))))
+                }
+                GfxRow::GodRays => {
+                    let (lo, hi) = RemasterView::GOD_RAYS;
+                    let p = v.remaster.god_rays;
+                    Some(("God rays:", Control::Slider((p - lo) as f32 / (hi - lo) as f32, format!("{p}%"))))
+                }
+                GfxRow::SunBeams => {
+                    let (lo, hi) = RemasterView::SUN_BEAMS;
+                    let p = v.remaster.sun_beams;
+                    Some(("Sun beams:", Control::Slider((p - lo) as f32 / (hi - lo) as f32, format!("{p}%"))))
                 }
                 GfxRow::CarLodDistance => {
                     let (lo, hi) = RemasterView::CAR_LOD_DISTANCE;
@@ -11157,7 +11653,7 @@ impl Game {
                 GfxRow::MenuPicture => ("Menu picture:", &["Keep shape", "Stretch"], self.settings.menu_stretch as usize),
                 GfxRow::Resolution => ("Resolution:", &[res.as_str()], 0),
                 GfxRow::VSync => ("VSync:", &["Off", "On"], d.vsync as usize),
-                GfxRow::FrameLimit => ("Frame limit:", &["30", "60", "90", "120", "240", "Unlimited"], fps),
+                GfxRow::FrameLimit => ("Frame limit:", &["30", "60", "90", "120", "240", "Unlimited", "Screen"], fps),
                 GfxRow::Brightness => ("Brightness:", &[bright.as_str()], 0),
                 GfxRow::CdMusic => ("CD music:", &["Off", "On"], self.settings.music as usize),
                 GfxRow::DetailMode => ("Detail mode:", &DETAIL_MODES, self.settings.detail_mode),
@@ -11205,6 +11701,8 @@ impl Game {
                 GfxRow::Grass => ("Grass:", &GrassLevel::NAMES, v.remaster.grass as usize),
                 GfxRow::Glass => ("Glass reflections:", &GlassLevel::NAMES, v.remaster.glass as usize),
                 GfxRow::CarModels => ("Car models:", &CAR_MODELS, v.remaster.generated_cars as usize),
+                GfxRow::CarWater => ("Car water:", &CAR_WATER, v.remaster.car_water as usize),
+                GfxRow::Rain => ("Rain:", &RAIN_DETAIL, v.remaster.rain_full as usize),
                 _ => return ("", RowValue::Choices(Vec::new(), 0)),
             };
         (label, RowValue::Choices(choices.iter().map(|c| c.to_string()).collect(), cur))
@@ -11248,6 +11746,11 @@ impl Game {
             GfxRow::Proximity => ("Proximity arrows:", sw(h.proximity)),
             GfxRow::LiveGaps => ("Live gaps:", sw(h.live_gaps)),
             GfxRow::UnitSystem => ("Units:", with(names(&UNIT_NAMES), s.units.imperial() as usize)),
+            GfxRow::PerfStyle => ("Style:", with(names(&PERF_STYLES), h.perf_style as usize)),
+            GfxRow::PerfKeyMode => ("Key mode:", with(names(&[PerfKey::Hold.name(), PerfKey::Toggle.name()]), s.perf_key as usize)),
+            GfxRow::PerfControls => ("Controls:", sw(h.perf_controls)),
+            GfxRow::PerfScope => ("Scope:", with(names(&["Off", "Frame time"]), h.perf_scope as usize)),
+            GfxRow::PerfBack => ("Background:", sw(h.perf_back)),
             GfxRow::SectorDelta => {
                 let d = h.sector_delay;
                 ("Sector delta:", slider(d as f32 / crate::hud_layout::LAP_DELAY_MAX as f32, if d == 0 { "Off".into() } else { format!("{d} s") }))
@@ -11285,6 +11788,9 @@ impl Game {
             GfxRow::RtAoReach => ("Occlusion reach:", self.gfx_row_view(row, e).1),
             GfxRow::RtReflections => ("Reflections:", sw(s.view.remaster.rt_reflections)),
             GfxRow::RtAo => ("Traced occlusion:", sw(s.view.remaster.rt_ao)),
+            GfxRow::RtGlare => ("Glass glare:", sw(s.view.remaster.rt_glare)),
+            GfxRow::RtCarGlare => ("Car glass glare:", sw(s.view.remaster.rt_car_glare)),
+            GfxRow::RtEmissive => ("Sign and window light:", sw(s.view.remaster.rt_emissive)),
             // #717: method and strength in one row, the water with its reflections
             GfxRow::RenderAa | GfxRow::PostAa | GfxRow::Water => {
                 let (list, at) = row.merged(&s.view).unwrap_or_default();
@@ -12217,6 +12723,10 @@ impl Game {
             } else {
                 menu_time(b, e.race_ms, t2, y, c);
             }
+            // a run driven in the rain says so [design choice, #701]: the original has no such mark
+            if e.wet() {
+                menu_text(b, "WET", t2 + RANK_WET_DX, y, c, Align::Left);
+            }
         }
     }
 
@@ -12897,7 +13407,7 @@ mod tests {
                 smoke: true,
                 sparks: true,
                 mode: RenderMode::Remaster,
-                remaster: RemasterView { enhanced_paint: false, dynamic_lights: true, render_aa: RenderAa::msaa(2), post_aa: PostAa { kind: PostAaKind::Off, strength: 50 }, anisotropy: 4, pixel_light: false, pixel_fog: true, fog_style: FogStyle::Classic, fog_tune: Default::default(), weather_tune: None, camera_drops: false, clear_coat: false, grade: 30, vignette: 70, grain: 10, hdr: false, tonemap: Tonemap::Agx, exposure: 130, bloom: 20, ssao: 0, smooth_halos: false, smooth_flares: false, retro_signs: false, modern_hud: false, modern_menu: false, car_shadows: false, velocity_blur: false, skids_detailed: false, generated_cars: false, world_fill: true, tree_models: false, water: true, water_ssr: false, glass: GlassLevel::Off, rt: false, rt_reflections: false, rt_sun_shadows: false, rt_lamp_shadows: false, rt_fog_beams: false, rt_ao: false, rt_softness: 100, rt_refl_distance: 400, rt_ao_reach: 150, local_light: false, texture_pack: true, local_tune: Default::default(), sky: SkySource::Classic, sky_tune: Default::default(), sky_recipe: None, sky_time: None, time_of_day: None, cloud_quality: CloudQuality::Low, rev_meter: RevMeterTune { glow: 120, inner_glow: 80, glass_alpha: 60, spec: 150, bloom: 0, thickness: 90, depth: 55, roundness: 300 }, car_lights: Default::default(), lamp_lights: Default::default(), light_shadows: LightShadows::Headlights, shadow_quality: ShadowQuality::Low, grass: motorview::render::GrassLevel::Full, grass_range: 130, car_lod_distance: 100, fog_strength: 100 },
+                remaster: RemasterView { enhanced_paint: false, dynamic_lights: true, render_aa: RenderAa::msaa(2), post_aa: PostAa { kind: PostAaKind::Off, strength: 50 }, anisotropy: 4, pixel_light: false, pixel_fog: true, fog_style: FogStyle::Classic, fog_tune: Default::default(), weather_tune: None, camera_drops: false, car_water: false, rain_full: false, clear_coat: false, grade: 30, vignette: 70, grain: 10, hdr: false, tonemap: Tonemap::Agx, exposure: 130, bloom: 20, ssao: 0, smooth_halos: false, smooth_flares: false, retro_signs: false, modern_hud: false, modern_menu: false, car_shadows: false, velocity_blur: false, skids_detailed: false, generated_cars: false, world_fill: true, tree_models: false, water: true, water_ssr: false, glass: GlassLevel::Off, rt: false, rt_reflections: false, rt_sun_shadows: false, rt_lamp_shadows: false, rt_fog_beams: false, rt_ao: false, rt_glare: false, rt_car_glare: false, rt_emissive: false, rt_softness: 100, rt_refl_distance: 400, rt_ao_reach: 150, local_light: false, texture_pack: true, local_tune: Default::default(), sky: SkySource::Classic, sky_tune: Default::default(), sky_recipe: None, sky_time: None, time_of_day: None, cloud_quality: CloudQuality::Low, rev_meter: RevMeterTune { glow: 120, inner_glow: 80, glass_alpha: 60, spec: 150, bloom: 0, thickness: 90, depth: 55, roundness: 300 }, car_lights: Default::default(), lamp_lights: Default::default(), light_shadows: LightShadows::Headlights, shadow_quality: ShadowQuality::Low, grass: motorview::render::GrassLevel::Full, grass_range: 130, car_lod_distance: 100, fog_strength: 100, god_rays: 100, sun_beams: 100 },
                 debug: Default::default(),
             },
             display: Display { monitor: 1, fullscreen: true, ratio: Ratio::R4x3, size: (1024, 768), vsync: true, ray_tracing: false },
@@ -12935,6 +13445,7 @@ mod tests {
             checkpoint_info: 0,
             road_map: 1,
             checkpoint_delay: 7,
+            perf_key: PerfKey::Toggle,
             detail_mode: 1,
             mode_dissolve: true,
             track_detail: 0,
@@ -13037,6 +13548,60 @@ mod tests {
         assert_eq!(b.to_text(&IDS, &TRACK_IDS), a.to_text(&IDS, &TRACK_IDS));
     }
 
+    /// #770 phase 5: `RemasterCarWater Simple|Full` is saved and read; an older file (no key) keeps Full.
+    #[test]
+    fn car_water_setting_round_trips_and_defaults_to_full() {
+        let mut a = settings();
+        a.view.remaster.car_water = false;
+        let text = a.to_text(&IDS, &TRACK_IDS);
+        assert!(text.lines().any(|l| l == "RemasterCarWater Simple"), "{text}");
+        let mut b = Settings::default();
+        assert!(b.view.remaster.car_water, "Full is the default");
+        b.apply(&text, &IDS, &TRACK_IDS, 30);
+        assert!(!b.view.remaster.car_water);
+        let old: String = text.lines().filter(|l| !l.starts_with("RemasterCarWater")).map(|l| format!("{l}\n")).collect();
+        let mut c = Settings::default();
+        c.apply(&old, &IDS, &TRACK_IDS, 30);
+        assert!(c.view.remaster.car_water);
+    }
+
+    /// #774 phase 4: `RemasterRain Simple|Full` is saved and read; an older file (no key) keeps Full.
+    #[test]
+    fn rain_setting_round_trips_and_defaults_to_full() {
+        let mut a = settings();
+        a.view.remaster.rain_full = false;
+        let text = a.to_text(&IDS, &TRACK_IDS);
+        assert!(text.lines().any(|l| l == "RemasterRain Simple"), "{text}");
+        let mut b = Settings::default();
+        assert!(b.view.remaster.rain_full, "Full is the default");
+        b.apply(&text, &IDS, &TRACK_IDS, 30);
+        assert!(!b.view.remaster.rain_full);
+        let old: String = text.lines().filter(|l| !l.starts_with("RemasterRain ")).map(|l| format!("{l}\n")).collect();
+        let mut c = Settings::default();
+        c.apply(&old, &IDS, &TRACK_IDS, 30);
+        assert!(c.view.remaster.rain_full);
+    }
+
+    /// #790: `FrameLimit screen` is saved and read, the default follows the screen, and a number in an old file is kept.
+    #[test]
+    fn frame_limit_screen_round_trips_and_old_numbers_are_kept() {
+        let mut a = settings();
+        assert_eq!(Settings::default().fps_limit, FRAME_SCREEN, "Screen is the default");
+        a.fps_limit = FRAME_SCREEN;
+        let text = a.to_text(&IDS, &TRACK_IDS);
+        assert!(text.lines().any(|l| l == "FrameLimit screen"), "{text}");
+        let mut b = Settings { fps_limit: 60, ..Settings::default() };
+        b.apply(&text, &IDS, &TRACK_IDS, 30);
+        assert_eq!(b.fps_limit, FRAME_SCREEN);
+        let old: String = text.lines().map(|l| if l.starts_with("FrameLimit ") { "FrameLimit 60\n".to_string() } else { format!("{l}\n") }).collect();
+        let mut c = Settings::default();
+        c.apply(&old, &IDS, &TRACK_IDS, 30);
+        assert_eq!(c.fps_limit, 60);
+        let mut d = Settings::default();
+        d.apply("FrameLimit 0\n", &IDS, &TRACK_IDS, 30);
+        assert_eq!(d.fps_limit, 0, "Unlimited is still 0");
+    }
+
     /// #577: `AiStyle classic|rivals` is saved and read; a file without the key (every older one) or with a word we do not
     /// know leaves the style as it was, Classic by default.
     #[test]
@@ -13127,6 +13692,29 @@ mod tests {
     }
 
     /// "Splits on screen" goes to `DELAY_MAX` seconds in the file; a larger value is cut to it.
+    #[test]
+    fn fps_counter_key() {
+        let mut p = PerfShow::default();
+        // Hold: only while down; Toggle: each fresh press, not the key held on
+        p.update(true, false, true);
+        assert!(p.shown(PerfKey::Hold) && p.shown(PerfKey::Toggle));
+        p.update(true, false, true);
+        p.update(false, false, true);
+        assert!(!p.shown(PerfKey::Hold) && p.shown(PerfKey::Toggle));
+        p.update(true, false, true);
+        assert!(!p.shown(PerfKey::Toggle));
+        // typing or binding, and a press outside a race, toggle nothing, also once the block is gone
+        p.update(false, false, true);
+        p.update(true, true, true);
+        assert!(!p.shown(PerfKey::Hold));
+        p.update(true, false, true);
+        p.update(false, false, true);
+        p.update(true, false, false);
+        assert!(!p.shown(PerfKey::Toggle));
+        assert_eq!(PerfKey::parse("toggle"), Some(PerfKey::Toggle));
+        assert_eq!(PerfKey::parse("on"), None);
+    }
+
     #[test]
     fn checkpoint_delay_range() {
         let mut a = settings();
@@ -13232,7 +13820,7 @@ mod tests {
         a.hud.layout.elems[HudElem::Stack as usize] = ElemLayout { anchor: Anchor::BottomRight, off: (-40, -120), scale: 80 };
         a.hud.layout.custom = true;
         let text = a.to_text(&IDS, &TRACK_IDS);
-        assert_eq!(text.matches("HudPlace ").count(), 11);
+        assert_eq!(text.matches("HudPlace ").count(), 12);
         let mut b = Settings::default();
         b.apply(&text, &IDS, &TRACK_IDS, 30);
         assert_eq!(b.hud.layout, a.hud.layout);
@@ -13247,6 +13835,23 @@ mod tests {
         c.apply(&old, &IDS, &TRACK_IDS, 30);
         assert_eq!(c.hud.layout, crate::hud_layout::HudLayout::stock());
         assert!(!c.hud.layout.custom && c.hud.splits);
+    }
+
+    /// The FPS counter's settings (#545) round-trip; an old file keeps the Modern card with everything on.
+    #[test]
+    fn perf_piece_settings_round_trip() {
+        use crate::hud_layout::PerfStyle;
+        let mut a = settings();
+        (a.hud.perf_style, a.hud.perf_controls, a.hud.perf_scope, a.hud.perf_back) = (PerfStyle::Original, false, false, false);
+        let text = a.to_text(&IDS, &TRACK_IDS);
+        let read = |t: &str| {
+            let mut b = Settings::default();
+            b.apply(t, &IDS, &TRACK_IDS, 30);
+            (b.hud.perf_style, b.hud.perf_controls, b.hud.perf_scope, b.hud.perf_back)
+        };
+        assert_eq!(read(&text), (PerfStyle::Original, false, false, false));
+        let old: String = text.lines().filter(|l| !l.starts_with("Perf")).collect::<Vec<_>>().join("\n");
+        assert_eq!(read(&old), (PerfStyle::Modern, true, true, true));
     }
 
     /// "Live gaps" (#302) round-trips through the file; an old file without the key has it off.
@@ -13384,6 +13989,22 @@ mod tests {
         assert_eq!(GfxRow::CloudQuality.why(&s), Some("Needs Sky image: Dynamic."));
     }
 
+    /// #839 phase 3: the Sun beams row is saved and read back (RemasterSunBeams), and dims with its reason when Shadows is not Real
+    #[test]
+    fn sun_beams_row_saved_and_dimmed() {
+        let mut s = Settings::default();
+        s.view.mode = RenderMode::Remaster;
+        s.view.remaster.sun_beams = 130;
+        let mut b = Settings::default();
+        b.apply(&s.to_text(&IDS, &TRACK_IDS), &IDS, &TRACK_IDS, 30);
+        assert_eq!(b.view.remaster.sun_beams, 130);
+        s.view.shadows = true;
+        s.view.remaster.car_shadows = true;
+        assert_eq!(GfxRow::SunBeams.why(&s), None);
+        s.view.remaster.car_shadows = false;
+        assert_eq!(GfxRow::SunBeams.why(&s), Some("Needs Shadows: Real."));
+    }
+
     #[test]
     fn flat_shading_and_perspective_keys() {
         let mut s = Settings::default();
@@ -13511,23 +14132,24 @@ mod tests {
         s.view.mode = RenderMode::Remaster;
         view_settings::rt_fresh(&mut s.view.remaster);
         let names = |s: &Settings| modern_sections(Screen::PauseGfx, 2, &s.view).into_iter().map(|(n, r)| (n, r.len())).collect::<Vec<_>>();
-        assert_eq!(names(&s), [("Lighting", 1), ("Shadows", 4), ("Reflections", 2), ("Ambient occlusion", 2), ("Standard lighting", 6)]);
+        assert_eq!(names(&s), [("Lighting", 1), ("Shadows", 4), ("Reflections", 4), ("Ambient occlusion", 2), ("Lights", 1), ("Standard lighting", 6)]);
         assert!(!gfx_page_rows(Screen::PauseGfx, 3, &s.view).contains(&RtReflections), "Reflections left the Cars page");
         let detail = gfx_rows(DETAIL_PAGE, &s);
         let at = detail.iter().position(|&r| r == RtMaster).unwrap();
-        assert!(detail[at..at + 9] == [RtMaster, RtShadows, RtLampShadows, RtFogBeams, RtSoftness, RtReflections, RtReflDistance, RtAo, RtAoReach]);
+        assert!(detail[at..at + 11] == [RtMaster, RtShadows, RtLampShadows, RtFogBeams, RtSoftness, RtReflections, RtReflDistance, RtGlare, RtCarGlare, RtAo, RtAoReach]);
         // off: the master and the usual rows only; the effects keep their values
         s.view.remaster.rt = false;
         assert_eq!(names(&s), [("Lighting", 7)]);
         assert!(!gfx_rows(DETAIL_PAGE, &s).contains(&RtShadows) && !gfx_rows(DETAIL_PAGE, &s).contains(&RtSoftness));
         let r = s.view.remaster;
-        assert!(r.rt_sun_shadows && r.rt_lamp_shadows && r.rt_fog_beams && r.rt_reflections && r.rt_ao);
+        assert!(r.rt_sun_shadows && r.rt_lamp_shadows && r.rt_fog_beams && r.rt_reflections && r.rt_ao && r.rt_glare && r.rt_car_glare && r.rt_emissive);
         // the master's note, and the saved text
         assert_eq!(RtMaster.note(&s).as_deref(), Some("YOUR EFFECT SETTINGS ARE KEPT"));
         s.view.remaster.rt = true;
         s.view.remaster.rt_ao = false;
-        assert_eq!(RtMaster.note(&s).as_deref(), Some("4 OF 5 EFFECTS ON"));
+        assert_eq!(RtMaster.note(&s).as_deref(), Some("7 OF 8 EFFECTS ON"));
         (s.view.remaster.rt_fog_beams, s.view.remaster.rt_softness, s.view.remaster.rt_refl_distance, s.view.remaster.rt_ao_reach) = (false, 0, 650, 220);
+        (s.view.remaster.rt_glare, s.view.remaster.rt_car_glare) = (false, true);
         let text = s.to_text(&IDS, &TRACK_IDS);
         let mut back = Settings::default();
         back.apply(&text, &IDS, &TRACK_IDS, 30);
@@ -13535,6 +14157,9 @@ mod tests {
         let r = back.view.remaster;
         assert_eq!((r.rt, r.rt_reflections, r.rt_sun_shadows, r.rt_lamp_shadows, r.rt_fog_beams, r.rt_ao), (true, true, true, true, false, false));
         assert_eq!((r.rt_softness, r.rt_refl_distance, r.rt_ao_reach), (0, 650, 220));
+        assert!(!r.rt_glare, "#798: the saved glare, not the reflections'");
+        assert!(r.rt_car_glare, "#800: the saved car glare, not the glass glare's");
+        assert!(r.rt_emissive, "#842: the saved sign and window light");
         // a file with the master off and effects on keeps both: the master never writes the effects
         s.view.remaster.rt = false;
         let text = s.to_text(&IDS, &TRACK_IDS);
@@ -13554,9 +14179,14 @@ mod tests {
         s.view.remaster.fog_style = FogStyle::Enhanced;
         assert_eq!(RtFogBeams.why(&s), Some("Needs Fog: Volumetric, on the World page."));
         assert_eq!(RtSoftness.why(&s), Some("Needs Post AA: TAA, on the Display page."));
-        for (k, row) in [RtShadows, RtLampShadows, RtReflDistance, RtAo, RtAoReach].into_iter().enumerate() {
+        for (k, row) in [RtShadows, RtLampShadows, RtReflDistance, RtAo, RtAoReach, RtGlare, RtCarGlare, RtEmissive].into_iter().enumerate() {
             assert_eq!(row.why(&s), None, "row {k}");
         }
+        s.view.remaster.glass = motorview::render::GlassLevel::Off;
+        assert_eq!(RtGlare.why(&s), Some("Needs Glass reflections."));
+        assert_eq!(RtCarGlare.why(&s), None, "#800: car glare without the Glass level");
+        assert_eq!(RtEmissive.why(&s), None, "#842: sign and window light needs nothing but the master");
+        s.view.remaster.glass = motorview::render::GlassLevel::Ssr;
         s.view.remaster.rt_lamp_shadows = false;
         assert_eq!(RtFogBeams.why(&s), Some("Needs Lamp shadows: On."));
         s.view.remaster.rt_sun_shadows = false;

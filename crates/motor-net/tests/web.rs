@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 use motor_net::client::{Client, Identity};
 use motor_net::config::{LogLevel, Settings};
 use motor_net::proto::ClientMsg;
-use motor_net::server::{spawn, ServerConfig, ServerHandle};
+use motor_net::records::Board;
+use motor_net::server::{spawn, Admin, LiveConfig, ServerConfig, ServerHandle};
 use motor_net::transport::LinkOptions;
 use motor_net::users::{Account, Cost, Hasher, Role, Users};
 use motor_net::web::{SettingsFile, WebConfig};
@@ -31,7 +32,7 @@ fn server_with(token: &str, record_dir: Option<PathBuf>) -> (ServerHandle, Socke
 fn server_named(token: &str, record_dir: Option<PathBuf>, hosts: &[&str]) -> (ServerHandle, SocketAddr) {
     let cfg = ServerConfig { name: "Web <test> server".into(), motd: "hi & welcome".into(), seed: Some(7), record_dir: record_dir.clone(), ..ServerConfig::default() };
     let mut server = spawn("127.0.0.1:0".parse().unwrap(), cfg, |_| {}).unwrap();
-    let web = server.serve_web(WebConfig { bind: "127.0.0.1:0".parse().unwrap(), token: token.into(), log: LogLevel::Verbose, record_dir, users: None, cost: Cost::TEST, proxy: None, hosts: hosts.iter().map(|h| h.to_string()).collect(), settings: None }, |_| {}).unwrap();
+    let web = server.serve_web(WebConfig { bind: "127.0.0.1:0".parse().unwrap(), token: token.into(), log: LogLevel::Verbose, record_dir, users: None, cost: Cost::TEST, proxy: None, hosts: hosts.iter().map(|h| h.to_string()).collect(), dev: false, settings: None }, |_| {}).unwrap();
     (server, web)
 }
 
@@ -117,6 +118,88 @@ fn the_public_status_shows_rooms_and_players_without_addresses() {
     assert!(page.status == 200 && page.head.contains("text/html") && page.body.contains("app.js"));
     assert_eq!(request(web, "GET", "/app.js", None, "").status, 200);
     assert_eq!(request(web, "GET", "/style.css", None, "").status, 200);
+    // the tab icon: the production one here, linked from the page
+    assert!(page.body.contains(r#"rel="icon" href="favicon.ico""#) && page.body.contains(r#"rel="apple-touch-icon" href="icon.png""#));
+    let (status, head, ico) = raw_bytes(web, b"GET /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    assert!(status == 200 && head.contains("Content-Type: image/x-icon") && ico.starts_with(&[0, 0, 1, 0]), "{head}");
+    let (status, head, png) = raw_bytes(web, b"GET /icon.png HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    assert!(status == 200 && head.contains("Content-Type: image/png") && png.starts_with(b"\x89PNG"), "{head}");
+    assert_eq!(request(web, "POST", "/favicon.ico", None, "").status, 405);
+}
+
+/// The `ETag` of an answer.
+fn etag(a: &Answer) -> &str {
+    a.head.lines().find_map(|l| l.strip_prefix("ETag: ")).unwrap_or_else(|| panic!("no ETag: {}", a.head))
+}
+
+fn get_if(web: SocketAddr, path: &str, tag: &str) -> Answer {
+    raw(web, format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nIf-None-Match: {tag}\r\n\r\n").as_bytes())
+}
+
+/// #816: the leaderboard over the web: public, cached with an `ETag`, cut at `RecordsTop`, struck names gone.
+#[test]
+fn the_leaderboard_is_public_and_cached() {
+    let (board, bad) = Board::parse(
+        "2026-11-18T10:00:00Z room 8 13 3 110000 35000 dry n:<script> <script>\n2026-11-18T10:00:00Z room 8 1 3 112000 36000 dry n:bob Bob\n2026-11-19T08:00:00Z weekly 2 4 0 0 58860 wet n:cyn Cyn",
+    );
+    assert_eq!(bad, 0);
+    let cfg = ServerConfig { seed: Some(7), records: true, records_board: board, ..ServerConfig::default() };
+    let mut live = cfg.clone();
+    live.records_board = Board::default();
+    let mut server = spawn("127.0.0.1:0".parse().unwrap(), cfg, |_| {}).unwrap();
+    let web = server.serve_web(WebConfig { bind: "127.0.0.1:0".parse().unwrap(), token: TOKEN.into(), log: LogLevel::Quiet, record_dir: None, users: None, cost: Cost::TEST, proxy: None, hosts: Vec::new(), dev: false, settings: None }, |_| {}).unwrap();
+    let a = request(web, "GET", "/api/records/meta", None, "");
+    assert_eq!(a.status, 200, "{}", a.body);
+    assert!(a.head.contains("Content-Type: application/json") && a.head.contains("Cache-Control: public, max-age=60") && !a.head.contains("no-store") && !a.head.contains("Access-Control"), "{}", a.head);
+    assert!(a.body.starts_with(r#"{"api":1,"updated":"#) && a.body.contains(r#""top":10,"tracks":[{"track":1,"name":"RedRock"},"#) && a.body.ends_with(r#""laps":[3]}"#), "{}", a.body);
+    // best laps of one track, a name that is markup escaped
+    let (lt, gt) = ("\\u003c", "\\u003e");
+    let lap = request(web, "GET", "/api/records?kind=lap&track=8", None, "");
+    assert_eq!(lap.status, 200, "{}", lap.body);
+    assert!(!lap.body.contains('<'), "{}", lap.body);
+    assert!(lap.body.contains(&format!(r#""tables":[{{"track":8,"rows":[{{"rank":1,"name":"{lt}script{gt}","car":13,"ms":35000,"laps":3,"wet":false,"source":"room","at":"#)) && lap.body.contains(r#"{"rank":2,"name":"Bob","car":1,"ms":36000,"#), "{}", lap.body);
+    // every track without one; race times of a lap count; a car list as PHP writes it
+    let race = request(web, "GET", "/api/records?kind=race&laps=3&car=1%2C4", None, "");
+    assert_eq!(race.status, 200, "{}", race.body);
+    assert_eq!(race.body.matches(r#"{"track":"#).count(), 8, "{}", race.body);
+    assert!(race.body.contains(r#"{"track":8,"rows":[{"rank":1,"name":"Bob","car":1,"ms":112000,"laps":3,"#) && race.body.contains(r#"{"track":2,"rows":[]}"#), "a weekly lap is no race: {}", race.body);
+    let weekly = request(web, "GET", "/api/records?track=2", None, "");
+    assert!(weekly.body.contains(r#""name":"Cyn","car":4,"ms":58860,"laps":0,"wet":true,"source":"weekly""#), "{}", weekly.body);
+    // mistakes
+    for bad in ["/api/records?laps=x", "/api/records?kind=race", "/api/records?track=9", "/api/records?nope=1"] {
+        let a = request(web, "GET", bad, None, "");
+        assert!(a.status == 400 && a.body.starts_with(r#"{"ok":false,"text":"#) && a.head.contains("Cache-Control: no-store") && !a.head.contains("ETag"), "{bad}: {} {}", a.head, a.body);
+    }
+    assert_eq!(request(web, "POST", "/api/records", None, "").status, 405);
+    assert_eq!(request(web, "POST", "/api/records/meta", None, "").status, 405);
+    assert_eq!(request(web, "GET", "/api/records/other", None, "").status, 404);
+    // the same again: nothing to send
+    let tag = etag(&lap).to_owned();
+    for given in [tag.clone(), format!("W/{tag}"), format!("\"old\", {tag}")] {
+        let a = get_if(web, "/api/records?kind=lap&track=8", &given);
+        assert!(a.status == 304 && a.body.is_empty() && etag(&a) == tag && a.head.contains("Cache-Control: public, max-age=60"), "{given}: {} {}", a.head, a.body);
+    }
+    assert_eq!(get_if(web, "/api/records?kind=lap&track=8", "\"old\"").status, 200);
+    // `RecordsTop` is live: shorter tables, another tag
+    live.records_top = 1;
+    server.admin(Admin::Configure(Box::new(LiveConfig::of(&live)))).unwrap();
+    wait_for(&server, |s| s.records_top == 1);
+    let a = get_if(web, "/api/records?kind=lap&track=8&top=50", &tag);
+    assert_eq!(a.status, 200, "{}", a.body);
+    assert!(a.body.matches(r#""rank":"#).count() == 1 && etag(&a) != tag, "{}", a.body);
+    // a struck player is gone, and the tag with it
+    let tag = etag(&a).to_owned();
+    server.admin(Admin::RecordsStrike("<script>".into())).unwrap();
+    let a = get_if(web, "/api/records?kind=lap&track=8&top=50", &tag);
+    assert!(a.status == 200 && a.body.contains(r#""rank":1,"name":"Bob""#), "{} {}", a.status, a.body);
+}
+
+#[test]
+fn without_records_there_is_no_leaderboard() {
+    let (_server, web) = server(TOKEN);
+    for (method, path) in [("GET", "/api/records"), ("GET", "/api/records/meta"), ("GET", "/api/records?laps=x"), ("POST", "/api/records")] {
+        assert_eq!(request(web, method, path, None, "").status, 404, "{method} {path}");
+    }
 }
 
 #[test]
@@ -299,7 +382,7 @@ fn site_full(test: &str, token: &str, accounts: Vec<Account>, cost: Cost, proxy:
     let cfg = ServerConfig { name: "Accounts".into(), seed: Some(7), ..ServerConfig::default() };
     let mut server = spawn("127.0.0.1:0".parse().unwrap(), cfg, |_| {}).unwrap();
     let proxy = proxy.then(|| "127.0.0.1".parse().unwrap());
-    let web = server.serve_web(WebConfig { bind: "127.0.0.1:0".parse().unwrap(), token: token.into(), log: LogLevel::Verbose, record_dir: None, users: Some(users.clone()), cost, proxy, hosts: Vec::new(), settings }, |_| {}).unwrap();
+    let web = server.serve_web(WebConfig { bind: "127.0.0.1:0".parse().unwrap(), token: token.into(), log: LogLevel::Verbose, record_dir: None, users: Some(users.clone()), cost, proxy, hosts: Vec::new(), dev: false, settings }, |_| {}).unwrap();
     Site { server, web, users, _dir: dir }
 }
 
@@ -430,7 +513,7 @@ fn every_role_may_do_what_the_table_says() {
             assert_eq!(a.body.contains("web: "), sees, "{who}: {}", a.body);
         }
         // a command that passes its role does its work, or says why it cannot (400); one that does not is 403
-        for (line, may, done) in [("kick 9999", moderates, 400), ("close 9999", moderates, 400), ("ban 192.0.2.7", moderates, 200), ("unban 192.0.2.7", moderates, 200), ("say hello all", moderates, 200), ("motd", motd, 200)] {
+        for (line, may, done) in [("kick 9999", moderates, 400), ("close 9999", moderates, 400), ("ban 192.0.2.7", moderates, 200), ("unban 192.0.2.7", moderates, 200), ("say hello all", moderates, 200), ("motd", motd, 200), ("status", moderates, 200), ("help", moderates, 200)] {
             let a = call(s.web, from, "POST", "/api/admin", auth, line);
             let want = if !signed { 401 } else if may { done } else { 403 };
             assert_eq!(a.status, want, "{who}: {line}: {}", a.body);
@@ -463,6 +546,37 @@ fn every_role_may_do_what_the_table_says() {
     ] {
         assert!(log.contains(line), "{line} in {log}");
     }
+}
+
+/// #817: the web console's `status` prints what the program's console prints, `help` what the caller may type.
+#[test]
+fn the_console_words_status_and_help_answer_by_role() {
+    let s = site("words", TOKEN, vec![account("vera", Role::Viewer, "vera's password"), account("mona", Role::Moderator, "mona's password"), account("adam", Role::Admin, "adam's password")]);
+    let _p = player(&s.server, "Ann", "night run");
+    let [vera, mona, adam] = [("vera", "10.4.0.1"), ("mona", "10.4.0.2"), ("adam", "10.4.0.3")].map(|(name, from)| (from, sign_in(s.web, from, name, &format!("{name}'s password"))));
+    let post = |who: &(&str, String), line: &str| call(s.web, who.0, "POST", "/api/admin", Some(&who.1), line);
+    // a viewer may not: the status holds addresses
+    for line in ["status", "help"] {
+        let a = post(&vera, line);
+        assert!(a.status == 403 && a.body.contains("the role viewer may not do that"), "{line}: {} {}", a.status, a.body);
+    }
+    // a moderator gets the console's text: the header, the player with the address, the traffic
+    let a = post(&mona, "status");
+    assert_eq!(a.status, 200, "{}", a.body);
+    assert!(a.body.starts_with(r#"{"ok":true,"text":""#) && a.body.contains("1 players, 1 sessions") && a.body.contains(r#"\"night run\""#), "{}", a.body);
+    assert!(a.body.contains("Ann") && a.body.contains("127.0.0.1:") && a.body.contains(r#"\n  in "#), "{}", a.body);
+    // help lists what the role may send: records strike for a moderator, daily pin and motd only above
+    let m = post(&mona, "help").body;
+    assert!(m.contains("records strike NAME") && m.contains("kick ID") && !m.contains("daily pin ID") && !m.contains("motd"), "{m}");
+    let ad = post(&adam, "help").body;
+    let owner = call(s.web, "10.4.0.4", "POST", "/api/admin", Some(&bearer(TOKEN)), "?").body;
+    for h in [&ad, &owner] {
+        assert!(h.contains("daily pin ID") && h.contains("daily release NAME") && h.contains("motd [TEXT]") && h.contains("records strike NAME"), "{h}");
+    }
+    // quit stays on the program's own console, and nothing was stopped
+    let a = post(&adam, "quit");
+    assert_eq!((a.status, a.body.as_str()), (400, r#"{"ok":false,"text":"quit works only on the server's own console"}"#));
+    assert!(s.server.snapshot().player_named("Ann").is_some());
 }
 
 #[test]
@@ -1291,7 +1405,7 @@ fn the_owner_changes_the_settings_file_and_the_running_server() {
     assert!(a.body.contains(r#"{"name":"WebToken","group":"The web interface","#) && a.body.contains(r#""value":"set","edit":"read-only""#), "{}", a.body);
     assert!(a.body.contains(r#""name":"MaxSessions","#) && a.body.contains(r#""value":"9","edit":"live","choices":[],"flag":true}"#), "{}", a.body);
     assert!(a.body.contains(r#""choices":["quiet","normal","verbose"]"#) && a.body.contains(r#""exists":true"#), "{}", a.body);
-    assert_eq!(a.body.matches(r#"{"name":"#).count(), 43, "{}", a.body);
+    assert_eq!(a.body.matches(r#"{"name":"#).count(), 50, "{}", a.body);
     // mistakes: a read-only key, a bad value, an unknown key; the file stays as it was
     for (body, key) in [("WebPort 1", "WebPort"), ("SeatTimeout 3\nName Fine", "SeatTimeout"), ("Nope 1", ""), ("Name a\nname b", "Name")] {
         let a = call(s.web, "10.6.0.3", "POST", "/api/settings", Some(&owner), body);

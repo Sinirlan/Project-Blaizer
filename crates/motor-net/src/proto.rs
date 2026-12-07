@@ -21,8 +21,9 @@ use crate::wire::{Bad, Reader, Res, Writer};
 /// `RoomPlayer::tier`; the best-lap ghosts (#578 phase 4): `DailyGhosts`, `States` up to `STATES_MAX` (slots `LEADER_SLOT`,
 /// `MY_BEST_SLOT`). 9: the session's extra cars (#705): `CreateSession::extra_cars`, `SetExtraCars`, `Room::extra_cars`,
 /// `Reason::CarNotAllowed`. 10: the weather (#638, `weather`): `CreateSession::weather`, `SetWeather`, `Room::weather`,
-/// `StartLoading::weather`, `Resync::weather`, and the weekly challenge's `DailyCard::weather`.
-pub const PROTO: u8 = 10;
+/// `StartLoading::weather`, `Resync::weather`, and the weekly challenge's `DailyCard::weather`. 11: shader compiles at the
+/// loading barrier (#788): `Compiling`, `RoomPlayer::COMPILING`. 12: the cars a room can drive (#787): `Room::cars`. 13: the player's profile for the race report (#835): `ClientMsg::Profile`.
+pub const PROTO: u8 = 13;
 /// The server's default UDP port (the port of the original's patch 1.3 UDP play; design choice, not compatible).
 pub const DEFAULT_PORT: u16 = 16000;
 
@@ -31,6 +32,8 @@ pub const MAX_PLAYERS: usize = 8;
 pub const NAME_CHARS: usize = 15;
 /// A horn's `Name` in Sounds/CarHorns/*.chf ("Name in menu <15 chars"), ASCII only (`horn_name`): 8 of them fit in a `Room`.
 pub const HORN_CHARS: usize = 15;
+/// The game's team tag (`TEAM_MAX` in front.rs).
+pub const TEAM_CHARS: usize = 4;
 
 /// A horn's name as it goes on the wire: its ASCII characters, at most `HORN_CHARS`. The game compares the
 /// names of its own horns through this too.
@@ -55,6 +58,9 @@ pub const TRACK_MAX: u8 = 8;
 pub const CAR_MAX: u8 = 14;
 /// The 1998 install's cars; 11..=`CAR_MAX` are the patch 3.0 cars a session can switch off (#705).
 pub const BASE_CAR_MAX: u8 = 10;
+
+/// `Room::cars` with every car `1..=CAR_MAX`.
+pub const ALL_CARS: u16 = (1 << CAR_MAX) - 1;
 
 /// Car `n` is one of the patch 3.0 cars (11-14), the ones a session's `extra_cars` switch covers.
 pub fn is_extra_car(n: u8) -> bool {
@@ -401,12 +407,19 @@ pub struct RoomPlayer {
     /// on the grid of the running race (a player who joined during it waits)
     pub racing: bool,
     pub ping: u16,
-    /// `AWAY`, `DATA`, `TUNE`, `LOADED`
+    /// `AWAY`, `DATA`, `TUNE`, `LOADED`, `COMPILING`
     pub flags: u8,
     /// the horn the player picked (its `Name`; empty = none said), played when the car honks (#560)
     pub horn: String,
     /// the player's reputation tier in the weekly challenge (#578, below `TIERS`; 0 = Rookie, also without a key)
     pub tier: u8,
+}
+
+impl Room {
+    /// Car `n` may be picked here (#787): the session allows it and every game in the room has it.
+    pub fn can_pick(&self, n: u8) -> bool {
+        (1..=CAR_MAX).contains(&n) && self.cars >> (n - 1) & 1 == 1
+    }
 }
 
 impl RoomPlayer {
@@ -418,6 +431,8 @@ impl RoomPlayer {
     pub const TUNE: u8 = 4;
     /// the player's game has loaded the race and waits at the loading barrier (protocol 4, #552)
     pub const LOADED: u8 = 8;
+    /// the player's game builds its shaders at the loading barrier and may not be heard from meanwhile (protocol 11, #788)
+    pub const COMPILING: u8 = 16;
 
     pub fn away(&self) -> bool {
         self.flags & RoomPlayer::AWAY != 0
@@ -425,6 +440,10 @@ impl RoomPlayer {
 
     pub fn loaded(&self) -> bool {
         self.flags & RoomPlayer::LOADED != 0
+    }
+
+    pub fn compiling(&self) -> bool {
+        self.flags & RoomPlayer::COMPILING != 0
     }
 }
 
@@ -444,6 +463,9 @@ pub struct Room {
     pub strict: bool,
     /// the patch 3.0 cars (11-14) may be picked (protocol 9, #705)
     pub extra_cars: bool,
+    /// the cars that may be picked here (protocol 12, #787): bit `n - 1` = car `n`, set while the session allows it and
+    /// every game in the room has it; the games hide the others
+    pub cars: u16,
     /// the races' weather (protocol 10, #638): a Random room's is rolled at each loading (`StartLoading::weather`)
     pub weather: WeatherPick,
     /// in the order they joined
@@ -832,6 +854,66 @@ pub struct RunResult {
     pub attempts: Vec<Attempt>,
 }
 
+/// What the player drives with (#835, `Profile`): the report's `controller`. The game has no wheel device of its own; a
+/// layout that binds a steering wheel counts as one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Controller {
+    Keyboard = 1,
+    Pad = 2,
+    Wheel = 3,
+}
+
+impl Controller {
+    pub fn from_u8(v: u8) -> Res<Controller> {
+        match v {
+            1 => Ok(Controller::Keyboard),
+            2 => Ok(Controller::Pad),
+            3 => Ok(Controller::Wheel),
+            _ => Err(Bad),
+        }
+    }
+
+    /// The word in the race report (the site's own, found by probing its sandbox 2026-12-06): `keyboard`, `gamepad`, `wheel`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Controller::Keyboard => "keyboard",
+            Controller::Pad => "gamepad",
+            Controller::Wheel => "wheel",
+        }
+    }
+}
+
+/// The player as the race report shows them (protocol 13, #835): sent after `Hello` and again when it changes (before
+/// ready, and before `Finished` for the controller). The server only passes it on to the report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Profile {
+    /// the team tag, at most `TEAM_CHARS`, may be empty
+    pub team: String,
+    /// manual gearbox
+    pub manual: bool,
+    pub controller: Controller,
+    /// the car's three paints as raced (the player's own with CustomCarColours, else the car file's)
+    pub paint: [[u8; 3]; 3],
+}
+
+impl Profile {
+    /// `manual` or `automatic`, as in the report.
+    pub fn gearbox(&self) -> &'static str {
+        if self.manual { "manual" } else { "automatic" }
+    }
+
+    fn write(&self, w: &mut Writer) {
+        w.str(&self.team, TEAM_CHARS).bool(self.manual).u8(self.controller as u8);
+        for c in &self.paint {
+            w.bytes(c);
+        }
+    }
+
+    fn read(r: &mut Reader) -> Res<Profile> {
+        Ok(Profile { team: r.str(TEAM_CHARS)?, manual: r.bool()?, controller: Controller::from_u8(r.u8()?)?, paint: [r.array()?, r.array()?, r.array()?] })
+    }
+}
+
 /// Game to server.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClientMsg {
@@ -853,6 +935,9 @@ pub enum ClientMsg {
     Chat(String),
     /// the race is loaded (the loading barrier)
     Loaded,
+    /// protocol 11 (#788): the game is about to build its shaders at the loading barrier, which can hold it (and its
+    /// connection) for tens of seconds; until its `Loaded` the server waits up to its load timeout for it
+    Compiling,
     /// lap `lap` completed at race time `ms`
     Lap { lap: u8, ms: u32 },
     Finished { ms: u32 },
@@ -886,6 +971,8 @@ pub enum ClientMsg {
     SetExtraCars(bool),
     /// owner only, in the lobby (protocol 10, #638): the races' weather; everybody un-readies
     SetWeather(WeatherPick),
+    /// protocol 13 (#835): the team, gearbox, controller and paint for the race report; any phase
+    Profile(Profile),
 }
 
 /// Server to game.
@@ -1044,6 +1131,13 @@ impl ClientMsg {
             ClientMsg::SetWeather(pick) => {
                 w.u8(25).u8(*pick as u8);
             }
+            ClientMsg::Compiling => {
+                w.u8(26);
+            }
+            ClientMsg::Profile(p) => {
+                w.u8(27);
+                p.write(&mut w);
+            }
         }
         w.buf
     }
@@ -1080,6 +1174,8 @@ impl ClientMsg {
             23 => ClientMsg::DailyTable { kind: TableKind::from_u8(r.u8()?)?, page: r.u16()? },
             24 => ClientMsg::SetExtraCars(r.bool()?),
             25 => ClientMsg::SetWeather(WeatherPick::from_u8(r.u8()?)?),
+            26 => ClientMsg::Compiling,
+            27 => ClientMsg::Profile(Profile::read(&mut r)?),
             _ => return Err(Bad),
         };
         r.end()?;
@@ -1111,7 +1207,7 @@ impl ServerMsg {
             ServerMsg::Room(room) => {
                 let n = room.players.len().min(MAX_PLAYERS);
                 w.u8(4).u16(room.id).str(&room.name, SESSION_NAME_CHARS).u8(room.track).u8(room.laps).u8(room.min_players).u16(room.owner);
-                w.u8(room.phase as u8).u64(room.start_at.unwrap_or(NO_START)).bool(room.strict).bool(room.extra_cars).u8(room.weather as u8).u8(n as u8);
+                w.u8(room.phase as u8).u64(room.start_at.unwrap_or(NO_START)).bool(room.strict).bool(room.extra_cars).u16(room.cars).u8(room.weather as u8).u8(n as u8);
                 for p in &room.players[..n] {
                     w.u16(p.id).str(&p.name, NAME_CHARS).u8(p.car).bytes(&p.colour).bool(p.ready).bool(p.racing).u16(p.ping).u8(p.flags).str(&horn_name(&p.horn), HORN_CHARS).u8(p.tier);
                 }
@@ -1247,6 +1343,7 @@ impl ServerMsg {
                 let start = r.u64()?;
                 let strict = r.bool()?;
                 let extra_cars = r.bool()?;
+                let cars = r.u16()?;
                 let weather = WeatherPick::from_u8(r.u8()?)?;
                 let n = count(&mut r, MAX_PLAYERS)?;
                 let mut players = Vec::with_capacity(n);
@@ -1255,7 +1352,7 @@ impl ServerMsg {
                 }
                 let on = r.bool()?;
                 let record = r.str(RECORD_NAME_CHARS)?;
-                ServerMsg::Room(Room { id, name, track, laps, min_players, owner, phase, start_at: (start != NO_START).then_some(start), strict, extra_cars, weather, players, record: on.then_some(record) })
+                ServerMsg::Room(Room { id, name, track, laps, min_players, owner, phase, start_at: (start != NO_START).then_some(start), strict, extra_cars, cars, weather, players, record: on.then_some(record) })
             }
             5 => ServerMsg::Left(reason(&mut r)?),
             6 => {
@@ -1412,6 +1509,9 @@ mod tests {
             ClientMsg::SetLaps(10),
             ClientMsg::Chat("gg".into()),
             ClientMsg::Loaded,
+            ClientMsg::Compiling,
+            ClientMsg::Profile(Profile { team: "𝕎".repeat(TEAM_CHARS), manual: true, controller: Controller::Wheel, paint: [[1, 2, 3], [255, 0, 128], [9, 8, 7]] }),
+            ClientMsg::Profile(Profile { team: String::new(), manual: false, controller: Controller::Keyboard, paint: [[0; 3]; 3] }),
             ClientMsg::Lap { lap: 2, ms: 61_234 },
             ClientMsg::Finished { ms: 183_000 },
             ClientMsg::State(body(1).to_bytes()),
@@ -1452,9 +1552,9 @@ mod tests {
             ServerMsg::Refuse(Reason::WrongPassword),
             ServerMsg::Sessions { last: true, entries: (0..SESSIONS_PER_MSG as u16).map(entry).collect() },
             ServerMsg::Sessions { last: false, entries: vec![] },
-            ServerMsg::Room(Room { id: 3, name: "𝕎".repeat(SESSION_NAME_CHARS), track: 2, laps: 3, min_players: 2, owner: 2, phase: Phase::Lobby, start_at: Some(123_456), strict: true, extra_cars: false, weather: WeatherPick::Random, players: (1..=8).map(player).collect(), record: Some("𝕎".repeat(RECORD_NAME_CHARS)) }),
-            ServerMsg::Room(Room { id: 3, name: "x".into(), track: 1, laps: 1, min_players: 1, owner: 2, phase: Phase::Finishing, start_at: None, strict: false, extra_cars: true, weather: WeatherPick::Heavy, players: vec![], record: None }),
-            ServerMsg::Room(Room { id: 4, name: "y".into(), track: 1, laps: 1, min_players: 1, owner: 2, phase: Phase::Lobby, start_at: None, strict: false, extra_cars: true, weather: WeatherPick::Dry, players: vec![], record: Some(String::new()) }),
+            ServerMsg::Room(Room { id: 3, name: "𝕎".repeat(SESSION_NAME_CHARS), track: 2, laps: 3, min_players: 2, owner: 2, phase: Phase::Lobby, start_at: Some(123_456), strict: true, extra_cars: false, cars: 0x03ff, weather: WeatherPick::Random, players: (1..=8).map(player).collect(), record: Some("𝕎".repeat(RECORD_NAME_CHARS)) }),
+            ServerMsg::Room(Room { id: 3, name: "x".into(), track: 1, laps: 1, min_players: 1, owner: 2, phase: Phase::Finishing, start_at: None, strict: false, extra_cars: true, cars: ALL_CARS, weather: WeatherPick::Heavy, players: vec![], record: None }),
+            ServerMsg::Room(Room { id: 4, name: "y".into(), track: 1, laps: 1, min_players: 1, owner: 2, phase: Phase::Lobby, start_at: None, strict: false, extra_cars: true, cars: 0x2a5, weather: WeatherPick::Dry, players: vec![], record: Some(String::new()) }),
             ServerMsg::Left(Reason::SessionClosed),
             ServerMsg::Chat { from: Some(3), text: "hello".into() },
             ServerMsg::Chat { from: None, text: "𝕎".repeat(CHAT_CHARS) },
@@ -1609,13 +1709,29 @@ mod tests {
         let mut b = ServerMsg::Resync { player: 1, track: 2, laps: 3, weather: Weather::Light, go_ms: None, cars: vec![], own: None }.encode();
         b[5] = 3;
         assert_eq!(ServerMsg::decode(&b), Err(Bad));
-        let room = Room { id: 1, name: "x".into(), track: 2, laps: 3, min_players: 2, owner: 1, phase: Phase::Lobby, start_at: None, strict: false, extra_cars: true, weather: WeatherPick::Random, players: vec![], record: None };
+        let room = Room { id: 1, name: "x".into(), track: 2, laps: 3, min_players: 2, owner: 1, phase: Phase::Lobby, start_at: None, strict: false, extra_cars: true, cars: ALL_CARS, weather: WeatherPick::Random, players: vec![], record: None };
         let mut b = ServerMsg::Room(room).encode();
-        // id 2, the name (2 + 1), track, laps, min players 3, owner 2, phase 1, start 8, strict, extra cars: then the weather
-        let at = 1 + 2 + 3 + 3 + 2 + 1 + 8 + 2;
+        // id 2, the name (2 + 1), track, laps, min players 3, owner 2, phase 1, start 8, strict, extra cars, the cars 2: then the weather
+        let at = 1 + 2 + 3 + 3 + 2 + 1 + 8 + 2 + 2;
         assert_eq!(b[at], WeatherPick::Random as u8);
         b[at] = 4;
         assert_eq!(ServerMsg::decode(&b), Err(Bad));
+    }
+
+    /// #835: a profile's controller is 1..=3, and its team stays within `TEAM_CHARS`.
+    #[test]
+    fn profile_controller_out_of_range_is_refused() {
+        let p = Profile { team: "AB".into(), manual: true, controller: Controller::Pad, paint: [[1, 2, 3]; 3] };
+        let mut b = ClientMsg::Profile(p.clone()).encode();
+        // tag, team (2 length bytes + 2), manual, then the controller
+        let at = 1 + 2 + 2 + 1;
+        assert_eq!(b[at], Controller::Pad as u8);
+        for bad in [0u8, 4] {
+            b[at] = bad;
+            assert_eq!(ClientMsg::decode(&b), Err(Bad));
+        }
+        assert_eq!(p.gearbox(), "manual");
+        assert_eq!((Controller::Wheel.name(), Controller::Pad.name()), ("wheel", "gamepad"));
     }
 
     /// #578: the weekly room's codes are strict: a tier, a spot, a run's end, a void, a table kind out of range is refused.

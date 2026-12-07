@@ -81,6 +81,29 @@ struct RtVert {
 @group(3) @binding(16) var<storage, read> rt_verts: array<RtVert>;
 @group(3) @binding(17) var<storage, read> rt_inst: array<vec4<u32>>;
 @group(3) @binding(18) var<storage, read> rt_split: array<vec4<u32>>;
+// REMASTER sun mask (#761 phase 1, 09-remaster 9.53.11): the prepass's image (render.rs `Pass::SunPre`, shader.wgsl
+// `fs_sun_pre`) at the render size: x the distance from the eye, y the receiver class, zw the face normal (`oct_encode`),
+// 0 where nothing is drawn. A 1x1 dummy in every bind group but the main pass's in a frame with the prepass (rt.rs
+// `SUN_MASK_BINDING`, `Rt::mask_bind`); the passes that write the mask (phase 2) bind the dummy.
+@group(3) @binding(19) var rt_sun_tex: texture_2d<f32>;
+// REMASTER sun mask (#761 phase 2): the filtered visibility of the sun at the prepass's texels (sunmask.wgsl): x what reaches
+// the texel, y the nearest blocker's distance (0 = none). A 1x1 dummy where binding 19 is one (rt.rs `SUN_VIS_BINDING`).
+@group(3) @binding(20) var rt_sun_vis_tex: texture_2d<f32>;
+// REMASTER glass glare pass (#801, glare.wgsl `cs_glare`): per texel at 1 / `g.mirror_n.w` of the render size, x the distance
+// of its point (f32 bits, 0 = none), y / z the light without the receiver's cosine (`pack2x16float` r g, b in z's low half;
+// z's high half the face normal, `oct_encode` in 2 x 8 bits snorm), w its dominant direction (`oct_encode`, `pack2x16snorm`);
+// y, w and z's low half 0 where no light falls. A 1x1 dummy in every bind group but the main pass's in a frame with the pass
+// (rt.rs `GLARE_TEX_BINDING`, `Rt::mask_bind`). (#809) Mip 3, where the image has it: `cs_glare`'s tile flags (x non-zero
+// where a texel of the 8x8 tile has light, rt.rs `GLARE_FLAG_MIP`).
+@group(3) @binding(21) var rt_glare_tex: texture_2d<u32>;
+// (#801 phase 2) the edge refinement's full-size image (glare.wgsl `cs_glare_refine`, same layout), written only at the pixels
+// with a lit texel among their 2x2 of `rt_glare_tex` (`GLARE_LIT_MIN`); a dummy without the refinement (rt.rs
+// `GLARE_FULL_BINDING`)
+@group(3) @binding(22) var rt_glare_full: texture_2d<u32>;
+// REMASTER RT emissive lights (#842 phase 2, emissive.wgsl `cs_emissive`): per texel at 1 / `g.rt_tune.w` of the render size,
+// `rt_glare_tex`'s layout, the light with the receiver's face cosine in. A 1x1 dummy in every bind group but the main
+// pass's in a frame with the pass (rt.rs `EMIT_TEX_BINDING`, `Rt::mask_bind`).
+@group(3) @binding(23) var rt_emissive_tex: texture_2d<u32>;
 
 // DEBUG (`--wgsl RT_FORCE_OPAQUE=1`): every triangle solid, no colour-key test (what the test costs)
 const RT_FORCE_OPAQUE: u32 = 0u;
@@ -92,6 +115,12 @@ const RT_MATCH_REL: f32 = 0.002;
 const RT_MATCH_CULL: u32 = 16u;
 // DEBUG rt-dist: the distance that is black (m; log scale, white at the eye)
 const RT_DIST_FAR: f32 = 2000.0;
+// REMASTER sun mask (#761): how close a texel's distance must come to the fragment's plane at that texel to be its own
+// (m, plus a share of the distance: the plane is extrapolated linearly, which misses at grazing angles), and the least
+// cosine between the texel's face normal and the fragment's
+const SUN_MASK_ABS: f32 = 0.02;
+const SUN_MASK_REL: f32 = 0.004;
+const SUN_MASK_COS: f32 = 0.9;
 
 fn rt_available() -> bool {
     return true;
@@ -135,10 +164,8 @@ fn rt_solid(c: RayIntersection, dir: vec3<f32>, cone: vec2<f32>) -> bool {
         let foot = (cone.x + cone.y * c.t) / max(cosine, 0.2) * tri_uv_per_m(va, vb, vc);
         lod = log2(max(foot * f32(textureDimensions(tex).x), 1.0));
     }
-    let l = i32(layer + 0.5);
-    let wrap = textureSampleLevel(tex, samp_hq, uv, l, lod).a;
-    let clamped = textureSampleLevel(tex, samp_hq_clamp, uv, l, lod).a;
-    return select(wrap, clamped, layer_clamps(layer)) >= 0.5;
+    // (#806 one sampler, shader.wgsl `level_sample`)
+    return level_sample(tex, uv, i32(layer + 0.5), lod, layer_clamps(layer)).a >= 0.5;
 }
 
 // The nearest hit of the ray `origin + t * dir` (t in tmin .. tmax, `dir` a unit vector) among the instances whose
@@ -267,4 +294,198 @@ fn rt_debug(i: VsOut, mode: u32) -> vec3<f32> {
         return vec3<f32>(1.0 - clamp(log2(1.0 + h.t) / log2(1.0 + RT_DIST_FAR), 0.0, 1.0)) * facing;
     }
     return rt_inst_colour(s.kind, s.id) * facing;
+}
+
+// REMASTER sun mask (#761 phase 1): where the main pass's fragment at pixel `px` finds its own surface in the prepass's
+// image. `rel` is its position relative to the eye, `dp_x` / `dp_y` the screen derivatives of that (`surf_dp`), `n` its
+// face normal turned to the eye. The pixel's texel first, then its 4 and its diagonal neighbours: a texel matches when
+// its distance is the fragment's plane's there and its normal is the fragment's. xy the texel's offset; z 0 = the
+// pixel's own texel, 1 = a neighbour's, 2 = none (an MSAA edge, a cut-out the prepass does not share: the main pass traces
+// one ray there), 3 = no prepass in this frame (the dummy).
+fn sun_mask_find(px: vec2<f32>, rel: vec3<f32>, dp_x: vec3<f32>, dp_y: vec3<f32>, n: vec3<f32>) -> vec3<i32> {
+    let size = vec2<i32>(textureDimensions(rt_sun_tex));
+    if (size.x <= 1 && size.y <= 1) {
+        return vec3<i32>(0, 0, 3);
+    }
+    let ip = vec2<i32>(floor(px));
+    var offs = array<vec2<i32>, 9>(vec2<i32>(0, 0), vec2<i32>(1, 0), vec2<i32>(-1, 0), vec2<i32>(0, 1), vec2<i32>(0, -1), vec2<i32>(1, 1), vec2<i32>(-1, 1), vec2<i32>(1, -1), vec2<i32>(-1, -1));
+    for (var k = 0u; k < 9u; k++) {
+        let o = offs[k];
+        let q = ip + o;
+        if (any(q < vec2<i32>(0)) || any(q >= size)) {
+            continue;
+        }
+        let m = textureLoad(rt_sun_tex, q, 0);
+        if (m.x <= 0.0) {
+            continue;
+        }
+        let d = length(rel + f32(o.x) * dp_x + f32(o.y) * dp_y);
+        if (abs(m.x - d) <= SUN_MASK_ABS + SUN_MASK_REL * d && dot(oct_decode(m.zw), n) >= SUN_MASK_COS) {
+            return vec3<i32>(o, select(1, 0, k == 0u));
+        }
+    }
+    return vec3<i32>(0, 0, 2);
+}
+
+// REMASTER sun mask (#761 phase 2): what reaches the main pass's fragment of the sun by the filtered mask (sunmask.wgsl),
+// read at the texel `sun_mask_find` matches (arguments as its); -1 where none matches or there is no mask in this frame
+// (the caller then traces its own ray, `rt_sun_vis`).
+fn rt_sun_mask(px: vec2<f32>, rel: vec3<f32>, dp_x: vec3<f32>, dp_y: vec3<f32>, n: vec3<f32>) -> f32 {
+    let f = sun_mask_find(px, rel, dp_x, dp_y, n);
+    if (f.z >= 2) {
+        return -1.0;
+    }
+    return textureLoad(rt_sun_vis_tex, vec2<i32>(floor(px)) + f.xy, 0).x;
+}
+
+// REMASTER glass glare pass (#801): how far a glare texel's distance may be from the fragment's plane extrapolated to it and
+// still be the fragment's surface (m, plus a share of the distance; the texels lie up to a few pixels off)
+const GLARE_MATCH_ABS: f32 = 0.03;
+const GLARE_MATCH_REL: f32 = 0.006;
+// (the least bilinear weight a texel keeps, so a neighbour stands in where the nearest texel is another surface)
+const GLARE_MATCH_FLOOR: f32 = 0.01;
+// (#801 phase 2) a texel with less light (luma) counts as dark: a pixel whose 2x2 texels are all dark has no refined texel
+// (glare.wgsl `cs_glare_refine` writes none, `rt_glare_read` reads none: both test the same texels)
+const GLARE_LIT_MIN: f32 = 0.002;
+
+// REMASTER glass glare pass (#801, 09-remaster 9.53.12): the glare pass's light at the main pass's fragment at pixel `px`
+// (`rel`, `dp_x`, `dp_y` as `sun_mask_find`'s). The 2x2 texels round it, bilinear, each kept only where its distance is
+// the fragment's plane's at the texel's own pixel (texel h was traced at pixel h x scale, `g.mirror_n.w`); the weights
+// renormalised. A texel must also have the fragment's face normal `n` (within `SUN_MASK_COS`): at a crease the
+// two faces' distances agree, and a ledge's patch spread onto the wall under it. The direction is the kept texels'
+// luma-weighted mean.
+fn rt_glare_read(px: vec2<f32>, rel: vec3<f32>, dp_x: vec3<f32>, dp_y: vec3<f32>, n: vec3<f32>) -> GlareRead {
+    let size = vec2<i32>(textureDimensions(rt_glare_tex));
+    // (phase 2: a negative scale = the edge refinement ran)
+    let refined = g.mirror_n.w < 0.0;
+    let sc = max(abs(g.mirror_n.w), 1.0);
+    let p = floor(px);
+    // (phase 2) no light outside the rectangle the pass ran over (`g.glare_rect`; the image is stale there)
+    if (any(p < g.glare_rect.xy) || any(p >= g.glare_rect.zw)) {
+        return GlareRead(vec3<f32>(0.0), vec3<f32>(0.0), true);
+    }
+    let q = p / sc;
+    let h0 = vec2<i32>(floor(q));
+    // (#809) no light in the tiles of the 2x2 texels (`cs_glare`'s flags in mip 3, where the image has them): none here.
+    // [D] Exact: those texels' light bits are all 0, so the loop below would sum 0 and the refinement not run. (The
+    // debug view's `found` then says found; its misses show only where light is near)
+    if (textureNumLevels(rt_glare_tex) > 3u) {
+        let fs = vec2<i32>(textureDimensions(rt_glare_tex, 3));
+        let t0 = h0 >> vec2<u32>(3u);
+        let t1 = min(h0 + 1, size - 1) >> vec2<u32>(3u);
+        if (all(t1 < fs)) {
+            var any_lit = textureLoad(rt_glare_tex, t0, 3).x | textureLoad(rt_glare_tex, t1, 3).x;
+            if (t0.x != t1.x && t0.y != t1.y) {
+                any_lit = any_lit | textureLoad(rt_glare_tex, vec2<i32>(t1.x, t0.y), 3).x | textureLoad(rt_glare_tex, vec2<i32>(t0.x, t1.y), 3).x;
+            }
+            if (any_lit == 0u) {
+                return GlareRead(vec3<f32>(0.0), vec3<f32>(0.0), true);
+            }
+        }
+    }
+    let mr = rt_matched_read(rt_glare_tex, sc, px, rel, dp_x, dp_y, n);
+    // (phase 2) light round the pixel: the refinement's own texel, matched as a texel at the pixel itself
+    if (refined && mr.lit) {
+        let t = textureLoad(rt_glare_full, vec2<i32>(p), 0);
+        let d = bitcast<f32>(t.x);
+        let dp = length(rel);
+        if (d <= 0.0 || abs(d - dp) > GLARE_MATCH_ABS + GLARE_MATCH_REL * dp || dot(oct_decode(unpack4x8snorm(t.z >> 16u).xy), n) < SUN_MASK_COS) {
+            return GlareRead(vec3<f32>(0.0), vec3<f32>(0.0), false);
+        }
+        let ut = vec3<f32>(unpack2x16float(t.y), unpack2x16float(t.z).x);
+        return GlareRead(ut, select(vec3<f32>(0.0), oct_decode(unpack2x16snorm(t.w)), t.w != 0u), true);
+    }
+    return mr.r;
+}
+
+// (#842 phase 2) What `rt_glare_read` and `rt_emissive_read` share: the 2x2 texels of `tex` (`rt_glare_tex`'s layout, at
+// `sc` render pixels per texel) round the fragment at pixel `px`, bilinear, each kept only where its distance is the
+// fragment's plane's at the texel's own pixel and its face normal the fragment's `n`; the weights renormalised, the
+// direction the kept texels' luma-weighted mean. `lit`: a texel among the 2x2 has light (`GLARE_LIT_MIN`).
+struct MatchedRead {
+    r: GlareRead,
+    lit: bool,
+}
+
+fn rt_matched_read(tex: texture_2d<u32>, sc: f32, px: vec2<f32>, rel: vec3<f32>, dp_x: vec3<f32>, dp_y: vec3<f32>, n: vec3<f32>) -> MatchedRead {
+    let size = vec2<i32>(textureDimensions(tex));
+    let p = floor(px);
+    let q = p / sc;
+    let h0 = vec2<i32>(floor(q));
+    let f = q - floor(q);
+    var u = vec3<f32>(0.0);
+    var dir = vec3<f32>(0.0);
+    var ws = 0.0;
+    var lit = false;
+    for (var k = 0u; k < 4u; k++) {
+        let o = vec2<i32>(i32(k & 1u), i32(k >> 1u));
+        let h = h0 + o;
+        if (any(h < vec2<i32>(0)) || any(h >= size)) {
+            continue;
+        }
+        let t = textureLoad(tex, h, 0);
+        lit = lit || glare_luma(vec3<f32>(unpack2x16float(t.y), unpack2x16float(t.z).x)) > GLARE_LIT_MIN;
+        let d = bitcast<f32>(t.x);
+        if (d <= 0.0) {
+            continue;
+        }
+        let off = vec2<f32>(h) * sc - p;
+        let dp = length(rel + off.x * dp_x + off.y * dp_y);
+        if (abs(d - dp) > GLARE_MATCH_ABS + GLARE_MATCH_REL * dp) {
+            continue;
+        }
+        if (dot(oct_decode(unpack4x8snorm(t.z >> 16u).xy), n) < SUN_MASK_COS) {
+            continue;
+        }
+        let w = max(select(1.0 - f.x, f.x, o.x == 1) * select(1.0 - f.y, f.y, o.y == 1), GLARE_MATCH_FLOOR);
+        let ut = vec3<f32>(unpack2x16float(t.y), unpack2x16float(t.z).x);
+        u += ut * w;
+        dir += oct_decode(unpack2x16snorm(t.w)) * (w * glare_luma(ut));
+        ws += w;
+    }
+    if (ws <= 0.0) {
+        return MatchedRead(GlareRead(vec3<f32>(0.0), vec3<f32>(0.0), false), lit);
+    }
+    let dl = dot(dir, dir);
+    return MatchedRead(GlareRead(u / ws, select(vec3<f32>(0.0), dir * inverseSqrt(dl), dl > 1e-20), true), lit);
+}
+
+// REMASTER RT emissive lights (#842 phase 2): the emissive pass's light at the main pass's fragment at pixel `px` (as
+// `rt_glare_read`'s 2x2 read, at `g.rt_tune.w` render pixels per texel); `u` with the face cosine in.
+fn rt_emissive_read(px: vec2<f32>, rel: vec3<f32>, dp_x: vec3<f32>, dp_y: vec3<f32>, n: vec3<f32>) -> GlareRead {
+    return rt_matched_read(rt_emissive_tex, max(g.rt_tune.w, 1.0), px, rel, dp_x, dp_y, n).r;
+}
+
+// DEBUG (motorview `--debug-view sun-vis | sun-vis-raw`, render.rs `DebugShade::SunVis`): the sun mask's visibility at the
+// fragment's texel, grey (black = shade; raw: the trace before the filter), magenta where no texel matches (the single-ray
+// fallback), dark blue in a frame without the mask.
+fn rt_sun_vis_debug(px: vec2<f32>, rel: vec3<f32>, dp_x: vec3<f32>, dp_y: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    let f = sun_mask_find(px, rel, dp_x, dp_y, n);
+    if (f.z == 3) {
+        return vec3<f32>(0.1, 0.1, 0.35);
+    }
+    if (f.z == 2) {
+        return vec3<f32>(1.0, 0.0, 1.0);
+    }
+    return vec3<f32>(0.06 + 0.94 * textureLoad(rt_sun_vis_tex, vec2<i32>(floor(px)) + f.xy, 0).x);
+}
+
+// DEBUG (motorview `--debug-view sun-mask`, render.rs `DebugShade::SunMask`): the fragment's own texel in the sun mask's
+// prepass, coloured by its class (world grey-blue, scenery green, car parts blue) and shaded by its normal; orange where
+// only a neighbour matches, magenta where none does (the fallback pixels), grey in a frame without the prepass.
+fn rt_sun_mask_debug(px: vec2<f32>, rel: vec3<f32>, dp_x: vec3<f32>, dp_y: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    let f = sun_mask_find(px, rel, dp_x, dp_y, n);
+    if (f.z == 3) {
+        return vec3<f32>(0.4);
+    }
+    if (f.z == 2) {
+        return vec3<f32>(1.0, 0.0, 1.0);
+    }
+    if (f.z == 1) {
+        return vec3<f32>(1.0, 0.5, 0.0);
+    }
+    let m = textureLoad(rt_sun_tex, vec2<i32>(floor(px)), 0);
+    let tint = select(select(vec3<f32>(0.55, 0.6, 0.7), vec3<f32>(0.3, 0.85, 0.3), m.y > 0.5), vec3<f32>(0.25, 0.45, 1.0), m.y > 1.5);
+    let shade = 0.5 + 0.5 * dot(oct_decode(m.zw), normalize(vec3<f32>(0.3, 0.8, 0.5)));
+    return tint * (0.35 + 0.65 * shade);
 }

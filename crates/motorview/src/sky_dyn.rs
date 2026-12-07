@@ -39,6 +39,14 @@ pub struct Recipe {
     pub exposure: f32,
     /// grade: the sky times this colour
     pub tint: [f32; 3],
+    /// the colour of the sunlight (#856, `render.rs` `sun_tint`) [design choice]: a gamma-space gain on the sun's light on cars,
+    /// props, water and the beams, and on the baked sun share of the world; its hue only (the shader keeps the brightness: it
+    /// is divided by its luma), so `1 1 1` = the track's own. Not part of the atmosphere (`air`): changing it rebuilds nothing
+    pub sun_tint: [f32; 3],
+    /// how much of the world's sunlit colour takes the sun's hue instead of the 1998 bake's (#856, shader.wgsl `sun_hue_k`,
+    /// `Globals::glow.y`) [design choice]: 0 = the bake's hue (as before), 1 = the sun's part of a baked colour (what turns dark
+    /// in the sun's shadow) in the sun's hue, its brightness kept, so the sunlit road matches the sun beams. Not part of `air`
+    pub sun_hue: f32,
     /// clouds (`cumulus.rs`): how much of the sky they cover, 0 (none) .. 1 (overcast)
     pub cloud_cover: f32,
     /// the cloud base's height in the world (m)
@@ -55,6 +63,9 @@ pub struct Recipe {
     pub cirrus_cover: f32,
     /// the cirrus layer's height in the world (m)
     pub cirrus_height: f32,
+    /// god rays (#836, `cumulus.wgsl` `shafts`): the strength of the sunbeams through the gaps of the cumulus in the haze
+    /// under them, 0 = none (the haze's density times this, `cumulus.rs` SHAFT_DENSITY) [design choice]
+    pub god_rays: f32,
     /// a city's glow on the cloud bases (#439 phase 4, `cumulus.wgsl` `cloud_light`), rgb (linear radiance, before the
     /// exposure; 0 = none): the street lights' light from below, strongest at a cloud's base [design choice]
     pub city_glow: [f32; 3],
@@ -111,6 +122,8 @@ impl Recipe {
         sun_size: 0.8,
         exposure: 0.0,
         tint: [1.0, 1.0, 1.0],
+        sun_tint: [1.0, 1.0, 1.0],
+        sun_hue: 0.0,
         cloud_cover: 0.45,
         cloud_base: 1500.0,
         cloud_thickness: 2500.0,
@@ -119,6 +132,7 @@ impl Recipe {
         wind_speed: 12.0,
         cirrus_cover: 0.35,
         cirrus_height: 8000.0,
+        god_rays: 1.0,
         city_glow: [0.0; 3],
         moon_size: 0.0,
         moon_azimuth: 200.0,
@@ -144,7 +158,7 @@ impl Recipe {
     /// moves (#444 phase 7: it was rebuilt with every move).
     pub fn air(&self) -> Recipe {
         let b = Recipe::BASE;
-        Recipe { sun_place: None, cloud_cover: b.cloud_cover, cloud_base: b.cloud_base, cloud_thickness: b.cloud_thickness, cloud_density: b.cloud_density, wind_heading: b.wind_heading, wind_speed: b.wind_speed, cirrus_cover: b.cirrus_cover, cirrus_height: b.cirrus_height, city_glow: b.city_glow, moon_size: b.moon_size, moon_azimuth: b.moon_azimuth, moon_elevation: b.moon_elevation, moon_phase: b.moon_phase, moon_limb: b.moon_limb, moon_gain: b.moon_gain, moon_relief: b.moon_relief, star_gain: b.star_gain, star_limit: b.star_limit, star_twinkle: b.star_twinkle, star_twinkle_speed: b.star_twinkle_speed, star_moon_dim: b.star_moon_dim, star_moon_reach: b.star_moon_reach, star_north: b.star_north, star_turn: b.star_turn, star_latitude: b.star_latitude, ..*self }
+        Recipe { sun_place: None, sun_tint: b.sun_tint, sun_hue: b.sun_hue, cloud_cover: b.cloud_cover, cloud_base: b.cloud_base, cloud_thickness: b.cloud_thickness, cloud_density: b.cloud_density, wind_heading: b.wind_heading, wind_speed: b.wind_speed, cirrus_cover: b.cirrus_cover, cirrus_height: b.cirrus_height, god_rays: b.god_rays, city_glow: b.city_glow, moon_size: b.moon_size, moon_azimuth: b.moon_azimuth, moon_elevation: b.moon_elevation, moon_phase: b.moon_phase, moon_limb: b.moon_limb, moon_gain: b.moon_gain, moon_relief: b.moon_relief, star_gain: b.star_gain, star_limit: b.star_limit, star_twinkle: b.star_twinkle, star_twinkle_speed: b.star_twinkle_speed, star_moon_dim: b.star_moon_dim, star_moon_reach: b.star_moon_reach, star_north: b.star_north, star_turn: b.star_turn, star_latitude: b.star_latitude, ..*self }
     }
 }
 
@@ -510,40 +524,46 @@ const NIGHT_STARS: Recipe = Recipe { star_gain: 6.0, star_north: 262.0, star_tur
 /// (`reference_materials/classic-sky-domes.png`: their colour at the top and just above the horizon) from aimed shots at
 /// `--sky-time 60`. Each track's sun stays where the track has it, so a mood the band paints with a low sun (Okkun's sunset)
 /// is a dark sky over a gold haze. Exposure darkens the drawn sky and the fog, not the cars' ambient light.
+/// `GodRays` (#836 phase 4) [design choice, from aimed shots towards each track's sun at the radial streaks]: the strength of the
+/// beams, 1 = a clear fan (Atlantika, Okkun's sunset), 0.6 NolbyHills (its sun is high and out of the picture: fainter streaks
+/// read better), 0.8 Olympos, 1.5 RuhrStadt (a dense olive deck whose few gaps need the gain); more than about 1.5 on a clear
+/// deck draws black wedges behind the clouds. 0 on the NeoCity night (no sun) and on RedRock and Goldbridge: their decks have no
+/// gaps towards the sun: at 2 the streaks changed RedRock by 1 grey level and 0.03 % of Goldbridge's pixels [O]; 0 skips the work.
 const TABLE: [Recipe; 8] = [
     // 1 RedRock: red dust: a thick low haze that drinks the blue, a strong red grade, streaks of cirrus
     // (#444 phase 8: the values are the tuned F11 save, remaster/sky/track01.sky of 2026-11-23; where they differ from the words
     // above, the save is the look)
-    Recipe { sun_place: Some([280.0, 13.0]), rayleigh: [5.8, 8.0, 12.0], mie: 40.0, mie_absorb: [2.0, 14.0, 40.0], mie_height: 2.0, mie_g: 0.7, ozone: 0.0, albedo: [0.45, 0.20000006, 0.11999999], sun: 25.0, exposure: -2.0, tint: [0.33355352, 0.034691464, 0.034691464], cloud_cover: 0.58, cloud_base: 500.0, wind_speed: 23.0, cirrus_cover: 0.8, ..Recipe::BASE },
+    Recipe { sun_place: Some([280.0, 13.0]), rayleigh: [5.8, 8.0, 12.0], mie: 40.0, mie_absorb: [2.0, 14.0, 40.0], mie_height: 2.0, mie_g: 0.7, ozone: 0.0, albedo: [0.45, 0.20000006, 0.11999999], sun: 25.0, exposure: -2.0, tint: [0.33355352, 0.034691464, 0.034691464], cloud_cover: 0.58, cloud_base: 500.0, wind_speed: 23.0, cirrus_cover: 0.8, god_rays: 0.0, ..Recipe::BASE },
     // 2 NolbyHills: the clear day (the car-look reference)
     // (#444 phase 8: the values are the tuned F11 save, remaster/sky/track02.sky of 2026-11-23; where they differ from the words
     // above, the save is the look)
-    Recipe { sun_place: Some([300.0, 68.0]), albedo: [0.20679092, 0.20679092, 0.20679092], tint: [0.7066547, 0.53216964, 0.37214807], wind_speed: 25.0, ..Recipe::BASE },
+    Recipe { sun_place: Some([300.0, 68.0]), albedo: [0.20679092, 0.20679092, 0.20679092], tint: [0.7066547, 0.53216964, 0.37214807], wind_speed: 25.0, god_rays: 0.6, ..Recipe::BASE },
     // 3 NeoCity: night (the track's sun sits on the horizon): a navy sky, no disc, cloud bases lit violet by the city's
     // signs, a gibbous moon above the start straight (#630: the chase camera at the start looks along az 32 and sees sky
     // up to about 25 degrees; the bright limb faces the track's sun, az 159 on the horizon). The moon and the stars keep
     // their #630 brightness (they were tuned at exposure -1)
     // (#444 phase 8: the values are the tuned F11 save, remaster/sky/track03.sky of 2026-11-23; where they differ from the words
     // above, the save is the look)
-    Recipe { rayleigh: [7.0, 8.0, 10.0], rayleigh_height: 20.0, mie_g: 0.95, ozone: 0.4, albedo: [0.079338044, 0.079338044, 0.079338044], sun: 0.0, sun_size: 0.0, tint: [0.0, 0.0147375595, 0.07673986], cloud_cover: 0.4, cloud_thickness: 2300.0, cloud_density: 0.5, cirrus_cover: 0.2, city_glow: [0.03, 0.03, 0.03], moon_size: 9.0, moon_elevation: 19.0, moon_limb: 60.0, moon_gain: 3.0, star_gain: 3.0, star_north: 262.0, star_turn: 23.0, ..Recipe::BASE },
+    Recipe { rayleigh: [7.0, 8.0, 10.0], rayleigh_height: 20.0, mie_g: 0.95, ozone: 0.4, albedo: [0.079338044, 0.079338044, 0.079338044], sun: 0.0, sun_size: 0.0, tint: [0.0, 0.0147375595, 0.07673986], cloud_cover: 0.4, cloud_thickness: 2300.0, cloud_density: 0.5, cirrus_cover: 0.2, city_glow: [0.03, 0.03, 0.03], moon_size: 9.0, moon_elevation: 19.0, moon_limb: 60.0, moon_gain: 3.0, star_gain: 3.0, star_north: 262.0, star_turn: 23.0, god_rays: 0.0, ..Recipe::BASE },
     // 4 Atlantika: deep blue above a warm low haze
     // (#444 phase 8: the values are the tuned F11 save, remaster/sky/track04.sky of 2026-11-23; where they differ from the words
     // above, the save is the look)
-    Recipe { rayleigh: [3.0, 15.0, 76.0], rayleigh_height: 1.5, mie: 0.0, mie_absorb: [0.5, 10.0, 40.0], mie_height: 5.3, mie_g: 0.75, ozone: 4.0, albedo: [1.0, 0.51077515, 0.12286931], exposure: -1.2, tint: [1.0, 0.8701963, 0.8340625], cloud_cover: 0.4, ..Recipe::BASE },
+    Recipe { rayleigh: [3.0, 15.0, 76.0], rayleigh_height: 1.5, mie: 0.0, mie_absorb: [0.5, 10.0, 40.0], mie_height: 5.3, mie_g: 0.75, ozone: 4.0, albedo: [1.0, 0.51077515, 0.12286931], exposure: -1.2, tint: [1.0, 0.8701963, 0.8340625], cloud_cover: 0.4, god_rays: 1.0, ..Recipe::BASE },
     // 5 OkkunSpeedway: the band's sunset with the track's high sun: a dusky purple-grey sky, dark clouds, a gold haze
     // (#444 phase 8: the values are the tuned F11 save, remaster/sky/track05.sky of 2026-11-23; where they differ from the words
     // above, the save is the look)
-    Recipe { sun_place: Some([225.0, 8.0]), rayleigh: [4.0, 7.0, 31.0], mie: 34.0, mie_absorb: [3.0, 5.0, 28.0], mie_height: 0.8, albedo: [0.8011991, 0.7761047, 0.7761047], exposure: -2.5, tint: [1.0, 0.5581276, 0.39582384], cloud_cover: 0.46, cloud_base: 500.0, cloud_thickness: 900.0, cloud_density: 0.9, cirrus_cover: 0.7, ..Recipe::BASE },
-    // 6 Olympos: blue above a gold horizon, small clouds
-    Recipe { mie: 20.0, mie_absorb: [0.5, 8.0, 30.0], mie_height: 0.7, exposure: -0.5, tint: [1.3, 1.0, 0.7], cloud_cover: 0.25, ..Recipe::BASE },
+    Recipe { sun_place: Some([225.0, 8.0]), rayleigh: [4.0, 7.0, 31.0], mie: 34.0, mie_absorb: [3.0, 5.0, 28.0], mie_height: 0.8, albedo: [0.8011991, 0.7761047, 0.7761047], exposure: -2.5, tint: [1.0, 0.5581276, 0.39582384], cloud_cover: 0.46, cloud_base: 500.0, cloud_thickness: 900.0, cloud_density: 0.9, cirrus_cover: 0.7, god_rays: 1.0, ..Recipe::BASE },
+    // 6 Olympos: blue above a gold horizon, small clouds; #856: a warmer sun (the baked sunlit road and walls read cold green-white
+    // against the gold beams), and the world's sunlit colour in the sun's hue (the tint is the F11 save of 2026-12-07)
+    Recipe { mie: 20.0, mie_absorb: [0.5, 8.0, 30.0], mie_height: 0.7, exposure: -0.5, tint: [1.3, 1.0, 0.7], sun_tint: [1.0, 0.905842, 0.780767],sun_hue: 1.0, cloud_cover: 0.25, god_rays: 0.8, ..Recipe::BASE },
     // 7 RuhrStadt: a dark olive smog under a broken deck (the green of its fog is the track's fog file, `fog.rs`)
     // (#444 phase 8: the values are the tuned F11 save, remaster/sky/track07.sky of 2026-11-23; where they differ from the words
     // above, the save is the look)
-    Recipe { sun_place: Some([41.0, 21.0]), mie: 30.0, mie_absorb: [8.0, 6.0, 30.0], albedo: [0.0052511925, 0.05021894, 0.0022997984], sun: 15.0, sun_size: 0.0, exposure: -2.8, tint: [0.0404512, 0.19067909, 0.037929967], cloud_cover: 0.52, cloud_base: 500.0, cloud_thickness: 3200.0, wind_speed: 25.0, moon_size: 7.0, moon_azimuth: 41.0, moon_elevation: 21.0, moon_limb: 76.0, moon_gain: 13.0, moon_relief: 2.9, ..Recipe::BASE },
+    Recipe { sun_place: Some([41.0, 21.0]), mie: 30.0, mie_absorb: [8.0, 6.0, 30.0], albedo: [0.0052511925, 0.05021894, 0.0022997984], sun: 15.0, sun_size: 0.0, exposure: -2.8, tint: [0.0404512, 0.19067909, 0.037929967], cloud_cover: 0.52, cloud_base: 500.0, cloud_thickness: 3200.0, wind_speed: 25.0, moon_size: 7.0, moon_azimuth: 41.0, moon_elevation: 21.0, moon_limb: 76.0, moon_gain: 13.0, moon_relief: 2.9, god_rays: 1.5, ..Recipe::BASE },
     // 8 Goldbridge: a dark charcoal overcast with lighter patches, faintly lit by the city
     // (#444 phase 8: the values are the tuned F11 save, remaster/sky/track08.sky of 2026-11-23; where they differ from the words
     // above, the save is the look)
-    Recipe { sun_place: Some([145.0, 22.0]), rayleigh: [2.9, 6.8, 16.6], mie: 30.0, mie_absorb: [4.0, 4.0, 4.0], mie_height: 0.3, mie_g: 0.81, albedo: [0.0, 0.0, 0.0], sun: 13.0, sun_size: 0.0, exposure: -5.0, tint: [1.0, 0.8924108, 0.6157528], cloud_cover: 0.55, cloud_base: 500.0, cloud_thickness: 1600.0, cloud_density: 1.1, wind_speed: 20.0, cirrus_cover: 0.0, city_glow: [0.45, 0.45, 0.42], moon_azimuth: 140.0, moon_elevation: 22.0, moon_limb: 64.0, star_gain: 6.0, star_north: 262.0, star_turn: 23.0, ..Recipe::BASE },
+    Recipe { sun_place: Some([145.0, 22.0]), rayleigh: [2.9, 6.8, 16.6], mie: 30.0, mie_absorb: [4.0, 4.0, 4.0], mie_height: 0.3, mie_g: 0.81, albedo: [0.0, 0.0, 0.0], sun: 13.0, sun_size: 0.0, exposure: -5.0, tint: [1.0, 0.8924108, 0.6157528], cloud_cover: 0.55, cloud_base: 500.0, cloud_thickness: 1600.0, cloud_density: 1.1, wind_speed: 20.0, cirrus_cover: 0.0, city_glow: [0.45, 0.45, 0.42], moon_azimuth: 140.0, moon_elevation: 22.0, moon_limb: 64.0, star_gain: 6.0, star_north: 262.0, star_turn: 23.0, god_rays: 0.0, ..Recipe::BASE },
 ];
 
 /// The table's recipe for `track` (`BASE` for an unknown track).
@@ -567,7 +587,7 @@ pub fn load(root: &Path, track: u32) -> Recipe {
     r
 }
 
-/// `Key value` lines over `base`; `#` starts a comment. `Rayleigh`, `MieAbsorb`, `Albedo`, `Tint` and `CityGlow` take `R G B`,
+/// `Key value` lines over `base`; `#` starts a comment. `Rayleigh`, `MieAbsorb`, `Albedo`, `Tint`, `SunTint` (#856) and `CityGlow` take `R G B`,
 /// `SunPlace` takes `AZIMUTH ELEVATION` (#635), every other key one number. A file from before the clouds (no `Cloud...` /
 /// `Wind...` / `Cirrus...` lines), the moon (`Moon...`) or the stars (`Star...`) keeps the table's; one without `SunPlace` the
 /// track's own sun.
@@ -587,6 +607,7 @@ pub fn from_text(text: &str, base: Recipe) -> (Recipe, Vec<String>) {
             "mieabsorb" => Some(&mut r.mie_absorb),
             "albedo" => Some(&mut r.albedo),
             "tint" => Some(&mut r.tint),
+            "suntint" => Some(&mut r.sun_tint),
             "cityglow" => Some(&mut r.city_glow),
             _ => None,
         };
@@ -613,6 +634,7 @@ pub fn from_text(text: &str, base: Recipe) -> (Recipe, Vec<String>) {
             "sun" => &mut r.sun,
             "sunsize" => &mut r.sun_size,
             "exposure" => &mut r.exposure,
+            "sunhue" => &mut r.sun_hue,
             "cloudcover" => &mut r.cloud_cover,
             "cloudbase" => &mut r.cloud_base,
             "cloudthickness" => &mut r.cloud_thickness,
@@ -621,6 +643,7 @@ pub fn from_text(text: &str, base: Recipe) -> (Recipe, Vec<String>) {
             "windspeed" => &mut r.wind_speed,
             "cirruscover" => &mut r.cirrus_cover,
             "cirrusheight" => &mut r.cirrus_height,
+            "godrays" => &mut r.god_rays,
             "moonsize" => &mut r.moon_size,
             "moonazimuth" => &mut r.moon_azimuth,
             "moonelevation" => &mut r.moon_elevation,
@@ -653,7 +676,7 @@ pub fn from_text(text: &str, base: Recipe) -> (Recipe, Vec<String>) {
 pub fn to_text(r: &Recipe) -> String {
     let c = |c: [f32; 3]| format!("{} {} {}", c[0], c[1], c[2]);
     format!(
-        "# Motorhead sky v1 (#439; scattering per Mm, heights in km; clouds in m, m/s, degrees; moon and stars in degrees)\nRayleigh {}\nRayleighHeight {}\nMie {}\nMieAbsorb {}\nMieHeight {}\nMieG {}\nOzone {}\nAlbedo {}\nSun {}\nSunSize {}\nExposure {}\nTint {}\nCloudCover {}\nCloudBase {}\nCloudThickness {}\nCloudDensity {}\nWindHeading {}\nWindSpeed {}\nCirrusCover {}\nCirrusHeight {}\nCityGlow {}\nMoonSize {}\nMoonAzimuth {}\nMoonElevation {}\nMoonPhase {}\nMoonLimb {}\nMoonGain {}\nMoonRelief {}\nStarGain {}\nStarLimit {}\nStarTwinkle {}\nStarTwinkleSpeed {}\nStarMoonDim {}\nStarMoonReach {}\nStarNorth {}\nStarTurn {}\nStarLatitude {}\n",
+        "# Motorhead sky v1 (#439; scattering per Mm, heights in km; clouds in m, m/s, degrees; moon and stars in degrees)\nRayleigh {}\nRayleighHeight {}\nMie {}\nMieAbsorb {}\nMieHeight {}\nMieG {}\nOzone {}\nAlbedo {}\nSun {}\nSunSize {}\nExposure {}\nTint {}\nSunTint {}\nSunHue {}\nCloudCover {}\nCloudBase {}\nCloudThickness {}\nCloudDensity {}\nWindHeading {}\nWindSpeed {}\nCirrusCover {}\nCirrusHeight {}\nGodRays {}\nCityGlow {}\nMoonSize {}\nMoonAzimuth {}\nMoonElevation {}\nMoonPhase {}\nMoonLimb {}\nMoonGain {}\nMoonRelief {}\nStarGain {}\nStarLimit {}\nStarTwinkle {}\nStarTwinkleSpeed {}\nStarMoonDim {}\nStarMoonReach {}\nStarNorth {}\nStarTurn {}\nStarLatitude {}\n",
         c(r.rayleigh),
         r.rayleigh_height,
         r.mie,
@@ -666,6 +689,8 @@ pub fn to_text(r: &Recipe) -> String {
         r.sun_size,
         r.exposure,
         c(r.tint),
+        c(r.sun_tint),
+        r.sun_hue,
         r.cloud_cover,
         r.cloud_base,
         r.cloud_thickness,
@@ -674,6 +699,7 @@ pub fn to_text(r: &Recipe) -> String {
         r.wind_speed,
         r.cirrus_cover,
         r.cirrus_height,
+        r.god_rays,
         c(r.city_glow),
         r.moon_size,
         r.moon_azimuth,

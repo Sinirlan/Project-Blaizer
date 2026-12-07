@@ -12,7 +12,7 @@ use super::pause_settings::{glass_panel, PauseRow, PauseVal};
 use super::*;
 use crate::hud::{self, HudMode};
 use winit::window::CursorIcon;
-use crate::hud_layout::{Anchor, ElemLayout, HudElem, HudLayout, HudRects, HudSettings, Rect, ELEM_SCALE};
+use crate::hud_layout::{Anchor, ElemLayout, HudElem, HudLayout, HudRects, HudSettings, PerfStyle, Rect, ELEM_SCALE, PERF_STYLES};
 
 /// One press of +/- scales by this much (percent of the piece's size).
 const SCALE_STEP: u32 = 5;
@@ -57,6 +57,13 @@ const SHOW_BOX: [f32; 4] = [14.0, 64.0, 190.0, 32.0];
 /// that takes the pointer (the track and a little beyond).
 const SLIDER_SPAN: (f32, f32) = (300.0, 478.0);
 const SLIDER_BOX: [f32; 4] = [296.0, 64.0, 134.0, 32.0];
+/// The FPS counter's row 2 (#545, mockup `perf.js` `editorHTML`): a STYLE switch where SHOW sits, its two halves
+/// (from `STYLE_SEG`'s left, each its width) and the Scale group moved and shortened to make room for it.
+const STYLE_BOX: [f32; 4] = [14.0, 64.0, 252.0, 32.0];
+const STYLE_SEG: (f32, [f32; 2]) = (102.0, [86.0, 76.0]);
+const PERF_SCALE_X: f32 = 272.0;
+const PERF_SLIDER_SPAN: (f32, f32) = (348.0, 478.0);
+const PERF_SLIDER_BOX: [f32; 4] = [344.0, 64.0, 86.0, 32.0];
 /// The buttons' row: top, height, gap (at the card's base height; an options block pushes it down by `opts_h`).
 const BUTTONS: (f32, f32, f32) = (98.0, 24.0, 10.0);
 /// The hint kind of OPTIONS: the O cap on the keyboard (the pad's View / Select button arrives as F4).
@@ -80,6 +87,7 @@ fn elem_options(e: HudElem) -> &'static [GfxRow] {
         HudElem::Splits => &[LiveGaps, CheckpointInfo, CheckpointDelay],
         HudElem::Messages => &[LapDelay, SectorDelta],
         HudElem::Plates => &[NamePlates, PlateFrame],
+        HudElem::Perf => &[PerfControls, PerfScope, PerfBack],
         _ => &[],
     }
 }
@@ -105,8 +113,24 @@ fn opt_label(r: GfxRow) -> &'static str {
         SectorDelta => "Sector",
         NamePlates => "Plates",
         PlateFrame => "Frame",
+        PerfControls => "Controls",
+        PerfScope => "Scope",
+        PerfBack => "Background",
         _ => "",
     }
+}
+
+/// Row 2's Show switch (the FPS counter's Style switch), its Scale slider and the box that takes the slider's pointer.
+fn show_box(e: HudElem) -> [f32; 4] {
+    if e == HudElem::Perf { STYLE_BOX } else { SHOW_BOX }
+}
+
+fn slider_span(e: HudElem) -> (f32, f32) {
+    if e == HudElem::Perf { PERF_SLIDER_SPAN } else { SLIDER_SPAN }
+}
+
+fn slider_box(e: HudElem) -> [f32; 4] {
+    if e == HudElem::Perf { PERF_SLIDER_BOX } else { SLIDER_BOX }
 }
 
 /// The card's extra height for the options block of piece `e` (0 when it has none).
@@ -279,7 +303,7 @@ fn snap_move(r: Rect, delta: (f32, f32), cw: f32) -> ((f32, f32), [Option<f32>; 
 fn bar_hits(d: Glass, top: f32, e: HudElem) -> Vec<(BarHit, [f32; 4])> {
     let x0 = 640.0 - BAR_W * 0.5;
     let at = |b: [f32; 4]| [d.x(x0 + b[0]), d.y(top + b[1]), d.d(b[2]), d.d(b[3])];
-    let mut out = vec![(BarHit::Prev, at(PREV)), (BarHit::Next, at(NEXT)), (BarHit::Snap, at(SNAP_BOX)), (BarHit::Show, at(SHOW_BOX)), (BarHit::Scale, at(SLIDER_BOX))];
+    let mut out = vec![(BarHit::Prev, at(PREV)), (BarHit::Next, at(NEXT)), (BarHit::Snap, at(SNAP_BOX)), (BarHit::Show, at(show_box(e))), (BarHit::Scale, at(slider_box(e)))];
     for i in 0..elem_options(e).len() {
         out.push((BarHit::Option(i), at(opt_cell(i))));
     }
@@ -293,9 +317,10 @@ fn bar_hits(d: Glass, top: f32, e: HudElem) -> Vec<(BarHit, [f32; 4])> {
 }
 
 /// The scale in percent the Scale slider shows for the pointer at canvas x `px` on the card whose top is `top`.
-fn slider_scale(d: Glass, px: f32, snap: bool) -> u32 {
+fn slider_scale(d: Glass, px: f32, snap: bool, e: HudElem) -> u32 {
     let x0 = 640.0 - BAR_W * 0.5;
-    let (t0, t1) = (d.x(x0 + SLIDER_SPAN.0), d.x(x0 + SLIDER_SPAN.1) - d.d(12.0 + 42.0));
+    let span = slider_span(e);
+    let (t0, t1) = (d.x(x0 + span.0), d.x(x0 + span.1) - d.d(12.0 + 42.0));
     let f = ((px - t0) / (t1 - t0)).clamp(0.0, 1.0);
     let v = ELEM_SCALE.0 as f32 + f * (ELEM_SCALE.1 - ELEM_SCALE.0) as f32;
     let step = if snap { SNAP_SCALE as f32 } else { 1.0 };
@@ -424,6 +449,8 @@ impl Game {
                     s.name_plates = 2;
                 }
             }
+            // the FPS counter shows with its key (#545)
+            HudElem::Perf => {}
         }
     }
 
@@ -435,7 +462,7 @@ impl Game {
         let e = ed.sel;
         // the cursor is in the options (O): up / down pick one, left / right / Enter change it, O / Esc go back to the
         // piece; the piece keys (Q / E) leave the options, any other key leaves the cursor where it is
-        let opts = elem_options(e);
+        let opts = self.live_options(e);
         if let Some(i) = ed.opt.take().filter(|_| !opts.is_empty()) {
             let i = i.min(opts.len() - 1);
             let leaves = matches!(k, KeyCode::KeyQ | KeyCode::KeyE | KeyCode::PageUp | KeyCode::PageDown | KeyCode::Tab);
@@ -529,6 +556,11 @@ impl Game {
         self.hud_edit_place(e, |l| l.scale = (l.scale as i32 + step).clamp(ELEM_SCALE.0 as i32, ELEM_SCALE.1 as i32) as u32);
     }
 
+    /// The options the cursor can be put in: none while the FPS counter is in its original style (#545).
+    fn live_options(&self, e: HudElem) -> &'static [GfxRow] {
+        if e == HudElem::Perf && self.settings.hud.perf_style == PerfStyle::Original { &[] } else { elem_options(e) }
+    }
+
     /// An option of the selected piece as the toolbar draws it: the HUD tab's value of that row (one source) and how
     /// plainly to draw it (0.4 for a row that does nothing with these settings).
     fn hud_edit_option(&self, row: GfxRow) -> (PauseVal, f32) {
@@ -552,6 +584,10 @@ impl Game {
 
     /// Show or hide the piece (H, the SHOW switch); the sound that goes with it.
     fn hud_edit_toggle_show(&mut self, e: HudElem) -> Option<u32> {
+        // the FPS counter has no Show switch: the same control flips its style (#545)
+        if e == HudElem::Perf {
+            return Some(self.hud_edit_option_change(GfxRow::PerfStyle, false));
+        }
         let r = self.race.as_ref()?;
         let on = !hud::elem_shown(self, r, e);
         self.hud_set_shown(e, on);
@@ -663,12 +699,23 @@ impl Game {
                 self.settings.hud.snap ^= true;
                 Some(if self.settings.hud.snap { ev::SWITCH_ON } else { ev::SWITCH_OFF })
             }
-            Some(Hit::Bar(BarHit::Show)) => self.hud_edit_toggle_show(e),
+            Some(Hit::Bar(BarHit::Show)) => {
+                // the Style switch's halves pick their style; a click on its label flips it
+                let at = |v: f32| d.x(640.0 - BAR_W * 0.5 + v);
+                let (seg, halves) = STYLE_SEG;
+                if e == HudElem::Perf && p[0] >= at(seg) {
+                    let want = if p[0] < at(seg + halves[0]) { PerfStyle::Original } else { PerfStyle::Modern };
+                    if self.settings.hud.perf_style == want { None } else { Some(self.hud_edit_option_change(GfxRow::PerfStyle, false)) }
+                } else {
+                    self.hud_edit_toggle_show(e)
+                }
+            }
             Some(Hit::Bar(BarHit::Scale)) => {
                 ed.drag = Some(Drag::Slider(e));
                 self.hud_edit_slider(e, p[0], d);
                 Some(ev::SELECT)
             }
+            Some(Hit::Bar(BarHit::Option(i))) if i >= self.live_options(e).len() => None,
             Some(Hit::Bar(BarHit::Option(i))) => {
                 // the left half of the control steps back, the right half forward (a switch toggles either way)
                 let row = elem_options(e)[i];
@@ -731,7 +778,7 @@ impl Game {
 
     /// The Scale slider at pointer x `px`.
     fn hud_edit_slider(&mut self, e: HudElem, px: f32, d: Glass) {
-        let scale = slider_scale(d, px, self.settings.hud.snap);
+        let scale = slider_scale(d, px, self.settings.hud.snap, e);
         self.hud_edit_place(e, |l| l.scale = scale.clamp(ELEM_SCALE.0, ELEM_SCALE.1));
     }
 
@@ -890,7 +937,8 @@ impl Game {
         let d = Glass::new(&canvas, px);
         let top = Self::hud_edit_bar_top(d, rects.get(ed.sel), ed.sel);
         let mut parts = self.race_parts(r);
-        parts.frost = Some(Self::scene_frost(size, |d| vec![(d.x(640.0 - BAR_W * 0.5), d.y(top), d.d(BAR_W), d.d(bar_h(ed.sel)))]));
+        let bar = Self::scene_frost(size, |d| vec![(d.x(640.0 - BAR_W * 0.5), d.y(top), d.d(BAR_W), d.d(bar_h(ed.sel)))]);
+        parts.frost = hud::perf_frost(self, r, size, Some(bar));
         let veil = self.ui_in(Batch::sharp_text(&self.assets, canvas, 1.0), |_, b| {
             let (w, h) = (b.canvas.w, b.canvas.h);
             let mut m = Mesh::default();
@@ -1015,6 +1063,45 @@ impl Game {
 
     /// The toolbar card with its top at design y `top`: the piece and its place, Show, Scale, stock or custom, and the
     /// four buttons with their keys.
+    /// The FPS counter's STYLE switch (#545, mockup `.seg`): ORIGINAL | MODERN, the style in use lit, with the orange
+    /// "changed" dot when it is not the default. `x0` = the card's left edge (design px), `mid` the row's middle.
+    fn hud_edit_style_switch(&self, b: &mut Batch, d: Glass, x0: f32, mid: f32) {
+        let (seg, halves) = STYLE_SEG;
+        let style = self.settings.hud.perf_style;
+        let (x, y, w, h) = (d.x(x0 + seg), mid - d.d(12.0), d.d(halves[0] + halves[1]), d.d(24.0));
+        let mut m = Mesh::default();
+        if style != Settings::default().hud.perf_style {
+            let dot = circle([x - d.d(8.0), mid], d.d(3.0));
+            m.halo(&dot, d.d(6.0), hex(G_ORANGE, 0.7));
+            m.fill(&dot, hex(G_ORANGE, 1.0), d.px);
+        }
+        let body = vec::rounded_rect(x, y, w, h, d.d(12.0));
+        m.fill(&body, [1.0, 1.0, 1.0, 0.05], d.px);
+        let on = style as usize;
+        let (lx, lw) = (x + d.d(on as f32 * halves[0]), d.d(halves[on]));
+        let lit = vec::rounded_rect(lx, y, lw, h, d.d(12.0));
+        m.halo(&lit, d.d(12.0), hex(0x50c8ff, 0.45));
+        let tint = |q: [f32; 2]| {
+            let t = ((q[1] - y) / h).clamp(0.0, 1.0);
+            let (a, c) = (hex(0x6fdcff, 1.0), hex(0x2aa6d4, 1.0));
+            [0, 1, 2, 3].map(|i| a[i] + (c[i] - a[i]) * t)
+        };
+        m.fill_with(&lit, &tint, d.px);
+        // the lit half is square where it meets the other
+        let inner = if on == 0 { lx + lw - d.d(12.0) } else { lx };
+        m.fill_with(&vec::rounded_rect(inner, y, d.d(12.0), h, 0.0), &tint, d.px);
+        m.stroke(&body, true, d.w(1.0), Ends::Round, hex(G_LINE, 0.4), d.px);
+        b.mesh(&m);
+        let mut at = x;
+        for (i, text) in PERF_STYLES.iter().enumerate() {
+            let st = d.font(HudFont::Glass, 12.0, 1.4, hex(if i == on { 0x04243a } else { G_DIM }, 1.0));
+            let text = text.to_uppercase();
+            let tw = b.font_width(HudFont::Glass, &text, &st) - st.tracking;
+            b.font_text(HudFont::Glass, &text, at + (d.d(halves[i]) - tw) * 0.5, d.cap_top(HudFont::Glass, 12.0, y, Some(24.0)), &st);
+            at += d.d(halves[i]);
+        }
+    }
+
     fn hud_edit_bar(&self, b: &mut Batch, d: Glass, r: &RaceState, ed: &HudEdit, top: f32) {
         let (x0, y0) = (640.0 - BAR_W * 0.5, top);
         let e = ed.sel;
@@ -1071,16 +1158,22 @@ impl Game {
         let label = d.font(HudFont::GlassMed, 13.0, 1.5, hex(G_DIM, 1.0));
         let lt = d.cap_top(HudFont::GlassMed, 13.0, mid - d.d(9.0), Some(18.0));
         let gw = self.hud_edit_glyph(b, d, KIND_SHOW, d.x(x0 + 20.0), mid);
-        b.font_text(HudFont::GlassMed, "SHOW", d.x(x0 + 20.0) + gw + d.d(6.0), lt, &label);
-        self.pause_control(b, d, &PauseVal::Switch(hud::elem_shown(self, r, e)), (d.x(x0 + 104.0), d.x(x0 + 196.0)), mid, true, 1.0);
-        let gw = self.hud_edit_glyph(b, d, 14, d.x(x0 + 212.0), mid);
+        let perf = e == HudElem::Perf;
+        b.font_text(HudFont::GlassMed, if perf { "STYLE" } else { "SHOW" }, d.x(x0 + 20.0) + gw + d.d(6.0), lt, &label);
+        if perf {
+            self.hud_edit_style_switch(b, d, x0, mid);
+        } else {
+            self.pause_control(b, d, &PauseVal::Switch(hud::elem_shown(self, r, e)), (d.x(x0 + 104.0), d.x(x0 + 196.0)), mid, true, 1.0);
+        }
+        let scale_x = if perf { PERF_SCALE_X } else { 212.0 };
+        let gw = self.hud_edit_glyph(b, d, 14, d.x(x0 + scale_x), mid);
         self.hud_edit_glyph(b, d, 15, d.x(x0 + 486.0), mid);
-        b.font_text(HudFont::GlassMed, "SCALE", d.x(x0 + 212.0) + gw + d.d(6.0), lt, &label);
+        b.font_text(HudFont::GlassMed, "SCALE", d.x(x0 + scale_x) + gw + d.d(6.0), lt, &label);
         let scale = lay.get(e).scale;
         let f = (scale - ELEM_SCALE.0) as f32 / (ELEM_SCALE.1 - ELEM_SCALE.0) as f32;
         // a stock layout shows its fit's size: 100 % until the first change freezes it
         let text = if lay.custom { format!("{scale}%") } else { "AUTO".to_string() };
-        self.pause_control(b, d, &PauseVal::Slider(if lay.custom { f } else { (100 - ELEM_SCALE.0) as f32 / (ELEM_SCALE.1 - ELEM_SCALE.0) as f32 }, text), (d.x(x0 + 300.0), d.x(x0 + 478.0)), mid, true, 1.0);
+        self.pause_control(b, d, &PauseVal::Slider(if lay.custom { f } else { (100 - ELEM_SCALE.0) as f32 / (ELEM_SCALE.1 - ELEM_SCALE.0) as f32 }, text), (d.x(x0 + slider_span(e).0), d.x(x0 + slider_span(e).1)), mid, true, 1.0);
         let tag = if lay.custom { "CUSTOM" } else { "STOCK" };
         let ts = d.font(HudFont::Glass, 13.0, 1.5, hex(if lay.custom { G_S1 } else { G_DIM }, 1.0));
         let tw = b.font_width(HudFont::Glass, tag, &ts) - ts.tracking;
@@ -1108,7 +1201,16 @@ impl Game {
             let ry = hy + d.d(OPT_HEAD * 0.5 - 2.0);
             m.dashed([hx, ry], [d.x(x0 + BAR_W - 20.0), ry], d.d(5.0), d.d(4.0), d.w(1.0), hex(G_LINE, 0.25), d.px);
             b.mesh(&m);
-            for (i, row) in opts.iter().enumerate() {
+            // the counter's original style has none of them (#545)
+            if self.live_options(e).is_empty() {
+                let st = d.font(HudFont::GlassMed, 12.0, 1.5, hex(G_DIM, 1.0));
+                let text = "THE ORIGINAL STYLE HAS NO OPTIONS";
+                let w = b.font_width(HudFont::GlassMed, text, &st) - st.tracking;
+                let top = d.y(y0 + OPT_TOP + OPT_HEAD);
+                let h = opts.len().div_ceil(2) as f32 * OPT_LINE;
+                b.font_text(HudFont::GlassMed, text, d.x(640.0) - w * 0.5, d.cap_top(HudFont::GlassMed, 12.0, top, Some(h)), &st);
+            }
+            for (i, row) in self.live_options(e).iter().enumerate() {
                 let c = opt_cell(i);
                 let (val, dim) = self.hud_edit_option(*row);
                 let (cx, cy, cw, ch) = (d.x(x0 + c[0]), d.y(y0 + c[1]), d.d(c[2]), d.d(c[3]));
@@ -1259,10 +1361,11 @@ mod tests {
         let d = glass();
         let x0 = 640.0 - BAR_W * 0.5;
         let (t0, t1) = (d.x(x0 + SLIDER_SPAN.0), d.x(x0 + SLIDER_SPAN.1) - d.d(54.0));
-        assert_eq!(slider_scale(d, t0 - 50.0, true), ELEM_SCALE.0);
-        assert_eq!(slider_scale(d, t1 + 50.0, true), ELEM_SCALE.1);
-        assert_eq!(slider_scale(d, (t0 + t1) * 0.5, false), (ELEM_SCALE.0 + ELEM_SCALE.1) / 2 + (ELEM_SCALE.0 + ELEM_SCALE.1) % 2);
-        assert_eq!(slider_scale(d, (t0 + t1) * 0.5, true) % SNAP_SCALE, 0);
+        let e = HudElem::Cluster;
+        assert_eq!(slider_scale(d, t0 - 50.0, true, e), ELEM_SCALE.0);
+        assert_eq!(slider_scale(d, t1 + 50.0, true, e), ELEM_SCALE.1);
+        assert_eq!(slider_scale(d, (t0 + t1) * 0.5, false, e), (ELEM_SCALE.0 + ELEM_SCALE.1) / 2 + (ELEM_SCALE.0 + ELEM_SCALE.1) % 2);
+        assert_eq!(slider_scale(d, (t0 + t1) * 0.5, true, e) % SNAP_SCALE, 0);
     }
 
     #[test]

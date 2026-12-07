@@ -213,7 +213,13 @@ fn fs_blur(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         // between a car and the world, so a sharp car is never "level" with the road it touches)
         let k = select(soft, 1e-3, s.car != c.car);
         let front = clamp(1.0 + (c.z - s.z) / k, 0.0, 1.0);
-        let back = clamp(1.0 + (s.z - c.z) / k, 0.0, 1.0);
+        // REMASTER (#790): a world pixel never sees a car through its own streak. The road under a car on screen is
+        // nearer than the car's rear, so a car tap there counted as background seen through a blurry foreground, and
+        // the road's long streak gathered the lit rear lip: a faint copy of it on the road where the ground is level
+        // in depth with the lip. The road slides under a car that keeps its place on screen, so the car never crosses
+        // those pixels; it still smears over the road by its own motion (`front`). [design choice: a thin world
+        // object passing in front of a car no longer turns see-through to the car at its blurred edge]
+        let back = select(clamp(1.0 + (s.z - c.z) / k, 0.0, 1.0), 0.0, s.car && !c.car);
         let w = front * cone(dist, ls) + back * cone(dist, lc) + cylinder(dist, ls) * cylinder(dist, lc) * 2.0;
         sum += textureLoad(scene, sx, 0) * (w / s.shade);
         wsum += w;
@@ -299,6 +305,20 @@ fn jet_shape(uv: vec2<f32>, n: vec3<f32>) -> vec4<f32> {
 }
 
 
+// REMASTER spark brightness, the twin of shader.wgsl `spark_shape` (keep both the same)
+const SPARK_WIDEN: f32 = 3.0;
+const SPARK_HALO: f32 = 0.3;
+fn spark_shape(across: f32, along: f32) -> f32 {
+    // (#823) a sub-pixel streak under MSAA is shaded at a pixel centre outside its triangle, where uv runs past 0..1:
+    // pow(negative, 1.5) is NaN, which the post pass drew black and the bloom as 60000 (a white glow round black cores)
+    let al = clamp(along, 0.0, 1.0);
+    let ac = clamp(across, -1.0, 1.0);
+    let fade = pow(al, 1.5) * smoothstep(1.0, 0.9, al);
+    let core = exp(-ac * ac * 6.0 * SPARK_WIDEN * SPARK_WIDEN);
+    let halo = SPARK_HALO * exp(-ac * ac * 3.0) * smoothstep(1.0, 0.6, abs(ac));
+    return (core + halo) * fade;
+}
+
 @fragment
 fn fs_spark(i: SparkOut) -> @location(0) vec4<f32> {
     if (i.clip.z > textureLoad(depth, vec2<i32>(i.clip.xy), 0) + 2e-5) {
@@ -310,7 +330,7 @@ fn fs_spark(i: SparkOut) -> @location(0) vec4<f32> {
         return vec4<f32>(pow(j.rgb, vec3<f32>(u.q.w)) * j.a * i.color.a * select(1.0, 4.0, hdr), 1.0);
     }
     let across = i.uv.y * 2.0 - 1.0;
-    let shape = exp(-across * across * 6.0) * pow(i.uv.x, 1.5) * smoothstep(1.0, 0.9, i.uv.x);
+    let shape = spark_shape(across, i.uv.x);
     let rgb = pow(i.color.rgb, vec3<f32>(u.q.w));
     return vec4<f32>(rgb * shape * i.color.a * select(1.0, 4.0, hdr), 1.0);
 }

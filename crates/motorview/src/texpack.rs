@@ -6,7 +6,7 @@
 //! `NAME.png` colour, `NAME_n.png` tangent-space normal (OpenGL, green up), `NAME_r.png`
 //! roughness (grey, 1 = rough) or `NAME_nr.png` = normal rgb + roughness in alpha (the layout
 //! of the carbon / tyre assets), `NAME_e.png` the night glow (#663: emissive RGB, black = none, alpha
-//! ignored; added on night versions only). Every part is optional. The contract: 09-remaster 9.37.
+//! ignored; added by the night weight, #852: a night track's own night too, times the recipe's `GlowGain`). Every part is optional. The contract: 09-remaster 9.37.
 
 use std::path::Path;
 
@@ -139,6 +139,41 @@ pub fn mapping(root: &Path, track: u32) -> std::collections::HashMap<String, Opt
     out
 }
 
+/// The recipe line key of a texture's night glow gain (`NAME GlowGain 3`, #852): the glow map's colour is multiplied by it
+/// where it is added (shader.wgsl `emit_gain`), so a neon tube can be drawn at 8-bit full and still reach the bloom. Default 1.
+pub const GLOW_GAIN_KEY: &str = "GlowGain";
+/// The range of `GlowGain` (motortex's slider takes the same).
+pub const GLOW_GAIN_RANGE: (f32, f32) = (0.0, 8.0);
+
+/// REMASTER night glow gain (#852): the textures whose recipe has a `NAME GlowGain x` line, by upper-case stem. Read from
+/// `motortex.cfg` like `mapping`: the track's pack folder, then the shared one; the first file that names a texture wins.
+pub fn glow_gain(root: &Path, track: u32) -> std::collections::HashMap<String, f32> {
+    let mut out = std::collections::HashMap::new();
+    for d in [format!("remaster/textures/track{track:02}"), "remaster/textures".to_string()] {
+        let Ok(b) = motor_data::fs::read(root, &format!("{d}/motortex.cfg")) else { continue };
+        for (name, v) in parse_glow_gain(&String::from_utf8_lossy(&b)) {
+            out.entry(name).or_insert(v);
+        }
+    }
+    out
+}
+
+/// `NAME GlowGain x` lines of a recipe, the value clamped to `GLOW_GAIN_RANGE`; a bad number is ignored.
+fn parse_glow_gain(text: &str) -> Vec<(String, f32)> {
+    let mut out = std::collections::BTreeMap::new();
+    for line in text.lines() {
+        let line = line.split("//").next().unwrap_or("").trim();
+        let mut w = line.split_whitespace();
+        let (Some(name), Some(key), Some(value)) = (w.next(), w.next(), w.next()) else { continue };
+        if key.eq_ignore_ascii_case(GLOW_GAIN_KEY) {
+            if let Some(v) = value.parse::<f32>().ok().filter(|v| v.is_finite()) {
+                out.insert(name.to_ascii_uppercase(), v.clamp(GLOW_GAIN_RANGE.0, GLOW_GAIN_RANGE.1));
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+
 /// The recipe line keys of a texture's glass (#694, motortex forge/recipe.rs): `NAME GlassRect X0,Y0,X1,Y1` marks the
 /// texture as glass (motortex writes its mask into `NAME_r.png`: roughness 0.02 on the panes), the rest tune it.
 pub const GLASS_RECT_KEY: &str = "GlassRect";
@@ -240,10 +275,12 @@ pub fn world_uv(pos: [f32; 3], n: [f32; 3], scale: [f32; 2]) -> [f32; 2] {
 pub struct Pack {
     pub size: u32,
     pub layers: Vec<Vec<u8>>,
-    /// #669 the night glow maps: flat panes from pictures of at most 512 px, so a smaller array than the
+    /// #669 the night glow maps: flat panes from pictures of at most `GLOW_MAX` px, so a smaller array than the
     /// pack's, outside its budget
     pub glow_size: u32,
     pub glow: Vec<Vec<u8>>,
+    /// #852 per glow layer, the recipe's `GlowGain` (a layer past the end, or an old pack: 1)
+    pub glow_gain: Vec<f32>,
     pub map: Vec<[i32; 3]>,
     /// per base texture layer, the World mapping scale (u, v) = texels per metre / the original's
     /// width, height; [0, 0] = its own UVs (#521)
@@ -326,8 +363,9 @@ pub fn layer_size(largest: u32, layers: usize) -> u32 {
 }
 
 /// #669 the edge of the night glow layers: the largest glow map's, a power of two in 256..`GLOW_MAX`.
-/// [design choice] 512: the glow maps are flat panes, the largest in the 2026 pack is 512 px.
-pub const GLOW_MAX: u32 = 512;
+/// [design choice] 1024 (#852: thin neon tubes on a 2048 px sign): the glow maps are flat panes, the largest of the other
+/// maps in the 2026 pack is 512 px, so those tracks' arrays stay at 512.
+pub const GLOW_MAX: u32 = 1024;
 pub fn glow_size(largest: u32) -> u32 {
     largest.max(1).next_power_of_two().clamp(256, GLOW_MAX)
 }
@@ -414,7 +452,8 @@ mod tests {
         assert_eq!(glow_size(100), 256);
         assert_eq!(glow_size(300), 512);
         assert_eq!(glow_size(512), 512);
-        assert_eq!(glow_size(1024), 512);
+        assert_eq!(glow_size(1024), 1024);
+        assert_eq!(glow_size(2048), 1024);
     }
 
     /// #694 the day glass: a texture with a `GlassRect` is a frameless style, its values clamped; tuning alone is nothing
@@ -440,6 +479,12 @@ mod tests {
         let mut m = parse_mapping(r);
         m.sort_by(|a, b| a.0.cmp(&b.0));
         assert_eq!(m, vec![("WALL".to_string(), None), ("_BRICK3".to_string(), Some(22.5))]);
+    }
+
+    #[test]
+    fn glow_gain_lines() {
+        let r = "_club28 GlowGain 3 // neon\nWALL GlowGain 99\nBAD GlowGain x\nROAD1 Density 9\n";
+        assert_eq!(parse_glow_gain(r), vec![("WALL".to_string(), 8.0), ("_CLUB28".to_string(), 3.0)]);
     }
 
     #[test]

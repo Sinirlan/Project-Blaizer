@@ -39,6 +39,10 @@ motor_tune::tunable! {
 
 /// How often the browser is asked again while the session is not listed yet.
 const LIST_EVERY_MS: u64 = 500;
+
+/// #788: a player's `COMPILING` flag shows on the loading screen once it has been up this long, so a warm cache's quick
+/// build does not flash it [design choice]
+const COMPILING_MARK_MS: u64 = 1000;
 /// States kept between two `race_frame`s (a frame that does not step the race, such as a pause screen).
 const INBOX_MAX: usize = 256;
 
@@ -151,6 +155,8 @@ pub struct NetPlan {
     pub server: SocketAddr,
     /// open the session (with track, laps and min_players) instead of joining it from the browser
     pub create: bool,
+    /// the session to create or join by its name; empty when joining (not `create`, `daily` or `rejoin`): the first open
+    /// one (`joins_any`, #818)
     pub session: String,
     pub password: String,
     /// the game's numbers (`--track`, `--car`)
@@ -174,6 +180,25 @@ pub struct NetPlan {
     /// #578: enter the weekly room (`DAILY_ID`) instead of a session; a plan's player (not manual) then starts one run
     /// by itself (`--net-daily`), as it readies up for one race
     pub daily: bool,
+}
+
+impl NetPlan {
+    /// #818 (`--net-join-any`): join the first session that is open (in its lobby, not full, not locked unless a password
+    /// is given; the server lists them by id) instead of one by its name; while none is, keep browsing.
+    pub fn joins_any(&self) -> bool {
+        !self.manual && !self.create && !self.daily && self.rejoin.is_none() && self.session.is_empty()
+    }
+
+    /// Whether `e` is a session this plan joins from the browser: the one by its name, or (`joins_any`) an open one.
+    fn wants(&self, e: &SessionEntry) -> bool {
+        if e.id == DAILY_ID {
+            return false;
+        }
+        if !self.joins_any() {
+            return e.name == self.session;
+        }
+        e.phase == Phase::Lobby && e.players < e.max_players && (!e.locked || !self.password.is_empty())
+    }
 }
 
 /// #578 (our design): the weekly room as this game knows it. The card and the tables come outside the room too.
@@ -342,6 +367,8 @@ pub enum NetStage {
 pub enum LoadMark {
     Loaded,
     Loading,
+    /// #788: still loading, and its game builds its shaders (it may not be heard from for a while)
+    Compiling,
     Gone,
 }
 
@@ -438,12 +465,17 @@ pub struct NetPlayer {
     go_ms: Option<u64>,
     readied: bool,
     raced: bool,
+    /// #818 (`stay_on`): ready again for the next race in the room, and whenever the server un-readies this player
+    stay: bool,
     next_list_ms: u64,
     /// the `Sessions` messages of the list being received (a long list comes as several)
     listing: Vec<SessionEntry>,
     next_send_ms: u64,
     sent_laps: u8,
     sent_finish: bool,
+    /// #835: the player's profile as the game last gave it, and the one the server was last sent
+    profile: Option<Profile>,
+    sent_profile: Option<Profile>,
     inbox: Vec<(u8, [u8; STATE_BYTES])>,
     /// by slot: the player is out of the race (it passes through the others for good)
     gone: [bool; MAX_PLAYERS],
@@ -475,6 +507,11 @@ pub struct NetPlayer {
     run_week: Option<u8>,
     /// #578: the run's best-lap ghosts by `GhostKind`
     tape_ghosts: [Option<TapeGhost>; GHOSTS],
+    /// #788: this load's `Compiling` went to the server
+    compiling_sent: bool,
+    /// #788: by grid slot, since when (local time) the room has flagged the player as compiling; the time of the last poll
+    compiling_since: [Option<u64>; MAX_PLAYERS],
+    poll_ms: u64,
 }
 
 /// #554: where a rejoining car resumes: the server's count of its laps and its newest state.
@@ -505,11 +542,14 @@ impl NetPlayer {
             go_ms: None,
             readied: false,
             raced: false,
+            stay: false,
             next_list_ms: 0,
             listing: Vec::new(),
             next_send_ms: 0,
             sent_laps: 0,
             sent_finish: false,
+            profile: None,
+            sent_profile: None,
             inbox: Vec::new(),
             gone: [false; MAX_PLAYERS],
             slow: [false; MAX_PLAYERS],
@@ -527,6 +567,9 @@ impl NetPlayer {
             seat_reset: [false; MAX_PLAYERS],
             run_week: None,
             tape_ghosts: Default::default(),
+            compiling_sent: false,
+            compiling_since: [None; MAX_PLAYERS],
+            poll_ms: 0,
         }
     }
 
@@ -610,7 +653,8 @@ impl NetPlayer {
 
     /// The loading barrier by grid slot (#552): this game once it has said `loaded`, the others by the room's
     /// `LOADED` flag (the server sends a room whenever somebody loads). A player who is not in the room any more,
-    /// or whose seat the server gave up (`Out`), is `Gone`. Once the start is set everybody that is left has loaded.
+    /// or whose seat the server gave up (`Out`), is `Gone`. Once the start is set everybody that is left has loaded. #788: one
+    /// the room has flagged `COMPILING` for over `COMPILING_MARK_MS` is `Compiling`.
     pub fn load_marks(&self) -> Vec<LoadMark> {
         // #578: a weekly run waits for nobody: the others are on the track already, or their seats are empty
         if self.run {
@@ -627,6 +671,8 @@ impl NetPlayer {
                     LoadMark::Gone
                 } else if self.me == Some(slot) && self.stage != NetStage::Loading || self.go_ms.is_some() || member.is_some_and(|p| p.loaded()) {
                     LoadMark::Loaded
+                } else if self.compiling_since[slot].is_some_and(|t| self.poll_ms.saturating_sub(t) > COMPILING_MARK_MS) {
+                    LoadMark::Compiling
                 } else {
                     LoadMark::Loading
                 }
@@ -685,9 +731,34 @@ impl NetPlayer {
         self.client.send(ClientMsg::SetPassword(password.chars().take(PASSWORD_CHARS).collect()));
     }
 
-    /// In a room (the server refuses it during a race): ready, or not ready.
+    /// In a room (the server refuses it during a race): ready, or not ready. A profile that changed goes first.
     pub fn set_ready(&mut self, on: bool) {
+        self.send_profile();
         self.client.send(ClientMsg::SetReady(on));
+    }
+
+    /// #835: the player's team, gearbox, controller and paint for the race report. Sent now (queued behind the `Hello`
+    /// before the welcome) when it differs from what the server has.
+    pub fn set_profile(&mut self, profile: Profile) {
+        self.profile = Some(profile);
+        self.send_profile();
+    }
+
+    /// #835: the device the player drives with now (each race frame). Sent with the next ready or finish, not at once.
+    /// Design choice: the report names the device the player finished with.
+    pub fn set_controller(&mut self, controller: Controller) {
+        if let Some(p) = &mut self.profile {
+            p.controller = controller;
+        }
+    }
+
+    fn send_profile(&mut self) {
+        if self.profile.is_some() && self.profile != self.sent_profile {
+            self.sent_profile.clone_from(&self.profile);
+            if let Some(p) = self.profile.clone() {
+                self.client.send(ClientMsg::Profile(p));
+            }
+        }
     }
 
     /// In a room, while not ready: the car (the game's `id`).
@@ -727,6 +798,23 @@ impl NetPlayer {
         self.record = Some(name.to_owned());
     }
 
+    /// A player on a plan (#818, the bot's `--stay`): stay in the room after the results and race again, readying up
+    /// whenever the room is in its lobby and this player is not ready (also after the server un-readies everybody).
+    pub fn stay_on(&mut self) {
+        self.stay = true;
+    }
+
+    /// #818: send `SetReady(true)` when the room (in its lobby) has this player not ready. The server's next `Room`
+    /// has it ready, so this sends once per change.
+    fn ready_if_not(&mut self) {
+        let me = self.client.player();
+        let unready = self.client.room().is_some_and(|r| r.phase == Phase::Lobby && r.players.iter().any(|p| Some(p.id) == me && !p.ready));
+        if unready {
+            self.readied = true;
+            self.client.send(ClientMsg::SetReady(true));
+        }
+    }
+
     /// The recording of the last race (`NetNote::TapeReady`), if the server offered one.
     pub fn tape_offer(&self) -> Option<(u32, u32)> {
         self.tape
@@ -750,6 +838,16 @@ impl NetPlayer {
         self.client.send(ClientMsg::Chat(text.chars().take(CHAT_CHARS).collect()));
     }
 
+    /// #788: this game is about to build its shaders at the loading barrier, which can hold its frames (and so its
+    /// connection) for tens of seconds: the server is told once per load, so it waits up to its load timeout for a silent
+    /// game instead of its seat timeout, and the others see it compiling.
+    pub fn compiling(&mut self) {
+        if self.stage == NetStage::Loading && !self.compiling_sent {
+            self.compiling_sent = true;
+            self.client.send(ClientMsg::Compiling);
+        }
+    }
+
     /// The race is loaded (the loading barrier).
     pub fn loaded(&mut self) {
         if self.stage == NetStage::Loading {
@@ -764,14 +862,25 @@ impl NetPlayer {
         for ev in self.client.poll(now_ms) {
             self.on_event(now_ms, ev, &mut notes);
         }
+        // #788: who the room flags as compiling, and since when
+        let room = self.client.room();
+        for (slot, since) in self.compiling_since.iter_mut().enumerate() {
+            let flagged = self.grid.get(slot).is_some_and(|g| room.is_some_and(|r| r.players.iter().any(|p| p.id == g.player && p.compiling())));
+            *since = if flagged { Some(since.unwrap_or(now_ms)) } else { None };
+        }
+        self.poll_ms = now_ms;
         if self.stage == NetStage::Browsing && now_ms >= self.next_list_ms {
             self.next_list_ms = now_ms + LIST_EVERY_MS;
             self.client.send(ClientMsg::ListSessions);
         }
         // the lobby's race is over and the room is back in its lobby phase: the room again (whichever of the results
         // and the room reached this game first)
-        if self.plan.manual && self.stage == NetStage::Done && self.client.room().is_some_and(|r| r.phase == Phase::Lobby) {
+        if (self.plan.manual || self.stay) && self.stage == NetStage::Done && self.client.room().is_some_and(|r| r.phase == Phase::Lobby) {
             self.stage = NetStage::InRoom;
+            // #818: the room's lobby again: ready for the next race
+            if self.stay && !self.plan.manual {
+                self.ready_if_not();
+            }
         }
         notes
     }
@@ -828,7 +937,7 @@ impl NetPlayer {
                     if last {
                         notes.push(NetNote::Sessions(std::mem::take(&mut self.listing)));
                     }
-                } else if let (NetStage::Browsing, Some(e)) = (self.stage, entries.iter().find(|e| e.id != DAILY_ID && e.name == self.plan.session)) {
+                } else if let (NetStage::Browsing, Some(e)) = (self.stage, entries.iter().find(|e| self.plan.wants(e))) {
                     self.client.send(ClientMsg::JoinSession { id: e.id, password: self.plan.password.clone(), car: self.plan.car });
                 }
             }
@@ -845,6 +954,8 @@ impl NetPlayer {
                     }
                     self.readied = true;
                     self.client.send(ClientMsg::SetReady(true));
+                } else if self.stay && !self.plan.manual && room.phase == Phase::Lobby && self.stage == NetStage::InRoom {
+                    self.ready_if_not();
                 }
             }
             ServerMsg::Refuse(why) => {
@@ -907,6 +1018,7 @@ impl NetPlayer {
                 self.respawns = [Respawns::default(); MAX_PLAYERS];
                 self.resume = None;
                 self.stage = NetStage::Loading;
+                self.compiling_sent = false;
                 self.keep_seat();
             }
             ServerMsg::Resync { player, track, laps, weather, go_ms, cars, own } => self.on_resync(player, (track, laps, weather), go_ms, &cars, own, notes),
@@ -1080,6 +1192,7 @@ impl NetPlayer {
         };
         self.resume = Some(Rejoined { progress, own });
         self.stage = NetStage::Loading;
+        self.compiling_sent = false;
         self.keep_seat();
         if let Some(go_ms) = go_ms {
             notes.push(NetNote::Start { go_ms });
@@ -1236,6 +1349,8 @@ impl NetPlayer {
         }
         if let (Some(ms), false) = (p.finished_ms, self.sent_finish) {
             self.sent_finish = true;
+            // #835: the controller it finished with goes ahead of the finish (the same reliable channel, in order)
+            self.send_profile();
             self.client.send(ClientMsg::Finished { ms });
         }
     }
@@ -1278,7 +1393,7 @@ pub struct NetFlags {
 }
 
 impl NetFlags {
-    pub const USAGE: &'static str = "(--net-server HOST[:PORT] | --net-host PORT | --net-lan) (--net-create NAME [--net-track N] [--net-laps N] [--net-min-players N] [--net-weather dry|light|heavy|random] | --net-join NAME | --net-daily) [--net-password P] [--net-lag MS] [--net-loss PERCENT] [--net-cut AT_MS,LEN_MS] [--net-seat-file F] | --net-rejoin F [--net-seat-file F]";
+    pub const USAGE: &'static str = "(--net-server HOST[:PORT] | --net-host PORT | --net-lan) (--net-create NAME [--net-track N] [--net-laps N] [--net-min-players N] [--net-weather dry|light|heavy|random] | --net-join NAME | --net-join-any | --net-daily) [--net-password P] [--net-lag MS] [--net-loss PERCENT] [--net-cut AT_MS,LEN_MS] [--net-seat-file F] | --net-rejoin F [--net-seat-file F]";
 
     /// Take `flag` if it is one of these; its value comes from `val`. False for any other flag.
     pub fn take(&mut self, flag: &str, val: &mut dyn FnMut(&str) -> Result<String, String>) -> Result<bool, String> {
@@ -1292,6 +1407,8 @@ impl NetFlags {
             "--net-daily" => self.daily = true,
             "--net-create" => self.create = Some(val(flag)?),
             "--net-join" => self.join = Some(val(flag)?),
+            // #818: the first open session
+            "--net-join-any" => self.join = Some(String::new()),
             "--net-password" => self.password = val(flag)?,
             "--net-track" => self.track = Some(num(flag, val(flag)?)?),
             "--net-laps" => self.laps = Some(num(flag, val(flag)?)?),
@@ -1348,7 +1465,7 @@ impl NetFlags {
         }
         let (server, handle) = match (self.host, &self.server) {
             (None, None) if self.lan => {
-                let name = self.join.as_deref().ok_or("--net-lan finds a session to join: --net-join NAME")?;
+                let name = self.join.as_deref().filter(|n| !n.is_empty()).ok_or("--net-lan finds a session to join: --net-join NAME")?;
                 (lan_find(name, 5000)?, None)
             }
             (Some(port), _) => {
@@ -1370,7 +1487,7 @@ impl NetFlags {
             (Some(n), None, false) => (true, n.clone()),
             (None, Some(n), false) => (false, n.clone()),
             (None, None, true) => (false, String::new()),
-            _ => return Err("--net-create NAME, --net-join NAME or --net-daily (one of them) is needed".into()),
+            _ => return Err("--net-create NAME, --net-join NAME, --net-join-any or --net-daily (one of them) is needed".into()),
         };
         let plan = NetPlan { server, create, session, password: self.password.clone(), track: self.track.unwrap_or(track), laps: self.laps.unwrap_or(laps), min_players: self.min_players.unwrap_or(2), car, weather: self.weather, link, manual: false, rejoin: None, seat_file: self.seat_file.clone(), daily: self.daily };
         Ok((plan, handle))

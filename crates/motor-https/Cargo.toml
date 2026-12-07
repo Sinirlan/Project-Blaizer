@@ -1,0 +1,10 @@
+[package]
+name = "motor-https"
+description = "What Motorhead's small HTTPS posters share (#784, #835): a secret that never prints, the ureq agent and what an answer's status means."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+# HTTPS (rustls; no gzip: the answers are a few bytes)
+ureq = { version = "3.6", default-features = false, features = ["rustls"] }

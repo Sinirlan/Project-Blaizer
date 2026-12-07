@@ -1,0 +1,24 @@
+[package]
+name = "motor-discord"
+description = "Motorhead's weekly challenge in a Discord channel (#784): motorhead-discord follows the server's feed file and posts to a webhook."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "motorhead-discord"
+path = "src/main.rs"
+
+[dependencies]
+motor-version = { path = "../motor-version" }
+motor-https = { path = "../motor-https" }
+serde_json = "1"
+# HTTPS to the webhook (the agent comes from motor-https)
+ureq = { version = "3.6", default-features = false, features = ["rustls"] }
+# the cards (phase 4): 2D drawing and PNG in and out, glyph outlines of the game's fonts
+tiny-skia = "0.11"
+ab_glyph = "0.2"
+
+[dev-dependencies]
+# the server's own feed lines, so that what it writes and what the poster reads stay one format
+motor-net = { path = "../motor-net" }

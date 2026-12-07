@@ -34,6 +34,13 @@ pub(super) const E_CREATE_NAME: usize = 26;
 pub(super) const E_CREATE_PW: usize = 27;
 pub(super) const E_JOIN_PW: usize = 28;
 
+/// The Remaster Multi page's own text fields (`multi_field` / `multi_edit_key`): the 20..=29 block and the ADD / EDIT SERVER
+/// Port row (#721). A new field id outside the block must be listed here, or `Game::edit_field` sends its typing to the
+/// player name.
+pub(crate) fn multi_owns(row: usize) -> bool {
+    (EDIT_FIRST..=EDIT_LAST).contains(&row) || row == E_BOOK_PORT
+}
+
 /// #707: a password field (drawn as dots): its text is not copied or cut to the clipboard.
 pub(crate) fn is_password(row: usize) -> bool {
     matches!(row, E_HOST_PW | E_DIRECT_PW | E_CREATE_PW | E_JOIN_PW)
@@ -615,6 +622,10 @@ impl Game {
             if let Some(line) = line {
                 self.room_say(None, line.to_owned());
             }
+            // #787: the car stepped to was not taken: back to the one the room has
+            if matches!(why, Reason::CarMissing | Reason::CarNotAllowed) {
+                self.room_car_refused();
+            }
             return;
         }
         let pending = self.multi.pending.clone();
@@ -1131,6 +1142,19 @@ impl Game {
             self.load_facts = Some(self.load_facts());
             return Ok(());
         }
+        // #788 the shader line, quick and slow, over a network race's players
+        if state == "loading-shaders" || state == "loading-compiling" {
+            (self.load_demo, self.game_type, self.net) = (Some(3), GameType::Multi, None);
+            self.shader_demo = Some(ShaderWait { cold: state == "loading-compiling", secs: 12 });
+            self.load_facts = Some(self.load_facts());
+            return Ok(());
+        }
+        // #788 a network race's players card with one player building its shaders (and this game's own load done)
+        if state == "loading-peer-compiling" {
+            (self.load_demo, self.load_demo_compiling, self.game_type, self.net) = (Some(6), true, GameType::Multi, None);
+            self.load_facts = Some(self.load_facts());
+            return Ok(());
+        }
         if let Some(k) = state.strip_prefix("loading") {
             let k = k.strip_prefix(':').map_or(Ok(6), str::parse::<usize>).map_err(|_| format!("--multi-state {state}: loading:K needs a number"))?;
             (self.load_demo, self.game_type, self.net) = (Some(k.min(8)), GameType::Multi, None);
@@ -1264,5 +1288,20 @@ impl Game {
             other => return Err(format!("--multi-state {other}: not a state of the Multi page")),
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod routing_tests {
+    use super::super::multi_classic::{classic_owns, E_BOOK_ADDR, E_BOOK_DESC, E_BOOK_PORT};
+    use super::*;
+
+    /// Every field `multi_field` knows must be routed to it (the Port row of #721 was not: its typing went to the player name).
+    #[test]
+    fn every_multi_field_is_routed() {
+        let ids = [E_HOST_NAME, E_HOST_PW, E_HOST_PORT, E_DIRECT_ADDR, E_DIRECT_PW, E_CREATE_NAME, E_CREATE_PW, E_JOIN_PW, E_BOOK_DESC, E_BOOK_ADDR, E_BOOK_PORT];
+        for id in ids {
+            assert!(multi_owns(id) || classic_owns(id), "field {id} is not routed to the Multi page");
+        }
     }
 }

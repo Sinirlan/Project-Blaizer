@@ -82,8 +82,256 @@ motor_tune::tunable! {
     RAIN_HIGH_DB: f32 = -0.8;
 }
 
-/// Rain (#201): the rain loop, embedded. `assets/audio/rain/rain_loop.wav`: "Rain (loopable)" by Ylmir (OpenGameArt,
-/// CC0), loop 3, 24 s cut and crossfaded into a seamless mono loop (`assets/audio/rain/LICENSE.md`).
+motor_tune::tunable! {
+    /// Water (#776, REMASTER, our design): the swish loop's level, a tyre in a shallow puddle at full speed (`WATER_FULL_SPEED`),
+    /// times the effects volume [I].
+    /// range: 0..2
+    /// area: Audio/Water
+    WATER_SWISH_LEVEL: f32 = 0.55;
+    /// Water: the wash loop's level, a tyre ploughing deep water (`WATER_DEEP_HI`) at full speed [I].
+    /// range: 0..2
+    /// area: Audio/Water
+    WATER_WASH_LEVEL: f32 = 0.8;
+    /// Water: a splash's level, a wheel running into a puddle at full speed (a fifth of it at a crawl) [I].
+    /// range: 0..2
+    /// area: Audio/Water
+    WATER_SPLASH_LEVEL: f32 = 0.8;
+    /// Water: a plunge's level, a wheel running into deep water at full speed [I].
+    /// range: 0..2
+    /// area: Audio/Water
+    WATER_PLUNGE_LEVEL: f32 = 1.0;
+    /// Water: the depth where the deep-water wash starts; it is full at `WATER_DEEP_HI` (the shallow swish is full from the drawn
+    /// puddle's 8 mm, `roadwater::puddle_of`) [design choice: the aquaplaning starts at 5 mm, `WATER_FLOAT_DEPTH_LO`].
+    /// range: 0.003..0.1
+    /// unit: m
+    /// area: Audio/Water
+    WATER_DEEP_LO: f32 = 0.012;
+    /// Water: the depth where the wash is full (the road's water stops at 12 cm, `WATER_GULLY`).
+    /// range: 0.005..0.12
+    /// unit: m
+    /// area: Audio/Water
+    WATER_DEEP_HI: f32 = 0.05;
+    /// Water: the car's speed below which its water is silent [design choice].
+    /// range: 0..20
+    /// unit: m/s
+    /// area: Audio/Water
+    WATER_MIN_SPEED: f32 = 2.0;
+    /// Water: the car's speed from which its water sounds are full (30 m/s = 108 km/h) [design choice].
+    /// range: 5..80
+    /// unit: m/s
+    /// area: Audio/Water
+    WATER_FULL_SPEED: f32 = 30.0;
+    /// Water: the shortest time between two splashes of one car (its four wheels into the same puddle sound as one) [design choice].
+    /// range: 0..1
+    /// unit: s
+    /// area: Audio/Water
+    WATER_SPLASH_GAP: f32 = 0.12;
+    /// Water: the share of the water sounds heard from the in-car and bumper cameras [I].
+    /// range: 0..1
+    /// area: Audio/Water
+    WATER_INSIDE: f32 = 0.5;
+    /// Water: the low-pass of the water sounds heard from the in-car and bumper cameras (through the body) [I].
+    /// range: 300..16000
+    /// unit: Hz
+    /// area: Audio/Water
+    WATER_INSIDE_LP_HZ: f32 = 2500.0;
+    /// Water: another car's water sounds as a share of the same sounds of the car you hear, before they are placed by
+    /// distance and direction like its engine (full up to 10 m, silent from 100 m) [I].
+    /// range: 0..2
+    /// area: Audio/Water
+    WATER_AI_LEVEL: f32 = 1.0;
+    /// Water: the most splashes and plunges a second of all the other cars together (the loudest go first), so a pack in
+    /// the rain does not turn into a rattle [design choice].
+    /// range: 0..30
+    /// unit: 1/s
+    /// area: Audio/Water
+    WATER_AI_SPLASH_RATE: f32 = 5.0;
+}
+
+/// Water (#776, REMASTER): the voice glide of the swish and wash loops (s), so the per-frame level and pitch do not zipper.
+const WATER_GLIDE_S: f32 = 0.06;
+/// Water: a loop held at no level this long is stopped (s); stopping at once would cut its glide short (a click).
+const WATER_QUIET_S: f32 = 0.4;
+/// Water: the other cars' splashes the limiter saves up while none fire (two cars into water at once are both heard).
+const WATER_AI_BURST: f32 = 2.0;
+/// Water: another car's splash this loud (before the effects volume) needs only one place in the limiter; a quieter one waits for
+/// more, so the far cars do not use up the near ones' places.
+const WATER_AI_LOUD: f32 = 0.3;
+/// Water: another car's splash quieter than this (before the effects volume) is not played and takes no place in the limiter.
+const WATER_AI_FLOOR: f32 = 0.03;
+
+/// Water (#776, REMASTER): the synthesized water sounds (`motor_audio::splash`) as voice clips, made once.
+struct WaterSet {
+    swish: Clip,
+    wash: Clip,
+    splash: [Clip; 4],
+    plunge: [Clip; 2],
+}
+
+fn water_set() -> &'static WaterSet {
+    static SET: std::sync::OnceLock<WaterSet> = std::sync::OnceLock::new();
+    SET.get_or_init(|| {
+        let c = motor_audio::splash::WaterClips::make();
+        let clip = |x: Vec<f32>, glide: f32| Clip { rate: motor_audio::splash::RATE, data: std::sync::Arc::new(x), loop_points: None, interp: motor_audio::Interp::Sinc, glide };
+        let [s0, s1, s2, s3] = c.splash;
+        let [p0, p1] = c.plunge;
+        WaterSet {
+            swish: clip(c.swish, WATER_GLIDE_S),
+            wash: clip(c.wash, WATER_GLIDE_S),
+            splash: [s0, s1, s2, s3].map(|x| clip(x, 0.0)),
+            plunge: [p0, p1].map(|x| clip(x, 0.0)),
+        }
+    })
+}
+
+/// Water (#776): what the water sounds did in a race, for `--record-audio`'s report: the car you hear, then the others.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WaterStats {
+    pub splashes: u32,
+    pub plunges: u32,
+    /// seconds the swish / wash loop was heard (level over 0.02 before the effects volume)
+    pub swish_s: f32,
+    pub wash_s: f32,
+    /// the deepest water under a wheel of the car heard (m)
+    pub deepest: f32,
+    /// the other cars: splashes and plunges played, those the limiter held back, car-seconds of their loops heard
+    pub other_splashes: u32,
+    pub other_plunges: u32,
+    pub other_held: u32,
+    pub other_loop_s: f32,
+}
+
+/// Water (#776): one car's water sounds: its swish and wash loops, how long each has been at no level, the splash and plunge
+/// triggers per wheel (armed while the wheel is out of the water, fired when it is in), the time since its last splash.
+#[derive(Default)]
+struct CarWater {
+    swish: Option<VoiceId>,
+    wash: Option<VoiceId>,
+    quiet: [f32; 2],
+    /// false until the car's water was first read (new in hearing, a cut): its triggers are set from the water without firing
+    primed: bool,
+    shallow_armed: [bool; 4],
+    deep_armed: [bool; 4],
+    since: f32,
+}
+
+impl CarWater {
+    /// The one-shot of this frame, (a plunge, the wheel). A wheel's trigger is armed while it is out of the water (under a
+    /// fifth of the ramp) and fires once it is half in; four wheels into one puddle make one splash (`gap` s), deep water a
+    /// plunge. A car not `moving` makes none; `cut` (a camera cut) and the first frame only set the triggers.
+    fn trigger(&mut self, shallow: [f32; 4], deep: [f32; 4], cut: bool, moving: bool, gap: f32, dt: f32) -> Option<(bool, usize)> {
+        self.since += dt;
+        if !self.primed || cut {
+            self.shallow_armed = shallow.map(|s| s < 0.2);
+            self.deep_armed = deep.map(|d| d < 0.2);
+            self.primed = true;
+            return None;
+        }
+        let mut fire: Option<(bool, usize)> = None;
+        for k in 0..4 {
+            self.shallow_armed[k] |= shallow[k] < 0.2;
+            self.deep_armed[k] |= deep[k] < 0.2;
+            if self.deep_armed[k] && deep[k] >= 0.5 {
+                (self.deep_armed[k], self.shallow_armed[k]) = (false, false);
+                fire = Some((true, k));
+            } else if self.shallow_armed[k] && shallow[k] >= 0.5 {
+                self.shallow_armed[k] = false;
+                fire = fire.or(Some((false, k)));
+            }
+        }
+        let fire = fire.filter(|&(plunge, _)| moving && (plunge || self.since >= gap));
+        if fire.is_some() {
+            self.since = 0.0;
+        }
+        fire
+    }
+}
+
+/// Water (#776): what is under a car's wheels now.
+struct Wading {
+    /// per wheel (FL, FR, BR, BL): how much it is in a puddle (the drawn one's 3..8 mm ramp) and in deep water
+    shallow: [f32; 4],
+    deep: [f32; 4],
+    /// the deepest water under a wheel (m)
+    depth: f32,
+    /// 0..1 of `WATER_MIN_SPEED`..`WATER_FULL_SPEED`
+    speed: f32,
+    /// the swish and the wash loop: (volume before the effects volume, pitch)
+    swish: (f32, f32),
+    wash: (f32, f32),
+}
+
+impl Wading {
+    fn of(race: &Race, car: &motor_sim::car::Car) -> Wading {
+        let (mut shallow, mut deep, mut depth) = ([0.0f32; 4], [0.0f32; 4], 0.0f32);
+        for k in 0..4 {
+            if let (true, Some((p, _))) = (car.wheel_contact[k], car.wheel_ground[k]) {
+                let d = race.water_depth_at(p);
+                depth = depth.max(d);
+                shallow[k] = crate::roadwater::puddle_of(d);
+                deep[k] = smoothstep(WATER_DEEP_LO.get(), WATER_DEEP_HI.get(), d);
+            }
+        }
+        let (lo, full) = (WATER_MIN_SPEED.get(), WATER_FULL_SPEED.get());
+        let speed = ((car.vel.z.abs() - lo) / (full - lo).max(0.1)).clamp(0.0, 1.0);
+        let (a, b) = (shallow.iter().copied().fold(0.0, f32::max), deep.iter().copied().fold(0.0, f32::max));
+        let float = car.wheel_float.iter().sum::<f32>() * 0.25;
+        // the loops [design choice]: the swish brightens with speed and gives way to the wash in deep water; the wash drops
+        // with depth and rises towards a hiss as the tyres aquaplane
+        let swish = (WATER_SWISH_LEVEL.get() * a * speed.powf(0.7) * (1.0 - 0.5 * b), 0.8 + 0.4 * speed);
+        let wash = (WATER_WASH_LEVEL.get() * b * speed, (0.85 + 0.3 * speed) * (1.0 - 0.2 * b) * (1.0 + 0.3 * float));
+        Wading { shallow, deep, depth, speed, swish, wash }
+    }
+}
+
+/// Water (#776): a splash or plunge about to play.
+struct Splash {
+    plunge: bool,
+    /// before the effects volume
+    volume: f32,
+    pan: f32,
+    /// the pitch the car's speed and its Doppler give, before the variant's own
+    pitch: f32,
+    tone: Option<Tone>,
+    /// to the reverb, with the bus on
+    send: f32,
+}
+
+/// Water (#776): the lower of two low-pass corners (Hz), 0 being no filter.
+fn lower_corner(a: f32, b: f32) -> f32 {
+    match (a > 0.0, b > 0.0) {
+        (true, true) => a.min(b),
+        (true, false) => a,
+        _ => b,
+    }
+}
+
+/// Water (#776): the limiter of the other cars' splashes, a token bucket: `rate` a second, at most `WATER_AI_BURST` saved.
+struct SplashLimit(f32);
+
+impl SplashLimit {
+    fn refill(&mut self, rate: f32, dt: f32) {
+        self.0 = (self.0 + rate * dt).min(WATER_AI_BURST);
+    }
+
+    /// A splash of `volume` takes one place. It needs one saved when loud (`WATER_AI_LOUD`), up to the full bucket when faint.
+    fn take(&mut self, volume: f32) -> bool {
+        let faint = 1.0 - (volume / WATER_AI_LOUD).clamp(0.0, 1.0);
+        let ok = self.0 >= 1.0 + (WATER_AI_BURST - 1.0) * faint;
+        if ok {
+            self.0 -= 1.0;
+        }
+        ok
+    }
+}
+
+fn smoothstep(lo: f32, hi: f32, x: f32) -> f32 {
+    let t = ((x - lo) / (hi - lo).max(1e-6)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Rain (#201, #658): the rain loop, embedded. `assets/audio/rain/rain_loop.wav`: 30 s of Pixabay sound 11938 (Abbas Ali), mixed to
+/// mono and crossfaded into a seamless loop (`assets/audio/rain/LICENSE.md`: Pixabay Content License, not CC0).
 static RAIN_WAV: &[u8] = include_bytes!("../../../assets/audio/rain/rain_loop.wav");
 
 /// Atlantika's skyway trains (#756 phase 4, REMASTER): the rumble of a train, embedded. `assets/audio/train/train_loop.wav`: a 6 s
@@ -916,6 +1164,13 @@ struct Voices {
     thunder_t: f32,
     /// the other cars' slide loops (P+0xa88 of 0x483b41), by racer
     ai_slide: Vec<Option<VoiceId>>,
+    /// REMASTER (#776): each racer's water sounds, whether they ran in the last frame, the random numbers of the splash
+    /// variants (the car you hear, the others), the others' splash limiter, the report
+    water: Vec<CarWater>,
+    water_on: bool,
+    water_rng: [u32; 2],
+    water_limit: SplashLimit,
+    water_stats: WaterStats,
     /// the tyre sound surface (a material index) and its SndSpin / SndSlide / SndContact voices
     /// (0x757078 / 0x7577a8 / 0x757a08)
     surface: Option<usize>,
@@ -1115,6 +1370,144 @@ impl RaceAudio {
     fn focus_vp(&self, (volume, pan): (f32, f32)) -> (f32, f32) {
         let p = self.focus(Params { volume, pan, ..Default::default() });
         (p.volume, p.pan)
+    }
+
+    /// REMASTER (#776): the water under every car in hearing: a swish loop in shallow water, a wash loop in deep water, a splash
+    /// when a wheel runs into a puddle and a plunge when it runs into deep water (or lands in it). The car you hear (`ear.focus`)
+    /// is heard as its engine is; the others are placed by distance and direction like theirs, with their Doppler factor (`dop`)
+    /// and occlusion, and share a splash limiter (`WATER_AI_SPLASH_RATE`). The depth is the spray's (`Race::water_depth_at` at
+    /// each wheel's ground), so the sound follows the drawn puddles, a replay without water drag too. Only in a wet race in the
+    /// Remaster mode (`fx.remaster`, which draws the puddles): otherwise no water voice exists, so Classic and dry races sound as
+    /// before, bit for bit.
+    fn water_sounds(&mut self, ra: &mut Voices, sess: &Session, ear: &Ear, dop: &[f32], dt: f32) {
+        let race = &sess.race;
+        if !(sess.fx.remaster && race.world.wet) {
+            if std::mem::take(&mut ra.water_on) {
+                for w in &mut ra.water {
+                    self.stop_water(w);
+                }
+            }
+            return;
+        }
+        ra.water_on = true;
+        let (inside, inside_lp) = if ear.enclosed { (WATER_INSIDE.get(), WATER_INSIDE_LP_HZ.get()) } else { (1.0, 0.0) };
+        let cut = ear.cine.is_some_and(|c| c.cut);
+        let gap = WATER_SPLASH_GAP.get();
+        let set = water_set();
+        ra.water_limit.refill(WATER_AI_SPLASH_RATE.get(), dt);
+        let mut others: Vec<Splash> = Vec::new();
+        let Voices { water, water_rng, water_stats, water_limit, .. } = ra;
+        for (i, (rc, w)) in race.racers.iter().zip(water.iter_mut()).enumerate() {
+            let focus = i == ear.focus;
+            let near = || Vec3::new(rc.car.pos.x, rc.car.pos.y, -rc.car.pos.z).distance(ear.cam.pos) < CAR_FAR;
+            if !focus && (rc.absent() || !near()) {
+                self.stop_water(w);
+                continue;
+            }
+            let wading = Wading::of(race, &rc.car);
+            let fire = w.trigger(wading.shallow, wading.deep, cut, wading.speed > 0.0, gap, dt);
+            // a splash's level and pitch from the car's speed
+            let hit = fire.map(|(plunge, k)| {
+                let level = if plunge { WATER_PLUNGE_LEVEL.get() } else { WATER_SPLASH_LEVEL.get() };
+                (plunge, k, level * (0.2 + 0.8 * wading.speed), 0.92 + 0.16 * wading.speed)
+            });
+            if focus {
+                water_stats.deepest = water_stats.deepest.max(wading.depth);
+                water_stats.swish_s += if wading.swish.0 > 0.02 { dt } else { 0.0 };
+                water_stats.wash_s += if wading.wash.0 > 0.02 { dt } else { 0.0 };
+                let tone = (inside_lp > 0.0).then(|| Tone { low_pass: inside_lp, ..Default::default() });
+                for (slot, quiet, clip, (volume, pitch)) in [(&mut w.swish, 0, &set.swish, wading.swish), (&mut w.wash, 1, &set.wash, wading.wash)] {
+                    let p = self.focus(Params { volume: volume * inside, pitch, pan: 0.0, looping: true });
+                    self.water_loop(slot, &mut w.quiet[quiet], clip, p, tone, dt);
+                }
+                let Some((plunge, k, level, pitch)) = hit else { continue };
+                // the wheel's side: FL and BL a little to the left
+                let pan = if matches!(k, 0 | 3) { -0.25 } else { 0.25 };
+                let p = self.focus(Params { volume: (level * inside).min(1.0), pitch, pan, looping: false });
+                self.water_splash(&mut water_rng[0], &Splash { plunge, volume: p.volume, pan: p.pan, pitch: p.pitch, tone, send: 1.0 });
+                if plunge {
+                    water_stats.plunges += 1;
+                } else {
+                    water_stats.splashes += 1;
+                }
+            } else {
+                // REMASTER Acoustics (#752): a car the world hides from the ear is quieter and duller; with the bus on the
+                // filter is always in, as for its engine
+                let (hide, hidden_lp) = self.muffled(i);
+                let low_pass = lower_corner(hidden_lp, inside_lp);
+                let tone = (self.acoustic.is_some() || low_pass > 0.0).then(|| Tone { low_pass, ..Default::default() });
+                let level = WATER_AI_LEVEL.get() * inside;
+                let heard = |volume: f32| {
+                    let (volume, pan) = ear.place(rc.car.pos, CAR_NEAR, CAR_FAR, volume * level);
+                    (volume * hide, pan)
+                };
+                let mut loudest = 0.0f32;
+                for (slot, quiet, clip, (volume, pitch)) in [(&mut w.swish, 0, &set.swish, wading.swish), (&mut w.wash, 1, &set.wash, wading.wash)] {
+                    let (volume, pan) = heard(volume);
+                    loudest = loudest.max(volume);
+                    self.water_loop(slot, &mut w.quiet[quiet], clip, Params { volume, pitch: pitch * dop[i], pan, looping: true }, tone, dt);
+                }
+                water_stats.other_loop_s += if loudest > 0.02 { dt } else { 0.0 };
+                let Some((plunge, _, level, pitch)) = hit else { continue };
+                let (volume, pan) = heard(level);
+                if volume >= WATER_AI_FLOOR {
+                    others.push(Splash { plunge, volume, pan, pitch: pitch * dop[i], tone, send: 1.0 / hide.max(1e-3) });
+                }
+            }
+        }
+        others.sort_by(|a, b| b.volume.total_cmp(&a.volume));
+        for s in others {
+            if !water_limit.take(s.volume) {
+                water_stats.other_held += 1;
+                continue;
+            }
+            self.water_splash(&mut water_rng[1], &s);
+            if s.plunge {
+                water_stats.other_plunges += 1;
+            } else {
+                water_stats.other_splashes += 1;
+            }
+        }
+    }
+
+    /// Water (#776): play a splash or a plunge: a variant and its own pitch (0.85..1.15) from `rng`.
+    fn water_splash(&mut self, rng: &mut u32, s: &Splash) {
+        *rng ^= *rng << 13;
+        *rng ^= *rng >> 17;
+        *rng ^= *rng << 5;
+        let r = *rng;
+        let set = water_set();
+        let clip = if s.plunge { &set.plunge[(r & 1) as usize] } else { &set.splash[(r & 3) as usize] };
+        let pitch = s.pitch * (0.85 + 0.3 * ((r >> 8) & 0xff) as f32 / 255.0);
+        let v = self.audio.play(clip, Params { volume: s.volume.min(1.0) * self.sfx, pitch, pan: s.pan, looping: false });
+        self.audio.set_tone(v, s.tone);
+        if self.send_level().is_some() {
+            self.audio.set_send(v, s.send);
+        }
+    }
+
+    /// Water (#776): a car out of hearing (or the water off): its loops stop, its triggers start unprimed.
+    fn stop_water(&self, w: &mut CarWater) {
+        self.stop_slot(&mut w.swish);
+        self.stop_slot(&mut w.wash);
+        w.primed = false;
+    }
+
+    /// Water (#776): keep a car's water loop at `p` (volume before the effects volume); it starts when it has a level and
+    /// stops after `WATER_QUIET_S` without one.
+    fn water_loop(&mut self, slot: &mut Option<VoiceId>, quiet: &mut f32, clip: &Clip, p: Params, tone: Option<Tone>, dt: f32) {
+        *quiet = if p.volume > 1e-3 { 0.0 } else { *quiet + dt };
+        if *quiet > WATER_QUIET_S {
+            self.stop_slot(slot);
+            return;
+        }
+        if slot.is_none() && p.volume <= 1e-3 {
+            return;
+        }
+        self.keep_with(slot, |_| Some(clip.clone()), p);
+        if let Some(v) = *slot {
+            self.audio.set_tone(v, tone);
+        }
     }
 
     /// Keep a material sound looping at `want` = (volume, pan) while its hit lasts; without one
@@ -1409,6 +1802,11 @@ impl RaceAudio {
             storm_rate,
             thunder_t: f32::NAN,
             ai_slide: vec![None; n],
+            water: (0..n).map(|_| CarWater::default()).collect(),
+            water_on: false,
+            water_rng: [0x7a7e_2776, 0x5ea5_2776],
+            water_limit: SplashLimit(WATER_AI_BURST),
+            water_stats: WaterStats::default(),
             surface: None,
             spin: None,
             slide: None,
@@ -1445,6 +1843,11 @@ impl RaceAudio {
         self.voices.as_ref().filter(|v| !v.rain.is_empty() && !v.rain_open.is_nan()).map(|v| v.rain_open)
     }
 
+    /// REMASTER (#776): what the water sounds did since `start`, for `--record-audio`; None without a race.
+    pub fn water_stats(&self) -> Option<WaterStats> {
+        self.voices.as_ref().map(|v| v.water_stats)
+    }
+
     /// REMASTER (#756): the speed level (0..1) each added object's voice (a skyway train) was set to in the last frame, for
     /// `--record-audio`'s report; empty without such voices.
     pub fn extra_levels(&self) -> Vec<f32> {
@@ -1467,6 +1870,9 @@ impl RaceAudio {
         let tyres = [ra.spin, ra.slide, ra.contact, ra.slide1, ra.tail];
         for v in ra.ai_slide.iter().chain(tyres.iter()).flatten().chain(&ra.burst) {
             self.audio.set(*v, mute);
+        }
+        for v in ra.water.iter().flat_map(|w| [w.swish, w.wash]).flatten() {
+            self.audio.set(v, mute);
         }
     }
 
@@ -1674,8 +2080,8 @@ impl RaceAudio {
                     let (inside, yaw) = (if ear.enclosed { RAIN_INSIDE.get() } else { 1.0 }, ear.cam.yaw);
                     for k in c.storm(ra.storm_rate).thunder_between(last, c.t) {
                         let Some(clip) = thunder_clips().map(|cl| &cl[k.clip.min(2)]) else { break };
-                        let near = crate::lightning::LIGHTNING_NEAR_KM.get().max(0.1);
-                        let volume = THUNDER_LEVEL.get() * (near / k.km.max(0.1)).clamp(0.15, 1.0) * self.amb * inside;
+                        // by distance, quieter for sheet lightning (#810)
+                        let volume = THUNDER_LEVEL.get() * k.thunder_gain() * self.amb * inside;
                         // from the strike's bearing against the camera's (a forced strike is straight ahead); a little pitch variety
                         let pan = if k.forced { 0.0 } else { (k.az - yaw).sin() * THUNDER_WIDTH.get() };
                         let pitch = 0.9 + 0.2 * (k.seed & 0xff) as f32 / 255.0;
@@ -1745,6 +2151,9 @@ impl RaceAudio {
                 }
             }
         }
+
+        // ---- REMASTER (#776): the water under the cars in hearing (after `occlude`)
+        self.water_sounds(&mut ra, sess, ear, &dop, dt);
 
         // ---- hits against the world (0x483d4c at 0x484339..0x484511): the frame's strongest hull
         // hit (car+0xd0) picks SndWeakImpulse (looping, louder with the impulse) or, from
@@ -1890,6 +2299,13 @@ impl RaceAudio {
                 self.audio.set_send(*v, send);
             }
         }
+        // (the car you hear is never occluded: its water goes at 1)
+        for (i, w) in ra.water.iter().enumerate() {
+            let send = 1.0 / self.muffled(i).0.max(1e-3);
+            for v in [w.swish, w.wash].into_iter().flatten() {
+                self.audio.set_send(v, send);
+            }
+        }
     }
 
     /// REMASTER Acoustics: the probe's mean cost since `new`, in microseconds a frame (0 before a frame).
@@ -1904,6 +2320,44 @@ mod tests {
 
     fn close(a: f32, b: f32) -> bool {
         (a - b).abs() < 1e-5
+    }
+
+    /// #776: a wheel splashes once as it runs into a puddle, not while it stays; deep water plunges; a standing car and the
+    /// first frame are silent.
+    #[test]
+    fn water_triggers_fire_on_entry() {
+        let (dry, wet) = ([0.0; 4], [1.0, 0.0, 0.0, 0.0]);
+        let mut w = CarWater::default();
+        assert_eq!(w.trigger(wet, dry, false, true, 0.1, 0.5), None, "primed in the water");
+        assert_eq!(w.trigger(wet, dry, false, true, 0.1, 0.5), None, "still in it");
+        assert_eq!(w.trigger(dry, dry, false, true, 0.1, 0.5), None);
+        assert_eq!(w.trigger(wet, dry, false, true, 0.1, 0.5), Some((false, 0)));
+        assert_eq!(w.trigger([1.0, 1.0, 0.0, 0.0], dry, false, true, 0.1, 0.05), None, "the second wheel within the gap");
+        assert_eq!(w.trigger(wet, wet, false, true, 0.1, 0.01), Some((true, 0)), "a plunge does not wait");
+        assert_eq!(w.trigger(dry, dry, false, true, 0.1, 0.5), None);
+        assert_eq!(w.trigger(wet, dry, false, false, 0.1, 0.5), None, "not moving");
+        assert_eq!(w.trigger(dry, dry, false, true, 0.1, 0.5), None);
+        assert_eq!(w.trigger(wet, dry, true, true, 0.1, 0.5), None, "a cut only sets the triggers");
+    }
+
+    /// #776: the other cars' splashes never beat the limiter's rate, whatever they ask for.
+    #[test]
+    fn water_limiter_holds_the_rate() {
+        let (rate, dt) = (5.0, 1.0 / 60.0);
+        let mut limit = SplashLimit(WATER_AI_BURST);
+        let mut played = 0;
+        for _ in 0..600 {
+            limit.refill(rate, dt);
+            played += (0..4).filter(|_| limit.take(1.0)).count();
+        }
+        assert!((49..=52).contains(&played), "{played} in 10 s");
+        // a faint splash waits for a full bucket, a loud one for one place
+        let mut limit = SplashLimit(1.5);
+        assert!(!limit.take(0.03) && limit.take(WATER_AI_LOUD) && !limit.take(1.0));
+        assert_eq!(lower_corner(0.0, 0.0), 0.0);
+        assert_eq!(lower_corner(900.0, 0.0), 900.0);
+        assert_eq!(lower_corner(0.0, 2500.0), 2500.0);
+        assert_eq!(lower_corner(900.0, 2500.0), 900.0);
     }
 
     /// #756: the embedded train loop decodes, is a mono loop of about 6 s, and its seam is no rougher than the loop itself.

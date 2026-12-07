@@ -9,6 +9,7 @@ pub mod music;
 pub mod noise;
 pub mod resample;
 pub mod reverb;
+pub mod splash;
 pub mod tone;
 pub mod wav;
 

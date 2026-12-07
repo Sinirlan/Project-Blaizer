@@ -326,12 +326,12 @@ pub struct WeekRoll {
 }
 
 /// `2026-11-16T00:00:03Z` of ms since 1970.
-pub(super) fn stamp(ms: u64) -> String {
+pub(crate) fn stamp(ms: u64) -> String {
     let s = ms / 1000 % 86_400;
     format!("{}T{:02}:{:02}:{:02}Z", Day::from_unix_ms(ms), s / 3600, s / 60 % 60, s % 60)
 }
 
-pub(super) fn parse_stamp(v: &str) -> Option<u64> {
+pub(crate) fn parse_stamp(v: &str) -> Option<u64> {
     let (d, t) = v.split_once('T')?;
     let t = t.strip_suffix('Z')?;
     let b = t.as_bytes();
@@ -414,7 +414,7 @@ pub struct Reference {
     pub pinned: Option<(String, u64)>,
 }
 
-const REFERENCE_HEADER: &str = "# motorhead-server weekly challenge reference files: Pinned TIME NAME, Track N HASH, Car N HASH (8 hex digits).\n# A time counts as official only with these track and car files (and the default tuning); a file not listed is not checked.\n# The server writes this file at `daily pin`: edit it only while the server is stopped.\n";
+const REFERENCE_HEADER: &str = "# motorhead-server weekly challenge reference files: Pinned TIME NAME, Track N HASH, Car N HASH (8 hex digits).\n# A time counts as official only with these track and car files (and the default tuning); a file not listed is not checked.\n# The server writes this file at `daily pin` and `daily unpin`: edit it only while the server is stopped.\n";
 
 impl Reference {
     /// The files of `fp` (a car the install did not have stays unpinned), pinned by `name` at `unix_ms`.
@@ -427,6 +427,13 @@ impl Reference {
         let pin = Fingerprint { tune: 0, tracks: self.tracks, cars: self.cars };
         let ok = |pinned: u32, have: u32| pinned == 0 || pinned == have;
         ok(pin.track(track), fp.track(track)) && ok(pin.car(car), fp.car(car))
+    }
+
+    /// #838: how many pinned tracks and cars `fp` does not have as pinned (a different file, or none): what `allows` checks, over
+    /// all files. `(0, 0)` while nothing is pinned.
+    pub fn differing(&self, fp: &Fingerprint) -> (usize, usize) {
+        let n = |pinned: &[u32], have: &[u32]| pinned.iter().zip(have).filter(|(p, h)| **p != 0 && p != h).count();
+        (n(&self.tracks, &fp.tracks), n(&self.cars, &fp.cars))
     }
 
     /// Whether a lap driven with `fp` on `track` and `car` is official: the default tuning and the pinned files.
@@ -584,6 +591,8 @@ pub struct Loaded {
     pub tapes: Vec<(Week, KeyHash, Kept)>,
     /// files in `tapes/` that are not a lap tape: left out (a tape is not worth stopping the server for)
     pub skipped: Vec<String>,
+    /// #784: the keys of the feed's last lines (`feed::open`), so a restart tells nothing twice; the feed's file is not in `DailyDir`
+    pub feed_seen: Vec<String>,
 }
 
 impl Loaded {
@@ -648,7 +657,7 @@ pub fn open(dir: &Path) -> Result<Loaded, String> {
         None => Reference::default(),
     };
     let (tapes, skipped) = open_tapes(&dir.join(TAPES_DIR), &weeks)?;
-    Ok(Loaded { salt, players, weeks, books, reputation, reference, tapes, skipped })
+    Ok(Loaded { salt, players, weeks, books, reputation, reference, tapes, skipped, feed_seen: Vec::new() })
 }
 
 /// The tapes `open` found, and the files it left out.

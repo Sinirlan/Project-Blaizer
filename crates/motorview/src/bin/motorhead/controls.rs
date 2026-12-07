@@ -12,7 +12,7 @@ use winit::keyboard::KeyCode;
 
 /// The car tasks the controls screen lets you change, then the fixed in-game tasks
 /// (the two groups of every .clo file), in file order.
-pub const TASKS: [&str; 20] = [
+pub const TASKS: [&str; 21] = [
     "TurnLeft",
     "TurnRight",
     "Accelerate",
@@ -26,6 +26,8 @@ pub const TASKS: [&str; 20] = [
     "Respawn",
     // ours: cycles the camera views (V by default)
     "ChangeCamera",
+    // ours: the original's FPS counter, hard-wired to ~ there (#545; Grave by default)
+    "FpsCounter",
     "Info",
     "ChatMode",
     "InCarView",
@@ -37,8 +39,8 @@ pub const TASKS: [&str; 20] = [
     "GameMenu",
 ];
 /// How many of `TASKS` are car tasks (changeable in the menu).
-pub const CAR_TASKS: usize = 11;
-pub const TASK_LABELS: [&str; CAR_TASKS] = ["Turn left", "Turn right", "Accelerate", "Brake", "Gear up", "Gear down", "Horn", "Hand brake", "Rear view", "Respawn", "Change camera"];
+pub const CAR_TASKS: usize = 12;
+pub const TASK_LABELS: [&str; CAR_TASKS] = ["Turn left", "Turn right", "Accelerate", "Brake", "Gear up", "Gear down", "Horn", "Hand brake", "Rear view", "Respawn", "Change camera", "FPS counter"];
 
 /// Indices into `TASKS`.
 pub mod task {
@@ -53,16 +55,17 @@ pub mod task {
     pub const REAR_VIEW: usize = 8;
     pub const RESPAWN: usize = 9;
     pub const CHANGE_CAMERA: usize = 10;
-    pub const INFO: usize = 11;
+    pub const FPS_COUNTER: usize = 11;
+    pub const INFO: usize = 12;
     /// Chat mode (T): types a line in a multiplayer race (#7)
-    pub const CHAT_MODE: usize = 12;
-    pub const IN_CAR_VIEW: usize = 13;
-    pub const OUT_CAR_VIEW: usize = 14;
-    pub const CAMERA_VIEW: usize = 15;
-    pub const REAR_MIRROR: usize = 16;
-    pub const CYCLE_PLAYERS: usize = 17;
-    pub const SCREENSHOT: usize = 18;
-    pub const GAME_MENU: usize = 19;
+    pub const CHAT_MODE: usize = 13;
+    pub const IN_CAR_VIEW: usize = 14;
+    pub const OUT_CAR_VIEW: usize = 15;
+    pub const CAMERA_VIEW: usize = 16;
+    pub const REAR_MIRROR: usize = 17;
+    pub const CYCLE_PLAYERS: usize = 18;
+    pub const SCREENSHOT: usize = 19;
+    pub const GAME_MENU: usize = 20;
 }
 
 /// The layout in use when settings.cfg names none (the shipped Keyboard.clo).
@@ -202,6 +205,11 @@ impl Layout {
         let v = Some(Code::Key(KeyCode::KeyV));
         if bind[task::CHANGE_CAMERA].is_none() && !bind.contains(&v) {
             bind[task::CHANGE_CAMERA] = v;
+        }
+        // FpsCounter is ours (#545): the original's ~ (0x45cb06), unless the layout uses it
+        let g = Some(Code::Key(KeyCode::Backquote));
+        if bind[task::FPS_COUNTER].is_none() && !bind.contains(&g) {
+            bind[task::FPS_COUNTER] = g;
         }
         Layout { name: val("LayoutName").unwrap_or_else(|| "Custom".into()), mouse_speed: (speed("MouseSpeedH"), speed("MouseSpeedV")), bind, file: bind }
     }
@@ -855,6 +863,14 @@ impl Controls {
         g.gamepads().map(|(_, p)| f(&p)).fold(0.0, f32::max)
     }
 
+    /// Whether task `t` is held right now. Unlike `state` it leaves the went-down edges alone, so it may be asked
+    /// on any screen (the FPS counter, #545).
+    pub fn down(&self, t: usize, keys: &HashSet<KeyCode>) -> bool {
+        let layout = self.layout().bind[t].map_or(0.0, |c| self.value(c, keys));
+        let pad = self.pad_bind[t].filter(|_| self.overlay()).map_or(0.0, |p| self.pad_value(p));
+        layout.max(pad) > 0.5
+    }
+
     /// The active layout this frame.
     pub fn state(&mut self, keys: &HashSet<KeyCode>) -> State {
         let bind = self.layout().bind;
@@ -907,6 +923,9 @@ mod tests {
         assert_eq!(l.bind[task::REAR_VIEW], Some(Code::Either(KeyCode::ControlLeft, KeyCode::ControlRight)));
         assert_eq!(l.bind[task::RESPAWN], Some(Code::Key(KeyCode::KeyR)));
         assert_eq!(l.bind[task::CHANGE_CAMERA], Some(Code::Key(KeyCode::KeyV)));
+        assert_eq!(l.bind[task::FPS_COUNTER], Some(Code::Key(KeyCode::Backquote)));
+        assert_eq!(TASKS[task::FPS_COUNTER], "FpsCounter");
+        assert_eq!(TASKS[task::GAME_MENU], "GameMenu");
         assert_eq!(TASKS[task::INFO], "Info");
         assert_eq!(TASKS[task::SCREENSHOT], "ScreenShot");
         assert!(l.bind.iter().all(|b| b.is_some()));

@@ -25,7 +25,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -33,10 +33,12 @@ use crate::bans;
 use crate::daily::calendar::Day;
 use crate::daily::standings::See;
 use crate::daily::store::{Job as DailyJob, KeyHash, Loaded as DailyFiles};
-use crate::daily::{room, Daily, DailyCfg};
+use crate::records::{self, Board, Job as RecordJob, Record, Src};
+use crate::upload::{self, Job as UploadJob};
+use crate::daily::{room, Daily, DailyCfg, WeeklyUpload};
 use crate::limit::{addr_key, AddrLimits, Bucket, Limits};
 use crate::proto::*;
-use crate::session::{Member, Out, RecordCfg, Session, Timing};
+use crate::session::{Member, Out, RaceReport, RaceResult, RecordCfg, Session, Timing};
 use crate::transport::{self, Cookies, Datagram, Endpoint, Link, UdpLink, BYE_REPEAT, RECV_BUF, REJOIN_MS, SEAT_MS, TIMEOUT_MS};
 use crate::wire::{clean, Rng};
 
@@ -87,11 +89,22 @@ pub struct ServerConfig {
     /// #715: the races and weekly runs are watched for suspicious car states (`Telemetry`, `telemetry::RaceWatch`); a
     /// room takes it when it is made, a weekly run when it starts
     pub telemetry: bool,
+    /// #816: official race times and weekly laps are kept for `/api/records` (`Records`), in `records_dir`
+    /// (`RecordsDir`), starting from what `records::open` read there at the program's start (like `bans`)
+    pub records: bool,
+    pub records_dir: Option<PathBuf>,
+    pub records_board: Board,
+    /// the places a table of `/api/records` gives (`RecordsTop`)
+    pub records_top: usize,
+    /// #835: each official race becomes a report file in `upload_dir` (`Upload`, `UploadDir`, `upload`); a room takes
+    /// `upload` when it is made, and the writer runs whenever the folder is set
+    pub upload: bool,
+    pub upload_dir: Option<PathBuf>,
 }
 
 impl Default for ServerConfig {
     fn default() -> ServerConfig {
-        ServerConfig { name: "Motorhead server".into(), version: motor_version::DISPLAY.into(), max_sessions: 32, max_clients: 128, timing: Timing::default(), relay_hz: 60, timeout_ms: TIMEOUT_MS, away_ms: 3000, seat_ms: SEAT_MS, rejoin_ms: REJOIN_MS, limits: Limits::default(), motd: String::new(), bans: Vec::new(), ban_file: None, seed: None, record: RecordCfg::default(), tape_rate: 256 * 1024, record_dir: None, record_keep: 20, daily: DailyCfg::default(), daily_files: DailyFiles::default(), stats_ms: STATS_MS, telemetry: true }
+        ServerConfig { name: "Motorhead server".into(), version: motor_version::DISPLAY.into(), max_sessions: 32, max_clients: 128, timing: Timing::default(), relay_hz: 60, timeout_ms: TIMEOUT_MS, away_ms: 3000, seat_ms: SEAT_MS, rejoin_ms: REJOIN_MS, limits: Limits::default(), motd: String::new(), bans: Vec::new(), ban_file: None, seed: None, record: RecordCfg::default(), tape_rate: 256 * 1024, record_dir: None, record_keep: 20, daily: DailyCfg::default(), daily_files: DailyFiles::default(), stats_ms: STATS_MS, telemetry: true, records: false, records_dir: None, records_board: Board::default(), records_top: records::TOP_DEFAULT, upload: false, upload_dir: None }
     }
 }
 
@@ -117,6 +130,10 @@ pub struct LiveConfig {
     pub tape_rate: u32,
     /// `Telemetry` (#715): likewise; the weekly room's runs from their start
     pub telemetry: bool,
+    /// `RecordsTop` (#816)
+    pub records_top: usize,
+    /// `Upload` (#835): likewise a room's own from when it is made
+    pub upload: bool,
 }
 
 impl LiveConfig {
@@ -138,6 +155,8 @@ impl LiveConfig {
             record: c.record,
             tape_rate: c.tape_rate,
             telemetry: c.telemetry,
+            records_top: c.records_top,
+            upload: c.upload,
         }
     }
 
@@ -159,6 +178,8 @@ impl LiveConfig {
         c.record = self.record;
         c.tape_rate = self.tape_rate;
         c.telemetry = self.telemetry;
+        c.records_top = self.records_top;
+        c.upload = self.upload;
     }
 }
 
@@ -243,14 +264,18 @@ pub enum Admin {
     DailyReroll,
     /// the track and car files of this player's game are the reference an official time needs (`daily pin ID`)
     DailyPin(PlayerId),
+    /// #838: no files are pinned any more (`daily unpin`)
+    DailyUnpin,
     /// the name is free again (`daily release NAME`): for a player who lost the key file
     DailyRelease(String),
     /// #634: the web page's Server Settings, the keys a running server takes at once; not a typed command
     Configure(Box<LiveConfig>),
+    /// #816: every record of the player holding this name is gone (`records strike NAME`)
+    RecordsStrike(String),
 }
 
 /// The operator's commands as they are typed, for `Admin::parse`.
-pub const ADMIN_COMMANDS: &str = "kick ID | close ID | ban IP | unban IP | say TEXT | motd [TEXT] | daily [strike NAME | replay NAME | reroll | pin ID | release NAME]";
+pub const ADMIN_COMMANDS: &str = "kick ID | close ID | ban IP | unban IP | say TEXT | motd [TEXT] | daily [strike NAME | replay NAME | reroll | pin ID | unpin | release NAME] | records strike NAME";
 
 impl Admin {
     /// One command line as the console and the web interface (#414) take it: `kick ID`, `close ID`, `ban IP`,
@@ -275,10 +300,15 @@ impl Admin {
                     "replay" => name().map(Admin::DailyReplay).ok_or_else(|| "daily replay needs a player name".into()),
                     "reroll" if arg.trim().is_empty() => Ok(Admin::DailyReroll),
                     "pin" => arg.trim().parse().map(Admin::DailyPin).map_err(|_| "daily pin needs a player id".into()),
+                    "unpin" if arg.trim().is_empty() => Ok(Admin::DailyUnpin),
                     "release" => name().map(Admin::DailyRelease).ok_or_else(|| "daily release needs a player name".into()),
-                    _ => Err("daily takes nothing, strike NAME, replay NAME, reroll, pin ID or release NAME".into()),
+                    _ => Err("daily takes nothing, strike NAME, replay NAME, reroll, pin ID, unpin or release NAME".into()),
                 }
             }
+            "records" => match rest.split_once(char::is_whitespace) {
+                Some(("strike", arg)) => Some(clean(arg, NAME_CHARS)).filter(|n| !n.is_empty()).map(Admin::RecordsStrike).ok_or_else(|| "records strike needs a player name".into()),
+                _ => Err("records takes strike NAME".into()),
+            },
             "" => Err("no command".into()),
             _ => Err(format!("unknown command \"{cmd}\"; commands: {ADMIN_COMMANDS}")),
         }
@@ -389,6 +419,24 @@ pub struct PlayerInfo {
     pub away: bool,
     pub connected_ms: u64,
     pub resends: u64,
+    /// #838: this game's track and car files against the weekly challenge's pin
+    pub files: PlayerFiles,
+}
+
+/// #838: what a player's game has of the pinned files, for the web page's Files column and its Pin button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PlayerFiles {
+    /// the server has no weekly challenge, or the seat is held and the game is away: nothing to say
+    #[default]
+    Unknown,
+    /// the game reported no files (an old game): it cannot be pinned
+    NoReport,
+    /// files are reported and nothing is pinned yet
+    NotPinned,
+    /// every pinned file is the same here
+    Same,
+    /// this many pinned tracks and cars are different or missing here
+    Differs { tracks: u8, cars: u8 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -450,6 +498,8 @@ pub struct Snapshot {
     pub max_sessions: usize,
     /// the weekly challenge (#578), once this week is rolled
     pub daily: Option<DailyInfo>,
+    /// `RecordsTop` (#816) as it is now
+    pub records_top: usize,
 }
 
 /// A run on the weekly room's track, for the status page.
@@ -486,6 +536,8 @@ pub struct DailyInfo {
     pub today_drivers: u32,
     /// players the server knows
     pub players: usize,
+    /// #838: whose game the pinned files came from and when (ms since 1970), `None` while nothing is pinned
+    pub pinned: Option<(String, u64)>,
 }
 
 impl Snapshot {
@@ -518,6 +570,11 @@ impl fmt::Display for Snapshot {
         }
         for p in self.players.iter().filter(|p| p.session.is_none()) {
             writeln!(f, "  {:>5} {:<15} {} {} ms, in no session", p.id, p.name, p.addr, p.ping_ms)?;
+        }
+        // #817: the weekly room is no entry of `sessions`, so its players are in neither list above
+        for p in self.players.iter().filter(|p| p.session.is_some_and(|id| self.session(id).is_none())) {
+            let room = if p.session == Some(DAILY_ID) { "the weekly room".to_owned() } else { format!("room {}", p.session.unwrap_or_default()) };
+            writeln!(f, "  {:>5} {:<15} {} {} ms, in {room}{}", p.id, p.name, p.addr, p.ping_ms, if p.away { " (away)" } else { "" })?;
         }
         if !self.banned.is_empty() {
             writeln!(f, "  banned: {}", self.banned.iter().map(IpAddr::to_string).collect::<Vec<_>>().join(", "))?;
@@ -620,6 +677,8 @@ struct Conn {
     name: String,
     colour: [u8; 3],
     horn: String,
+    /// #835: the player's team, gearbox, controller and paint (`ClientMsg::Profile`), none until the game says
+    profile: Option<Profile>,
     session: Option<SessionId>,
     ping: u16,
     fp: Fingerprint,
@@ -654,6 +713,7 @@ impl Conn {
             name: String::new(),
             colour: [0; 3],
             horn: String::new(),
+            profile: None,
             session: None,
             ping: 0,
             fp: Fingerprint::default(),
@@ -718,6 +778,12 @@ pub struct Server {
     daily: Option<Daily>,
     /// UTC, ms since 1970, as `set_unix_ms` last said (0 = not yet): the weekly challenge's clock
     unix_ms: u64,
+    /// #816: the best official times, shared with the web interface (`Records On`), and the file's changes until
+    /// `drain_records`
+    records: Option<Arc<RwLock<Board>>>,
+    record_jobs: Vec<RecordJob>,
+    /// #835: `drain_uploads`
+    upload_jobs: Vec<UploadJob>,
     /// the weekly cards are looked at again at this server time (`CARD_MS`)
     card_at_ms: u64,
     /// the weekly room's tables have changed and go again at `table_at_ms` (`TABLE_MS`)
@@ -737,7 +803,10 @@ impl Server {
         if let Some(d) = daily.as_mut() {
             d.set_telemetry(cfg.telemetry);
         }
-        Server {
+        let records = cfg.records.then(|| Arc::new(RwLock::new(std::mem::take(&mut cfg.records_board))));
+        // #816: a time is official only against a pinned reference, which only the weekly challenge has
+        let unpinned = records.is_some() && !daily.as_ref().is_some_and(|d| d.reference().pinned.is_some());
+        let mut server = Server {
             link,
             cfg,
             cookies: Cookies::default(),
@@ -769,7 +838,17 @@ impl Server {
             tables_due: false,
             table_at_ms: 0,
             daily_day: None,
+            records,
+            record_jobs: Vec::new(),
+            upload_jobs: Vec::new(),
+        };
+        if unpinned {
+            server.warn(0, "records: no pinned reference (Daily On and `daily pin ID`), so no time is official and none is kept".into());
         }
+        if server.cfg.upload && !server.daily.as_ref().is_some_and(|d| d.reference().pinned.is_some()) {
+            server.warn(0, "upload: no pinned reference (Daily On and `daily pin ID`), so no race is official and none is written".into());
+        }
+        server
     }
 
     /// A server on a UDP socket at `addr`.
@@ -843,6 +922,11 @@ impl Server {
         jobs
     }
 
+    /// #784: the lines the weekly challenge's feed has to append since the last call (`DailyCfg::feed`), whole JSON lines.
+    pub fn drain_feed(&mut self) -> Vec<String> {
+        self.daily.as_mut().map(Daily::drain_feed).unwrap_or_default()
+    }
+
     pub fn drain_log(&mut self) -> Vec<LogLine> {
         self.log.drain(..).collect()
     }
@@ -861,16 +945,32 @@ impl Server {
         self.say_all(now_ms, false, "server closed".into());
     }
 
+    /// #838: `fp` against the weekly challenge's pin.
+    fn files_of(&self, fp: &Fingerprint) -> PlayerFiles {
+        let Some(d) = self.daily.as_ref() else { return PlayerFiles::Unknown };
+        if !fp.reported() {
+            return PlayerFiles::NoReport;
+        }
+        let r = d.reference();
+        if r.pinned.is_none() {
+            return PlayerFiles::NotPinned;
+        }
+        match r.differing(fp) {
+            (0, 0) => PlayerFiles::Same,
+            (tracks, cars) => PlayerFiles::Differs { tracks: tracks as u8, cars: cars as u8 },
+        }
+    }
+
     pub fn snapshot(&self, now_ms: u64) -> Snapshot {
         let mut players: Vec<PlayerInfo> = self
             .conns
             .iter()
             .filter_map(|(addr, c)| {
-                Some(PlayerInfo { id: c.player?, name: c.name.clone(), addr: *addr, ping_ms: c.ping, session: c.session, idle_ms: now_ms.saturating_sub(c.ep.last_heard_ms), away: c.held(), connected_ms: now_ms.saturating_sub(c.since_ms), resends: c.ep.stats.resends })
+                Some(PlayerInfo { id: c.player?, name: c.name.clone(), addr: *addr, ping_ms: c.ping, session: c.session, idle_ms: now_ms.saturating_sub(c.ep.last_heard_ms), away: c.held(), connected_ms: now_ms.saturating_sub(c.since_ms), resends: c.ep.stats.resends, files: self.files_of(&c.fp) })
             })
             .collect();
         // seats held for a rejoin (#554): where the game was, away
-        players.extend(self.parked.iter().map(|(&id, k)| PlayerInfo { id, name: k.name.clone(), addr: k.addr, ping_ms: 0, session: Some(k.session), idle_ms: now_ms.saturating_sub(k.heard_ms), away: true, connected_ms: now_ms.saturating_sub(k.since_ms), resends: 0 }));
+        players.extend(self.parked.iter().map(|(&id, k)| PlayerInfo { id, name: k.name.clone(), addr: k.addr, ping_ms: 0, session: Some(k.session), idle_ms: now_ms.saturating_sub(k.heard_ms), away: true, connected_ms: now_ms.saturating_sub(k.since_ms), resends: 0, files: PlayerFiles::Unknown }));
         players.sort_by_key(|p| p.id);
         let sessions = self
             .sessions
@@ -932,6 +1032,7 @@ impl Server {
             max_clients: self.cfg.max_clients,
             max_sessions: self.cfg.max_sessions,
             daily: self.daily_info(),
+            records_top: self.cfg.records_top,
         }
     }
 
@@ -958,15 +1059,26 @@ impl Server {
             today_top: today.rows,
             today_drivers: today.total,
             players: d.players().len(),
+            pinned: d.reference().pinned.clone(),
         })
     }
 
     /// An operator's command; the answer is a line for the operator.
     pub fn admin(&mut self, now_ms: u64, cmd: Admin) -> Result<String, String> {
         // what the answer says, and whether a viewer may read it in the log: not when it holds an address or the operator's own words
-        let viewer = matches!(cmd, Admin::Kick(_) | Admin::CloseSession(_) | Admin::Daily | Admin::DailyStrike(_) | Admin::DailyReplay(_) | Admin::DailyReroll | Admin::DailyPin(_) | Admin::DailyRelease(_));
+        let viewer = matches!(cmd, Admin::Kick(_) | Admin::CloseSession(_) | Admin::Daily | Admin::DailyStrike(_) | Admin::DailyReplay(_) | Admin::DailyReroll | Admin::DailyPin(_) | Admin::DailyUnpin | Admin::DailyRelease(_) | Admin::RecordsStrike(_));
         let done = match cmd {
-            Admin::Daily | Admin::DailyStrike(_) | Admin::DailyReplay(_) | Admin::DailyReroll | Admin::DailyPin(_) | Admin::DailyRelease(_) => self.admin_daily(now_ms, cmd)?,
+            Admin::Daily | Admin::DailyStrike(_) | Admin::DailyReplay(_) | Admin::DailyReroll | Admin::DailyPin(_) | Admin::DailyUnpin | Admin::DailyRelease(_) => self.admin_daily(now_ms, cmd)?,
+            Admin::RecordsStrike(name) => {
+                let board = self.records.clone().ok_or("the records are off (Records)")?;
+                let gone = board.write().unwrap_or_else(|e| e.into_inner()).strike(&name);
+                if gone.is_empty() {
+                    return Err(format!("no records of {name}"));
+                }
+                let n = gone.len();
+                self.record_jobs.push(RecordJob::Strike(gone));
+                format!("records of {name} struck ({n} player{})", if n == 1 { "" } else { "s" })
+            }
             Admin::CloseSession(DAILY_ID) if self.daily.is_some() => return Err("the weekly room cannot be closed (its players can be kicked)".into()),
             Admin::Kick(player) => {
                 if let Some(k) = self.parked.remove(&player) {
@@ -1077,6 +1189,12 @@ impl Server {
                     return Err(format!("{name} ({id})'s game reported no files to pin"));
                 }
                 format!("the weekly challenge's track and car files are pinned from {name}'s game ({id}): other files make a time unofficial")
+            }
+            Admin::DailyUnpin => {
+                if !d.unpin() {
+                    return Err("no files are pinned".into());
+                }
+                "the pinned track and car files are gone: no time is official until `daily pin ID` pins again".to_owned()
             }
             Admin::DailyRelease(name) => {
                 if !d.release(&name, unix) {
@@ -1356,7 +1474,7 @@ impl Server {
     fn join_daily(&mut self, now_ms: u64, from: SocketAddr, player: PlayerId, session: Option<SessionId>, out: &mut Out) {
         let unix = self.unix_ms;
         let Some(c) = self.conns.get(&from) else { return };
-        let member = c.key.map(|hash| room::Member::new(player, hash, &c.name, c.colour, c.fp).with_horn(&c.horn));
+        let member = c.key.map(|hash| room::Member::new(player, hash, &c.name, c.colour, c.fp).with_horn(&c.horn).with_profile(c.profile.clone()));
         let name = c.name.clone();
         let done = match (self.daily.as_mut(), member) {
             _ if session.is_some() => Err(Reason::NotNow),
@@ -1406,7 +1524,7 @@ impl Server {
                 }
             }
             ClientMsg::EndRun => d.end_run(player, now_ms, unix, out),
-            ClientMsg::Chat(_) | ClientMsg::Loaded | ClientMsg::Lap { .. } | ClientMsg::Finished { .. } | ClientMsg::State(_) => d.on_msg(player, msg, now_ms, unix, out),
+            ClientMsg::Chat(_) | ClientMsg::Loaded | ClientMsg::Compiling | ClientMsg::Lap { .. } | ClientMsg::Finished { .. } | ClientMsg::State(_) => d.on_msg(player, msg, now_ms, unix, out),
             msg if msg.reliable() => out.push((player, ServerMsg::Refuse(Reason::NotNow))),
             _ => {}
         }
@@ -1457,7 +1575,7 @@ impl Server {
         // are few by their nature and are never dropped here
         if matches!(
             msg,
-            ClientMsg::ListSessions | ClientMsg::CreateSession { .. } | ClientMsg::JoinSession { .. } | ClientMsg::SetCar(_) | ClientMsg::SetReady(_) | ClientMsg::SetTrack(_) | ClientMsg::SetLaps(_) | ClientMsg::Chat(_) | ClientMsg::Kick(_) | ClientMsg::SetPassword(_) | ClientMsg::SetRecord(_) | ClientMsg::SetExtraCars(_) | ClientMsg::SetWeather(_) | ClientMsg::GetTape(_) | ClientMsg::Rejoin { .. } | ClientMsg::StartRun | ClientMsg::EndRun | ClientMsg::DailyTable { .. }
+            ClientMsg::ListSessions | ClientMsg::CreateSession { .. } | ClientMsg::JoinSession { .. } | ClientMsg::SetCar(_) | ClientMsg::SetReady(_) | ClientMsg::SetTrack(_) | ClientMsg::SetLaps(_) | ClientMsg::Chat(_) | ClientMsg::Kick(_) | ClientMsg::SetPassword(_) | ClientMsg::SetRecord(_) | ClientMsg::SetExtraCars(_) | ClientMsg::SetWeather(_) | ClientMsg::Profile(_) | ClientMsg::GetTape(_) | ClientMsg::Rejoin { .. } | ClientMsg::StartRun | ClientMsg::EndRun | ClientMsg::DailyTable { .. }
         ) {
             let lim = self.cfg.limits;
             let Some(c) = self.conns.get_mut(&from) else { return };
@@ -1524,12 +1642,13 @@ impl Server {
                     c.session = Some(id);
                     // #705: a car the session will not allow becomes the creator's lowest one
                     let car = if extra_cars || !is_extra_car(car) { car } else { (1..=CAR_MAX).find(|&n| !is_extra_car(n) && c.fp.has_car(n)).unwrap_or(1) };
-                    let owner = Member::new(player, &c.name, c.colour, car).with_fp(c.fp).with_horn(&c.horn).with_token(token).with_tier(tier);
+                    let owner = Member::new(player, &c.name, c.colour, car).with_fp(c.fp).with_horn(&c.horn).with_token(token).with_tier(tier).with_profile(c.profile.clone());
                     out.push((player, ServerMsg::Seat { token }));
                     let text = format!("{} ({player}) opened session {id} \"{name}\"{}{}{}: track {track}, {laps} laps, weather {}", c.name, if password.is_empty() { "" } else { " with a password" }, if strict { ", strict" } else { "" }, if extra_cars { "" } else { ", no extra cars" }, weather.name());
                     let mut s = Session::new(id, name, clean(&password, PASSWORD_CHARS), track, laps, min_players, strict, owner, self.cfg.timing, now_ms, &mut out);
                     s.rec_cfg = self.cfg.record;
                     s.telemetry = self.cfg.telemetry;
+                    s.upload = self.cfg.upload && self.cfg.upload_dir.is_some();
                     if !extra_cars {
                         s.open_without_extra_cars(now_ms, &mut out);
                     }
@@ -1546,7 +1665,7 @@ impl Server {
             ClientMsg::JoinSession { id: DAILY_ID, .. } if self.daily.is_some() => self.join_daily(now_ms, from, player, session, &mut out),
             ClientMsg::JoinSession { id, password, car } => {
                 let tier = self.tier_of(from);
-                let Some(member) = self.conns.get(&from).map(|c| Member::new(player, &c.name, c.colour, car).with_fp(c.fp).with_horn(&c.horn).with_tier(tier)) else { return };
+                let Some(member) = self.conns.get(&from).map(|c| Member::new(player, &c.name, c.colour, car).with_fp(c.fp).with_horn(&c.horn).with_tier(tier).with_profile(c.profile.clone())) else { return };
                 // #705: a car the session does not allow is swapped for its stand-in, not refused
                 let member = match self.sessions.get(&id) {
                     Some(s) if (1..=CAR_MAX).contains(&car) => s.fit_car(member),
@@ -1607,6 +1726,20 @@ impl Server {
                     }
                     self.leave_session(now_ms, id, target);
                     out.push((target, ServerMsg::Left(Reason::Kicked)));
+                }
+            }
+            ClientMsg::Profile(mut p) => {
+                // #835: kept on the connection (a room made or joined later takes it) and handed to the room it is in
+                p.team = clean(&p.team, TEAM_CHARS);
+                if let Some(c) = self.conns.get_mut(&from) {
+                    c.profile = Some(p.clone());
+                }
+                if session == Some(DAILY_ID) {
+                    if let Some(d) = self.daily.as_mut() {
+                        d.set_profile(player, p);
+                    }
+                } else if let Some(s) = session.and_then(|id| self.sessions.get_mut(&id)) {
+                    s.set_profile(player, p);
                 }
             }
             ClientMsg::GetTape(id) => {
@@ -1720,8 +1853,12 @@ impl Server {
         let mut lines = Vec::new();
         let (mut started, mut ended) = (0, 0);
         let archive = self.cfg.record_dir.is_some();
+        let mut results = Vec::new();
+        let mut reports = Vec::new();
         for s in self.sessions.values_mut() {
             lines.extend(s.log.drain(..).map(|l| format!("session {}: {l}", s.id)));
+            results.extend(s.results.take());
+            reports.extend(s.report.take());
             if let Some((race, name, tape)) = s.finished.take().filter(|_| archive) {
                 self.finished.push(Finished { room: s.id, race, name, tape });
             }
@@ -1731,10 +1868,145 @@ impl Server {
         for text in lines {
             self.say_all(now_ms, false, text);
         }
+        self.take_records(results);
+        self.take_reports(reports, now_ms);
+        let weekly = self.daily.as_mut().map(Daily::drain_uploads).unwrap_or_default();
+        self.take_weekly_reports(weekly, now_ms);
         // sessions come and go: count what they add
         self.counters.races_started += started.saturating_sub(self.session_races.0);
         self.counters.races_finished += ended.saturating_sub(self.session_races.1);
         self.session_races = (started, ended);
+    }
+
+    /// #816: the races' official finishers and the weekly challenge's official laps, into the records and the file's
+    /// queue. Official = the pinned reference passes (`Reference::official`); without a pin nothing is.
+    fn take_records(&mut self, results: Vec<RaceResult>) {
+        let weekly = self.daily.as_mut().map(Daily::drain_laps).unwrap_or_default();
+        let Some(board) = self.records.clone() else { return };
+        let at_ms = self.unix_ms / 1000 * 1000;
+        let mut rows = Vec::new();
+        for r in results {
+            for f in r.finishers {
+                if !self.daily.as_ref().is_some_and(|d| d.reference().pinned.is_some() && d.official(&f.fp, r.track, f.car)) {
+                    continue;
+                }
+                let key = self.by_player.get(&f.player).and_then(|a| self.conns.get(a)).and_then(|c| c.key);
+                rows.push(Record { at_ms, src: Src::Room, track: r.track, car: f.car, laps: r.laps, race_ms: f.race_ms, lap_ms: f.lap_ms, wet: r.wet, who: records::who(key.as_ref(), &f.name), name: f.name });
+            }
+        }
+        rows.extend(weekly.into_iter().map(|l| Record { at_ms: l.at_ms, src: Src::Weekly, track: l.track, car: l.car, laps: 0, race_ms: 0, lap_ms: l.ms, wet: l.wet, who: records::who(Some(&l.hash), &l.name), name: l.name }));
+        if rows.is_empty() {
+            return;
+        }
+        let mut b = board.write().unwrap_or_else(|e| e.into_inner());
+        for r in &rows {
+            b.add(r);
+        }
+        drop(b);
+        self.record_jobs.push(RecordJob::Append(rows));
+    }
+
+    /// #835: the races' official rows become report files (`upload::Job`), queued for the writer. Official as for the
+    /// records (`take_records`): the game passes the pinned reference. A race with no such row is not reported.
+    fn take_reports(&mut self, reports: Vec<RaceReport>, now_ms: u64) {
+        if reports.is_empty() || !self.cfg.upload || self.cfg.upload_dir.is_none() {
+            return;
+        }
+        for r in reports {
+            let official = |f: &Fingerprint, car: u8| self.daily.as_ref().is_some_and(|d| d.reference().pinned.is_some() && d.official(f, r.track, car));
+            let mut rows = Vec::new();
+            for (i, row) in r.rows.iter().enumerate().filter(|(_, row)| official(&row.fp, row.car)) {
+                // #835 phase 2: what the game said about its player. A bot or a test client said nothing, and the site takes
+                // no gearbox or controller outside the game's (probed 2026-12-06): such a row is not reported.
+                let Some(p) = row.profile.as_ref() else { continue };
+                rows.push(upload::Row {
+                    position: i as u32 + 1,
+                    name: row.name.clone(),
+                    team: p.team.clone(),
+                    car: row.car,
+                    gearbox: Profile::gearbox(p).into(),
+                    controller: p.controller.name().into(),
+                    status: row.status,
+                    race_ms: row.race_ms,
+                    best_lap_ms: row.best_lap_ms,
+                    best_lap_start_ms: row.best_lap_start_ms,
+                    colour: row.colour,
+                    car_colours: p.paint,
+                });
+            }
+            if rows.is_empty() {
+                continue;
+            }
+            let id = match upload::uuid_v4() {
+                Ok(id) => id,
+                Err(e) => {
+                    self.warn(now_ms, format!("upload: a race is not reported: {e}"));
+                    continue;
+                }
+            };
+            // GO was `now_ms - go_ms` ago on the server's clock
+            let started = self.unix_ms.saturating_sub(now_ms.saturating_sub(r.go_ms)) / 1000;
+            let report = upload::Report { server: self.cfg.name.clone(), id, started, mode: upload::Mode::Race, track: r.track, laps: r.laps, wet: r.wet, rows, recording: r.tape };
+            self.upload_jobs.push(UploadJob(report));
+        }
+    }
+
+    /// #835 phase 4: the weekly challenge's official laps (`Daily::drain_uploads`, their tapes final) become report files,
+    /// one row and one lap each (`"mode":"weekly"`), the lap's ghost tape as the recording. A lap of a game that sent no
+    /// profile is not reported, as a room's row.
+    fn take_weekly_reports(&mut self, laps: Vec<WeeklyUpload>, now_ms: u64) {
+        if laps.is_empty() || !self.cfg.upload || self.cfg.upload_dir.is_none() {
+            return;
+        }
+        for u in laps {
+            let Some(p) = u.profile.as_ref() else {
+                self.say_all(now_ms, false, format!("upload: weekly lap of {} not reported: its game sent no profile", u.lap.name));
+                continue;
+            };
+            let id = match upload::uuid_v4() {
+                Ok(id) => id,
+                Err(e) => {
+                    self.warn(now_ms, format!("upload: a weekly lap is not reported: {e}"));
+                    continue;
+                }
+            };
+            let l = &u.lap;
+            let row = upload::Row {
+                position: 1,
+                name: l.name.clone(),
+                team: p.team.clone(),
+                car: l.car,
+                gearbox: Profile::gearbox(p).into(),
+                controller: p.controller.name().into(),
+                status: upload::Status::Finished,
+                race_ms: l.ms,
+                best_lap_ms: l.ms,
+                best_lap_start_ms: 0,
+                colour: u.colour,
+                car_colours: p.paint,
+            };
+            let recording = u.tape.as_ref().map(|t| Arc::from(t.encode()));
+            let started = l.at_ms.saturating_sub(u64::from(l.ms)) / 1000;
+            let report = upload::Report { server: self.cfg.name.clone(), id, started, mode: upload::Mode::Weekly, track: l.track, laps: 1, wet: l.wet, rows: vec![row], recording };
+            self.upload_jobs.push(UploadJob(report));
+        }
+    }
+
+    /// #835: the reports queued since the last call, for `UploadDir`. The caller writes them (`upload::Job::run`),
+    /// away from the relay.
+    pub fn drain_uploads(&mut self) -> Vec<UploadJob> {
+        std::mem::take(&mut self.upload_jobs)
+    }
+
+    /// #816: the records' file changes since the last call, for `RecordsDir`. The caller writes them
+    /// (`records::Job::run`), away from the relay.
+    pub fn drain_records(&mut self) -> Vec<RecordJob> {
+        std::mem::take(&mut self.record_jobs)
+    }
+
+    /// #816: the best official times, shared (`Records On`), for the web interface.
+    pub fn records(&self) -> Option<Arc<RwLock<Board>>> {
+        self.records.clone()
     }
 
     /// The player is out of the session (their connection's `session` is the caller's to clear).
@@ -1901,8 +2173,14 @@ impl Server {
         let (mut gone, mut quiet) = (Vec::new(), Vec::new());
         for (addr, c) in &self.conns {
             let silent = now_ms.saturating_sub(c.ep.last_heard_ms);
-            // a seat in a session is held longer than a connection that only looks around
-            let limit = if c.session.is_some() { self.cfg.seat_ms.max(self.cfg.timeout_ms) } else { self.cfg.timeout_ms };
+            // a seat in a session is held longer than a connection that only looks around; #788: a game that builds its
+            // shaders at the loading barrier (its frame blocks, it sends nothing) up to the load timeout
+            let compile = match (c.player, c.session) {
+                (Some(p), Some(DAILY_ID)) => self.daily.as_ref().and_then(|d| d.room().compile_wait_ms(p)),
+                (Some(p), Some(id)) => self.sessions.get(&id).and_then(|s| s.compile_wait_ms(p)),
+                _ => None,
+            };
+            let limit = if c.session.is_some() { self.cfg.seat_ms.max(self.cfg.timeout_ms).max(compile.unwrap_or(0)) } else { self.cfg.timeout_ms };
             if silent > limit || (c.player.is_none() && now_ms.saturating_sub(c.since_ms) > HELLO_MS) {
                 gone.push(*addr);
             } else if c.session.is_some() && !c.away && silent > self.cfg.away_ms {
@@ -2073,6 +2351,8 @@ pub(crate) struct Remote {
     shared: Arc<Shared>,
     admin: mpsc::Sender<AdminRequest>,
     start: Instant,
+    /// #816: the leaderboard (`Records On`, fixed at the start)
+    records: Option<Arc<RwLock<Board>>>,
 }
 
 impl Remote {
@@ -2084,6 +2364,16 @@ impl Remote {
         let (answer, got) = mpsc::channel();
         self.admin.send((cmd, answer)).map_err(|_| "the server has stopped".to_owned())?;
         got.recv_timeout(Duration::from_secs(2)).map_err(|_| "the server did not answer".to_owned())?
+    }
+
+    /// #816: the leaderboard, `Records On`.
+    pub(crate) fn records(&self) -> Option<&RwLock<Board>> {
+        self.records.as_deref()
+    }
+
+    /// #816: `RecordsTop` as the snapshot has it, without a copy of the rest.
+    pub(crate) fn records_top(&self) -> usize {
+        self.shared.snapshot.lock().unwrap_or_else(|e| e.into_inner()).records_top
     }
 
     pub(crate) fn recent_log(&self) -> Vec<LogLine> {
@@ -2161,6 +2451,63 @@ fn daily_writer(dir: PathBuf, start: Instant) -> io::Result<DailyWriter> {
     Ok((to_disk, said, thread))
 }
 
+/// The feed's writer (#784): a thread that appends the lines the weekly challenge tells to `FeedFile`, in order, so the
+/// disk never holds up the relay. A line that cannot be written is a warning in the log; the server goes on.
+type FeedWriter = (mpsc::Sender<Vec<String>>, mpsc::Receiver<LogLine>, JoinHandle<()>);
+
+fn feed_writer(path: PathBuf, start: Instant) -> io::Result<FeedWriter> {
+    let (to_disk, jobs) = mpsc::channel::<Vec<String>>();
+    let (say, said) = mpsc::channel();
+    let thread = std::thread::Builder::new().name("motor-net feed".into()).spawn(move || {
+        for lines in jobs {
+            if let Err(e) = crate::daily::feed::append(&path, &lines) {
+                let text = format!("weekly challenge: the feed {} not written: {e}", path.display());
+                let _ = say.send(LogLine { ms: start.elapsed().as_millis() as u64, verbose: false, warn: true, viewer: false, text });
+            }
+        }
+    })?;
+    Ok((to_disk, said, thread))
+}
+
+/// The records' writer (#816): a thread that appends to and rewrites `records.txt` in `dir` (`records::Job`), in
+/// order, so the disk never holds up the relay. A job that fails is a warning in the log; the server goes on.
+type RecordsWriter = (mpsc::Sender<RecordJob>, mpsc::Receiver<LogLine>, JoinHandle<()>);
+
+fn records_writer(dir: PathBuf, start: Instant) -> io::Result<RecordsWriter> {
+    let (to_disk, jobs) = mpsc::channel::<RecordJob>();
+    let (say, said) = mpsc::channel();
+    let thread = std::thread::Builder::new().name("motor-net records".into()).spawn(move || {
+        for job in jobs {
+            if let Err(e) = job.run(&dir) {
+                let text = format!("records: {} not written: {e}", records::FILE);
+                let _ = say.send(LogLine { ms: start.elapsed().as_millis() as u64, verbose: false, warn: true, viewer: false, text });
+            }
+        }
+    })?;
+    Ok((to_disk, said, thread))
+}
+
+/// The upload's writer (#835): a thread that writes each race report into the outbox folder (`upload::Job`), in order,
+/// so the render and the disk never hold up the relay. A report that cannot be written is a warning in the log.
+type UploadWriter = (mpsc::Sender<UploadJob>, mpsc::Receiver<LogLine>, JoinHandle<()>);
+
+fn upload_writer(dir: PathBuf, start: Instant) -> io::Result<UploadWriter> {
+    let (to_disk, jobs) = mpsc::channel::<UploadJob>();
+    let (say, said) = mpsc::channel();
+    let thread = std::thread::Builder::new().name("motor-net upload".into()).spawn(move || {
+        for job in jobs {
+            let (warn, text) = match job.run(&dir) {
+                Ok(()) => (false, format!("upload: race {} written to {}", job.what(), dir.display())),
+                Err(e) => (true, format!("upload: race {} not written: {e}", job.what())),
+            };
+            if say.send(LogLine { ms: start.elapsed().as_millis() as u64, verbose: false, warn, viewer: false, text }).is_err() {
+                break;
+            }
+        }
+    })?;
+    Ok((to_disk, said, thread))
+}
+
 /// Start a server on a UDP socket at `bind` (port 0 = any free one), on its own thread. `log` gets every log line.
 pub fn spawn(bind: SocketAddr, cfg: ServerConfig, mut log: impl FnMut(&LogLine) + Send + 'static) -> io::Result<ServerHandle> {
     let mut server = Server::bind(bind, cfg)?;
@@ -2168,7 +2515,7 @@ pub fn spawn(bind: SocketAddr, cfg: ServerConfig, mut log: impl FnMut(&LogLine) 
     let start = Instant::now();
     let shared = Arc::new(Shared { snapshot: Mutex::new(server.snapshot(0)), recent: Mutex::new(VecDeque::new()), stop: AtomicBool::new(false) });
     let (admin, commands) = mpsc::channel::<AdminRequest>();
-    let remote = Remote { shared, admin, start };
+    let remote = Remote { shared, admin, start, records: server.records() };
     let theirs = remote.clone();
     let archive = match server.cfg.record_dir.clone() {
         Some(dir) => Some(archive_writer(dir, server.cfg.record_keep, start)?),
@@ -2176,6 +2523,18 @@ pub fn spawn(bind: SocketAddr, cfg: ServerConfig, mut log: impl FnMut(&LogLine) 
     };
     let daily = match server.cfg.daily.dir.clone().filter(|_| server.cfg.daily.on) {
         Some(dir) => Some(daily_writer(dir, start)?),
+        None => None,
+    };
+    let records = match server.cfg.records_dir.clone().filter(|_| server.cfg.records) {
+        Some(dir) => Some(records_writer(dir, start)?),
+        None => None,
+    };
+    let uploads = match server.cfg.upload_dir.clone() {
+        Some(dir) => Some(upload_writer(dir, start)?),
+        None => None,
+    };
+    let feed = match server.cfg.daily.feed.clone().filter(|_| server.cfg.daily.on) {
+        Some(path) => Some(feed_writer(path, start)?),
         None => None,
     };
     let thread = std::thread::Builder::new().name("motor-net server".into()).spawn(move || {
@@ -2210,9 +2569,39 @@ pub fn spawn(bind: SocketAddr, cfg: ServerConfig, mut log: impl FnMut(&LogLine) 
                     theirs.note(line);
                 }
             }
+            let told = server.drain_feed();
+            if let Some((to_disk, said, _)) = &feed {
+                if !told.is_empty() {
+                    let _ = to_disk.send(told);
+                }
+                for line in said.try_iter() {
+                    log(&line);
+                    theirs.note(line);
+                }
+            }
             while let Ok((cmd, answer)) = commands.try_recv() {
                 let _ = answer.send(server.admin(now, cmd));
                 next_snapshot = 0;
+            }
+            let jobs = server.drain_records();
+            if let Some((to_disk, said, _)) = &records {
+                for j in jobs {
+                    let _ = to_disk.send(j);
+                }
+                for line in said.try_iter() {
+                    log(&line);
+                    theirs.note(line);
+                }
+            }
+            let reports = server.drain_uploads();
+            if let Some((to_disk, said, _)) = &uploads {
+                for j in reports {
+                    let _ = to_disk.send(j);
+                }
+                for line in said.try_iter() {
+                    log(&line);
+                    theirs.note(line);
+                }
             }
             let stop = theirs.stopped();
             if stop {
@@ -2244,6 +2633,43 @@ pub fn spawn(bind: SocketAddr, cfg: ServerConfig, mut log: impl FnMut(&LogLine) 
                     since = mark;
                 }
                 load = Load::default();
+            }
+        }
+        // the records' last changes are on disk before the server is gone
+        if let Some((to_disk, said, writer)) = records {
+            for j in server.drain_records() {
+                let _ = to_disk.send(j);
+            }
+            drop(to_disk);
+            let _ = writer.join();
+            for line in said.try_iter() {
+                log(&line);
+                theirs.note(line);
+            }
+        }
+        // the reports' last files are on disk before the server is gone
+        if let Some((to_disk, said, writer)) = uploads {
+            for j in server.drain_uploads() {
+                let _ = to_disk.send(j);
+            }
+            drop(to_disk);
+            let _ = writer.join();
+            for line in said.try_iter() {
+                log(&line);
+                theirs.note(line);
+            }
+        }
+        // the feed's last lines are on disk before the server is gone
+        if let Some((to_disk, said, writer)) = feed {
+            let told = server.drain_feed();
+            if !told.is_empty() {
+                let _ = to_disk.send(told);
+            }
+            drop(to_disk);
+            let _ = writer.join();
+            for line in said.try_iter() {
+                log(&line);
+                theirs.note(line);
             }
         }
         // the weekly challenge's last changes are on disk before the server is gone
@@ -2362,6 +2788,18 @@ mod tests {
     use crate::fake::{FakePlan, FakeRacer};
     use crate::transport::{Conditioner, LinkOptions, MemNet};
 
+    /// #817: `status` names a player of the weekly room, who is in neither a session nor "no session".
+    #[test]
+    fn status_lists_the_players_of_the_weekly_room() {
+        let player = |id, name: &str, session| PlayerInfo { id, name: name.into(), addr: "203.0.113.9:40000".parse().unwrap(), ping_ms: 30, session, idle_ms: 0, away: false, connected_ms: 0, resends: 0, files: PlayerFiles::Unknown };
+        let snap = Snapshot { name: "S".into(), players: vec![player(3, "Ann", Some(DAILY_ID)), player(4, "Bob", None)], ..Snapshot::default() };
+        let text = snap.to_string();
+        assert!(text.starts_with("S (), up 0 s: 2 players, 0 sessions"), "{text}");
+        assert!(text.contains("Ann") && text.contains("in the weekly room"), "{text}");
+        assert!(text.contains("Bob") && text.contains("in no session"), "{text}");
+        assert_eq!(text.matches("Ann").count(), 1, "listed once: {text}");
+    }
+
     /// #672: the stats line says what changed since the last one, counts the loop's passes, and an idle server writes none.
     #[test]
     fn the_stats_line_reports_changes_and_stays_quiet_when_idle() {
@@ -2394,7 +2832,7 @@ mod tests {
         assert!(text.contains("+3 connects +0 timeouts +0 resends +0 limited") && text.ends_with("loop max 0.0 ms avg 0.00 ms capped 0"), "{text}");
         // #708: a snapshot's counter has the live links' resends already, so a player's own figure is not added again
         snap.counters.resends = 47;
-        snap.players = vec![PlayerInfo { id: 1, name: "Ann".into(), addr: MemNet::addr(1), ping_ms: 30, session: None, idle_ms: 0, away: false, connected_ms: 1000, resends: 7 }];
+        snap.players = vec![PlayerInfo { id: 1, name: "Ann".into(), addr: MemNet::addr(1), ping_ms: 30, session: None, idle_ms: 0, away: false, connected_ms: 1000, resends: 7, files: PlayerFiles::Unknown }];
         let (text, _) = stats_text(&snap, &mark, &Load::default()).unwrap();
         assert!(text.contains("+7 resends"), "{text}");
         assert_eq!(server.take_capped(), 0);
@@ -2469,6 +2907,138 @@ mod tests {
         plain.set_unix_ms(at("2026-11-18"));
         plain.step(10);
         assert!(plain.drain_daily().is_empty() && plain.daily.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #816: a race's official finishers become records (the pinned files and the default tuning); a game with
+    /// another car file does not, and without a pin nothing is kept. `records strike` takes a player out again.
+    #[test]
+    fn official_finishers_become_records() {
+        use crate::daily::calendar::Day;
+        use crate::proto::{CAR_MAX, DEFAULT_TUNE, TRACK_MAX};
+        let fp = |car_file: u32| Fingerprint { tune: DEFAULT_TUNE, tracks: [7; TRACK_MAX as usize], cars: [car_file; CAR_MAX as usize] };
+        let race = |pin: bool| -> (Server, Vec<RecordJob>) {
+            let net = MemNet::new();
+            let daily = DailyCfg { on: true, ..DailyCfg::default() };
+            let cfg = ServerConfig { version: "test".into(), seed: Some(3), timing: Timing { min_lap_ms: 0, ..Timing::default() }, daily, records: true, ..Default::default() };
+            let mut server = Server::new(Box::new(net.link(MemNet::addr(0))), cfg);
+            let unpinned = server.drain_log().iter().any(|l| l.warn && l.text.starts_with("records: no pinned reference"));
+            assert!(unpinned, "the start says why nothing is kept yet");
+            if pin {
+                assert!(server.daily.as_mut().unwrap().pin(&fp(5), "Ref", 0));
+            }
+            server.set_unix_ms(Day::parse("2026-11-18").unwrap().start_ms() + 12_345);
+            let mut racers: Vec<FakeRacer> = (0..3u16)
+                .map(|i| {
+                    let link: Box<dyn Link> = Box::new(net.link(MemNet::addr(1 + i)));
+                    // P2's car files are not the pinned ones
+                    let id = Identity { version: "test".into(), fp: fp(if i == 2 { 6 } else { 5 }), ..Identity::new(&format!("P{i}"), [1, 2, 3]) };
+                    let plan = FakePlan { create: i == 0, session: "rec".into(), track: 8, laps: 2, min_players: 3, car: 1 + i as u8, lap_ms: 20_000 + 100 * u32::from(i), ..FakePlan::default() };
+                    FakeRacer::new(Client::with_link(link, MemNet::addr(0), id), plan)
+                })
+                .collect();
+            let mut now = 1000u64;
+            while now < 300_000 && !racers.iter().all(|r| r.results.is_some()) {
+                now += 4;
+                server.step(now);
+                for r in &mut racers {
+                    r.step(now);
+                }
+            }
+            assert!(racers.iter().all(|r| r.results.is_some()), "the race ended");
+            let jobs = server.drain_records();
+            (server, jobs)
+        };
+        let (_, jobs) = race(false);
+        assert!(jobs.is_empty(), "nothing is official without a pin");
+        let (mut server, jobs) = race(true);
+        let [RecordJob::Append(rows)] = &jobs[..] else { panic!("{jobs:?}") };
+        let got: Vec<_> = rows.iter().map(|r| (r.name.as_str(), r.who.as_str(), r.track, r.car, r.laps, r.src, r.wet)).collect();
+        assert_eq!(got, [("P0", "n:p0", 8, 1, 2, Src::Room, false), ("P1", "n:p1", 8, 2, 2, Src::Room, false)]);
+        assert!(rows.iter().all(|r| r.at_ms == Day::parse("2026-11-18").unwrap().start_ms() + 12_000 && r.lap_ms > 0 && r.race_ms >= 2 * r.lap_ms.min(20_000)), "{rows:?}");
+        let board = server.records().unwrap();
+        assert_eq!(board.read().unwrap().top(records::Kind::Race(2), 8, &[], 10).iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["P0", "P1"]);
+        // a moderator's strike: out of the board and the file
+        assert_eq!(Admin::parse("records strike p0"), Ok(Admin::RecordsStrike("p0".into())));
+        assert!(Admin::parse("records").is_err() && Admin::parse("records strike").is_err());
+        assert_eq!(server.admin(0, Admin::RecordsStrike("p0".into())), Ok("records of p0 struck (1 player)".into()));
+        assert_eq!(server.drain_records(), [RecordJob::Strike(vec!["n:p0".into()])]);
+        assert_eq!(board.read().unwrap().top(records::Kind::Lap, 8, &[], 10).iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["P1"]);
+        assert_eq!(server.admin(0, Admin::RecordsStrike("p0".into())), Err("no records of p0".into()));
+    }
+
+    /// #835: an official race leaves one report with only its official rows (a gap in the places for the other),
+    /// its recording and a fresh id; no pin, `Upload Off` or a second race change what comes out.
+    #[test]
+    fn an_official_race_becomes_a_report() {
+        use crate::daily::calendar::Day;
+        use crate::proto::{CAR_MAX, DEFAULT_TUNE, TRACK_MAX};
+        let fp = |car_file: u32| Fingerprint { tune: DEFAULT_TUNE, tracks: [7; TRACK_MAX as usize], cars: [car_file; CAR_MAX as usize] };
+        let race = |pin: bool, upload: bool, bare0: bool| -> (Server, Vec<UploadJob>) {
+            let net = MemNet::new();
+            let daily = DailyCfg { on: true, ..DailyCfg::default() };
+            let cfg = ServerConfig { name: "Test srv".into(), version: "test".into(), seed: Some(3), timing: Timing { min_lap_ms: 0, ..Timing::default() }, daily, upload, upload_dir: Some(PathBuf::from("outbox")), ..Default::default() };
+            let mut server = Server::new(Box::new(net.link(MemNet::addr(0))), cfg);
+            let warned = server.drain_log().iter().any(|l| l.warn && l.text.starts_with("upload: no pinned reference"));
+            assert_eq!(warned, upload, "the start says why nothing is written yet");
+            if pin {
+                assert!(server.daily.as_mut().unwrap().pin(&fp(5), "Ref", 0));
+            }
+            server.set_unix_ms(Day::parse("2026-11-18").unwrap().start_ms() + 45_296_000);
+            let mut racers: Vec<FakeRacer> = (0..3u16)
+                .map(|i| {
+                    let link: Box<dyn Link> = Box::new(net.link(MemNet::addr(1 + i)));
+                    // P1's car files are not the pinned ones
+                    let id = Identity { version: "test".into(), fp: fp(if i == 1 { 6 } else { 5 }), ..Identity::new(&format!("P{i}"), [1, 2, 3]) };
+                    let plan = FakePlan { create: i == 0, session: "up".into(), track: 5, laps: 2, min_players: 3, car: 1 + i as u8, lap_ms: 20_000 + 100 * u32::from(i), profile: (!(bare0 && i == 0)).then(|| Profile { team: format!("T{i}"), manual: i != 2, controller: if i == 2 { Controller::Pad } else { Controller::Wheel }, paint: [[1, 2, 3], [4, 5, 6], [7, 8, 9]] }), ..FakePlan::default() };
+                    FakeRacer::new(Client::with_link(link, MemNet::addr(0), id), plan)
+                })
+                .collect();
+            let mut now = 1000u64;
+            while now < 300_000 && !racers.iter().all(|r| r.results.is_some()) {
+                now += 4;
+                server.step(now);
+                for r in &mut racers {
+                    r.step(now);
+                }
+            }
+            assert!(racers.iter().all(|r| r.results.is_some()), "the race ended");
+            let jobs = server.drain_uploads();
+            (server, jobs)
+        };
+        assert!(race(false, true, false).1.is_empty(), "nothing is official without a pin");
+        assert!(race(true, false, false).1.is_empty(), "Upload Off writes nothing");
+        // a game that sent no profile (a bot) is not reported: the site takes no "unknown" gearbox or controller
+        let [UploadJob(bare)] = &race(true, true, true).1[..] else { panic!() };
+        assert_eq!(bare.rows.iter().map(|r| (r.position, r.name.as_str())).collect::<Vec<_>>(), [(3, "P2")]);
+        let (_, jobs) = race(true, true, false);
+        let [UploadJob(report)] = &jobs[..] else { panic!("{jobs:?}") };
+        let got: Vec<_> = report.rows.iter().map(|r| (r.position, r.name.as_str(), r.car, r.status)).collect();
+        assert_eq!(got, [(1, "P0", 1, upload::Status::Finished), (3, "P2", 3, upload::Status::Finished)], "P1's game is not the reference: a gap");
+        assert!(report.rows.iter().all(|r| r.race_ms >= 40_000 && r.best_lap_ms >= 20_000 && r.best_lap_start_ms <= r.race_ms && r.colour == [1, 2, 3]), "{:?}", report.rows);
+        assert_eq!((report.server.as_str(), report.track, report.laps, report.mode, report.wet), ("Test srv", 5, 2, upload::Mode::Race, false));
+        assert_eq!(report.id.len(), 36);
+        let words: Vec<_> = report.rows.iter().map(|r| (r.team.as_str(), r.gearbox.as_str(), r.controller.as_str(), r.car_colours[1])).collect();
+        assert_eq!(words, [("T0", "manual", "wheel", [4, 5, 6]), ("T2", "automatic", "gamepad", [4, 5, 6])]);
+        // GO was a few seconds into the race's own clock, 12:34:56 UTC less what the race took
+        let go_unix = report.started;
+        let day = Day::parse("2026-11-18").unwrap().start_ms() / 1000;
+        assert!(go_unix > day + 45_296 - 400 && go_unix < day + 45_296, "{go_unix} vs {}", day + 45_296);
+        let text = report.render();
+        assert!(text.contains("\"track\":\"okkunspeedway\"") && text.contains("\"car\":\"python v12\"") && text.contains("\"playerName\":\"P2\"") && !text.contains("\"P1\"") && !text.contains("apiKey"), "{}", &text[..text.len().min(400)]);
+        assert!(report.recording.as_ref().is_some_and(|t| crate::tape::Tape::decode(t).is_ok()) && !text.contains("\"raceRecording\":null"));
+        // a second race has an id of its own
+        let (_, again) = race(true, true, false);
+        assert_ne!(again[0].0.id, report.id);
+        // the file the writer leaves
+        let dir = std::env::temp_dir().join(format!("motor-net-report-{}", std::process::id()));
+        jobs[0].run(&dir).unwrap();
+        let file = dir.join(report.file_name());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+        // a check by hand (`python3 -m json.tool`) keeps the file
+        if let Some(keep) = std::env::var_os("MOTOR_KEEP_REPORT") {
+            std::fs::copy(&file, keep).unwrap();
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

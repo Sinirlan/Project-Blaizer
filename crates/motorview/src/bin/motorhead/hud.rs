@@ -11,12 +11,14 @@
 use crate::front::{fmt_time, Game, RaceState};
 use crate::front::menu_modern::{glass_time, Glass};
 use crate::hud_glass::{self, Cluster, Msg, PlateStyle, Pos, RowGap, SplitRow, Splits, Stack};
+use crate::hud_perf;
 use motor_net::proto::GhostKind;
-use crate::hud_layout::{Extents, HudElem, HudLayout, HudRects, HudSettings, MapMode, Placement, Put, Rect, ELEM_SCALE};
+use crate::hud_layout::{Extents, HudElem, HudLayout, HudRects, HudSettings, MapMode, PerfStyle, Placement, Put, Rect, ELEM_SCALE};
 use glam::Vec3;
 use motor_sim::race::Gap;
 use motorview::minimap::map_point;
-use motorview::ui::{Batch, FontStyle, WHITE};
+use motorview::render::{SceneFrost, SCENE_FROST_RECTS};
+use motorview::ui::{Batch, Canvas, FontStyle, WHITE};
 use motorview::ui_font::HudFont;
 
 const LEFT: f32 = 12.0;
@@ -139,9 +141,19 @@ fn extents(h: &HudSettings, map: (f32, f32), split_rows: usize) -> Extents {
     Extents { left, right, map: if h.map { map } else { (0.0, 0.0) }, splits: hud_glass::splits_size(split_rows), top: 8.0, bottom: 10.0 }
 }
 
-/// REMASTER: the map disc's size (0 without the lap's profile, #323 phase 3) and the splits block's rows.
+/// REMASTER: the sizes at 100 % that the pieces' homes depend on.
+#[derive(Clone, Copy, Debug)]
+struct Sizes {
+    map: (f32, f32),
+    /// the splits block's rows
+    rows: usize,
+    /// the FPS counter in its style (#545)
+    perf: (f32, f32),
+}
+
+/// REMASTER: the map disc's size (0 without the lap's profile, #323 phase 3), the splits block's rows and the counter.
 /// The splits block is sized for the most rows the settings can show, so the HUD does not resize as one appears.
-fn sizes(g: &Game, r: &RaceState) -> ((f32, f32), usize) {
+fn sizes(g: &Game, r: &RaceState) -> Sizes {
     let map = if g.tracks[r.track].profile.is_some() { hud_glass::map_size() } else { (0.0, 0.0) };
     let s = &g.settings;
     let rows = if live_enabled(g, r) {
@@ -151,14 +163,14 @@ fn sizes(g: &Game, r: &RaceState) -> ((f32, f32), usize) {
     } else {
         0
     };
-    (map, rows)
+    Sizes { map, rows, perf: hud_perf::size(&s.hud) }
 }
 
 /// REMASTER: where the HUD Settings put the corner elements on a `w` x 480 canvas.
 fn placement_w(g: &Game, r: &RaceState, w: f32) -> Placement {
     let h = &g.settings.hud.shown(g.settings.info_detail);
-    let (map, rows) = sizes(g, r);
-    h.place(w, &extents(h, map, rows))
+    let z = sizes(g, r);
+    h.place(w, &extents(h, z.map, z.rows))
 }
 
 /// What the HUD shows a piece in (#542): the race, the race paused (the centre pieces and plates hidden), or the
@@ -179,6 +191,8 @@ fn stock_put(e: HudElem, pl: Placement, w: f32) -> ((f32, f32), f32, (f32, f32))
         HudElem::Stack => ((w - RIGHT_MARGIN, 8.0), pl.scale, (-pl.dx, pl.dy)),
         HudElem::Map => ((w - hud_glass::MAP_INSET.0, 480.0 - hud_glass::MAP_INSET.1), pl.scale, (-pl.dx, -pl.dy)),
         HudElem::Splits => (hud_glass::SPLITS_ANCHOR, pl.scale, (pl.dx, -pl.dy)),
+        // the FPS counter (#545) hangs under the cluster: it goes with it
+        HudElem::Perf => (hud_glass::CLUSTER_ANCHOR, pl.scale, (pl.dx, pl.dy)),
         _ => ((0.0, 0.0), 1.0, (0.0, 0.0)),
     }
 }
@@ -201,11 +215,11 @@ fn moved(home: Rect, (a, k, o): ((f32, f32), f32, (f32, f32))) -> Rect {
 /// REMASTER (#542): the player's layout that draws what the stock auto-fit `pl` draws on a `w` wide canvas at HUD Scale
 /// `hud_scale`, so the layout editor's first change moves nothing else. The anchors are the stock ones; the scales are
 /// whole percent, so a piece the fit shrank can differ by a fraction of a pixel.
-fn freeze_with(pl: Placement, w: f32, map: (f32, f32), rows: usize, hud_scale: u32) -> HudLayout {
+fn freeze_with(pl: Placement, w: f32, z: Sizes, hud_scale: u32) -> HudLayout {
     let mut out = HudLayout::stock();
     let hs = hud_scale as f32 / 100.0;
     for e in HudElem::ALL {
-        let h = home(e, w, map, rows);
+        let h = home(e, w, z);
         let (a, k, o) = stock_eff(e, pl, w, h);
         let l = &mut out.elems[e as usize];
         l.scale = ((k / hs * 100.0).round() as u32).clamp(ELEM_SCALE.0, ELEM_SCALE.1);
@@ -220,14 +234,12 @@ fn freeze_with(pl: Placement, w: f32, map: (f32, f32), rows: usize, hud_scale: u
 
 /// REMASTER (#542): the stock layout of this race on a `w` wide canvas as the player's own (`freeze_with`).
 pub fn freeze(g: &Game, r: &RaceState, w: f32) -> HudLayout {
-    let (map, rows) = sizes(g, r);
-    freeze_with(placement_w(g, r, w), w, map, rows, g.settings.hud.scale)
+    freeze_with(placement_w(g, r, w), w, sizes(g, r), g.settings.hud.scale)
 }
 
 /// REMASTER (#542): a piece's box at 100 % where the stock layout draws it in this race (`home`).
 pub fn home_of(g: &Game, r: &RaceState, w: f32, e: HudElem) -> Rect {
-    let (map, rows) = sizes(g, r);
-    home(e, w, map, rows)
+    home(e, w, sizes(g, r))
 }
 
 /// REMASTER (#542): whether the Race line HUD can show the piece with these settings; the layout editor draws the others
@@ -239,7 +251,7 @@ pub fn elem_shown(g: &Game, r: &RaceState, e: HudElem) -> bool {
         HudElem::Cluster => h.cluster,
         HudElem::Stack => h.clocks.iter().any(|x| *x) || h.lap || h.pos,
         HudElem::Map => h.map && g.tracks[r.track].profile.is_some(),
-        HudElem::Splits => h.splits && sizes(g, r).1 > 0,
+        HudElem::Splits => h.splits && sizes(g, r).rows > 0,
         HudElem::Countdown => h.countdown,
         HudElem::Messages => h.messages,
         // WRONG WAY shows with InfoDetail All (and Custom)
@@ -248,6 +260,8 @@ pub fn elem_shown(g: &Game, r: &RaceState, e: HudElem) -> bool {
         HudElem::Chat => h.chat,
         HudElem::Proximity => h.proximity,
         HudElem::Plates => h.plates && s.name_plates > 0,
+        // the key shows it (#545): the editor always draws it
+        HudElem::Perf => true,
     }
 }
 
@@ -263,8 +277,9 @@ const PROX_BOX: (f32, f32, f32) = (238.0, 260.0, 82.0);
 
 /// REMASTER (#542): a piece's box where the stock layout draws it, at 100 % (canvas px; what the player's layout
 /// scales and moves about its anchor point). The sizes are the ones the stock fit uses; the centre pieces' are nominal.
-fn home(e: HudElem, w: f32, map: (f32, f32), rows: usize) -> Rect {
+fn home(e: HudElem, w: f32, z: Sizes) -> Rect {
     let d = Glass::hud(w, 1.0);
+    let (map, rows) = (z.map, z.rows);
     match e {
         HudElem::Cluster => {
             let (cw, ch) = hud_glass::cluster_size();
@@ -285,6 +300,7 @@ fn home(e: HudElem, w: f32, map: (f32, f32), rows: usize) -> Rect {
         HudElem::WrongWay => hud_glass::wrong_way_home(d),
         HudElem::ModeTags => hud_glass::mode_tags_home(d),
         HudElem::Chat => hud_glass::chat_home(d),
+        HudElem::Perf => [hud_perf::STOCK.0, hud_perf::STOCK.1, z.perf.0, z.perf.1],
         // they follow cars in the world: only scaled, never moved
         HudElem::Proximity | HudElem::Plates => [0.0, 0.0, w, 480.0],
     }
@@ -293,7 +309,7 @@ fn home(e: HudElem, w: f32, map: (f32, f32), rows: usize) -> Rect {
 /// REMASTER (#542): where a piece's box lies on a `w` wide canvas, without drawing it: its home moved by the player's
 /// layout (when custom) or by the stock fit `pl`. The pieces that follow the cars (the arrows, the name plates) have a
 /// nominal box of the editor's (`PROX_BOX`, `SAMPLE_PLATE_BOX`), scaled by the layout's factor.
-fn box_for(h: &HudSettings, e: HudElem, w: f32, map: (f32, f32), rows: usize, pl: Placement) -> Rect {
+fn box_for(h: &HudSettings, e: HudElem, w: f32, z: Sizes, pl: Placement) -> Rect {
     if !e.movable() {
         let k = if h.layout.custom { h.layout.get(e).factor(h.scale) } else { 1.0 };
         let (c, size) = if e == HudElem::Proximity {
@@ -305,7 +321,7 @@ fn box_for(h: &HudSettings, e: HudElem, w: f32, map: (f32, f32), rows: usize, pl
         };
         return [c.0 - size.0 * k * 0.5, c.1 - size.1 * k * 0.5, size.0 * k, size.1 * k];
     }
-    let hm = home(e, w, map, rows);
+    let hm = home(e, w, z);
     if h.layout.custom { h.layout.get(e).placed(hm, w, h.scale) } else { moved(hm, stock_eff(e, pl, w, hm)) }
 }
 
@@ -313,14 +329,15 @@ fn box_for(h: &HudSettings, e: HudElem, w: f32, map: (f32, f32), rows: usize, pl
 /// thumbnail. A splits block with no rows still gets the three-row box, so the thumbnail can show it dashed. The
 /// Classic HUD has no layout: its pieces sit where the stock fit puts them.
 pub fn layout_boxes(g: &Game, r: &RaceState, w: f32) -> [Rect; HudElem::COUNT] {
-    let (map, rows) = sizes(g, r);
+    let z = sizes(g, r);
+    let z = Sizes { rows: if z.rows == 0 { 3 } else { z.rows }, ..z };
     let mut h = g.settings.hud;
     h.layout.custom &= g.settings.view.modern_hud();
     // #703: laid out in the HUD's box, then moved to where the box sits on the canvas
     let (w, x0) = h.hud_box(w);
     let pl = placement_w(g, r, w);
     HudElem::ALL.map(|e| {
-        let rc = box_for(&h, e, w, map, if rows == 0 { 3 } else { rows }, pl);
+        let rc = box_for(&h, e, w, z, pl);
         [rc[0] + x0, rc[1], rc[2], rc[3]]
     })
 }
@@ -332,8 +349,7 @@ struct Lay<'a> {
     /// the box the pieces are laid out in (#703: the whole canvas, or its centre 16:9) and its left edge on the canvas
     w: f32,
     x0: f32,
-    map: (f32, f32),
-    rows: usize,
+    z: Sizes,
     rects: HudRects,
 }
 
@@ -351,7 +367,7 @@ impl Lay<'_> {
 
     /// The transform of a movable piece in the player's layout.
     fn put_of(&self, e: HudElem) -> Put {
-        self.h.layout.get(e).put(home(e, self.w, self.map, self.rows), self.w, self.h.scale)
+        self.h.layout.get(e).put(home(e, self.w, self.z), self.w, self.h.scale)
     }
 
     /// Place what was drawn from `start`: the player's layout when it is custom, else `stock` (anchor, scale,
@@ -388,7 +404,7 @@ impl Lay<'_> {
 
     /// `box_for` on the canvas (#703: moved with the box).
     fn box_at(&self, e: HudElem, pl: Placement) -> Rect {
-        let rc = box_for(self.h, e, self.w, self.map, self.rows, pl);
+        let rc = box_for(self.h, e, self.w, self.z, pl);
         [rc[0] + self.x0, rc[1], rc[2], rc[3]]
     }
 
@@ -452,8 +468,8 @@ pub fn draw_rects(g: &Game, r: &RaceState, b: &mut Batch, mode: HudMode, px: f32
     } else {
         Placement { scale: 1.0, dx: 0.0, dy: 0.0 }
     };
-    let (map, rows) = if modern { sizes(g, r) } else { ((0.0, 0.0), 0) };
-    let mut lay = Lay { h, w, x0, map, rows, rects: HudRects::default() };
+    let z = if modern { sizes(g, r) } else { Sizes { map: (0.0, 0.0), rows: 0, perf: (0.0, 0.0) } };
+    let mut lay = Lay { h, w, x0, z, rects: HudRects::default() };
 
     // REMASTER: the glass name plates go first, so every HUD group and message lies over them (#323 phase 5)
     let edit = mode == HudMode::Edit;
@@ -655,7 +671,7 @@ pub fn draw_rects(g: &Game, r: &RaceState, b: &mut Batch, mode: HudMode, px: f32
         // while recording, and the console messages. APPROX: the original's positions [U]
         if modern {
             // REMASTER (#345): the REC / GHOST / DEMO tags top centre (the notice joins the centre messages below)
-            let modes: Vec<hud_glass::Mode> = [(r.recording_demo() || edit, hud_glass::Mode::Rec), (r.ghost_playing() && r.watch.is_none() && !edit, hud_glass::Mode::Ghost), (r.watch.is_some() && !edit, hud_glass::Mode::Demo)]
+            let modes: Vec<hud_glass::Mode> = [(r.recording_demo() || edit, hud_glass::Mode::Rec), (r.ghost_playing() && r.watch.is_none() && !edit, hud_glass::Mode::Ghost), (r.watch.is_some() && !edit && !g.filming, hud_glass::Mode::Demo)]
                 .into_iter()
                 .filter_map(|(on, m)| on.then_some(m))
                 .collect();
@@ -760,7 +776,7 @@ pub fn draw_rects(g: &Game, r: &RaceState, b: &mut Batch, mode: HudMode, px: f32
         if edit {
             // the layout editor: a sample of each, whatever the race is doing
             msgs = vec![Msg::Lap { best: true, ms: 83_120, pb: false, delta: Some(-540) }];
-            splits = (lay.rows > 0).then(|| sample_splits(r, lay.rows));
+            splits = (lay.z.rows > 0).then(|| sample_splits(r, lay.z.rows));
         }
         if modern {
             if h.messages {
@@ -769,7 +785,7 @@ pub fn draw_rects(g: &Game, r: &RaceState, b: &mut Batch, mode: HudMode, px: f32
                 lay.put(b, HudElem::Messages, start, stock_put(HudElem::Messages, pl, w));
             }
             // REMASTER (#346): the playback controls of demo play, low in the centre column
-            if let (true, false, Some(pb)) = (r.watch.is_some(), edit, r.pb.as_ref()) {
+            if let (true, false, Some(pb)) = (r.watch.is_some() && !g.filming, edit, r.pb.as_ref()) {
                 let cam = crate::playback::cam_label(r.sess.cam);
                 let hints = if pb.shown() { g.playback_hints(pb.ended) } else { Vec::new() };
                 crate::hud_transport::transport(b, Glass::hud(full, px), &pb.view(motor_sim::demo::race_ms(race), s.units), cam, &hints, g.clock);
@@ -933,12 +949,53 @@ pub fn draw_rects(g: &Game, r: &RaceState, b: &mut Batch, mode: HudMode, px: f32
             at = k.end;
         }
     }
+    // the FPS counter (#545) has its own layer in a race, above the pause screens (`draw_perf`); the editor always shows it
     if edit {
+        perf_piece(g, r, b, &mut lay, pl, true, px);
         for e in HudElem::ALL.into_iter().filter(|e| e.movable()) {
             lay.ghost(e, pl);
         }
     }
     lay.rects
+}
+
+/// REMASTER (#545): the FPS counter piece, in its style at its place in the layout.
+fn perf_piece(g: &Game, r: &RaceState, b: &mut Batch, lay: &mut Lay, pl: Placement, edit: bool, px: f32) {
+    let start = b.verts.len();
+    let hm = home(HudElem::Perf, lay.w, lay.z);
+    hud_perf::draw(b, g, r, Glass::hud(lay.w, px), (hm[0], hm[1]), edit);
+    lay.put(b, HudElem::Perf, start, stock_put(HudElem::Perf, pl, lay.w));
+    // its box is the card's, whatever is drawn in it (the background may be off)
+    lay.nominal(HudElem::Perf, pl);
+}
+
+/// REMASTER (#545): the race's scene frost with the Modern FPS card's rect added (`frost` = the podium emblem's, whose
+/// radius and blur then rule). Unchanged without the card's background, or outside the Modern HUD.
+pub fn perf_frost(g: &Game, r: &RaceState, size: (u32, u32), frost: Option<SceneFrost>) -> Option<SceneFrost> {
+    let h = &g.settings.hud;
+    if !g.settings.view.modern_hud() || h.perf_style != PerfStyle::Modern || !h.perf_back {
+        return frost;
+    }
+    let canvas = Canvas::hud(size);
+    let (s, ox, oy) = canvas.transform(size);
+    let [x, y, w, hh] = layout_boxes(g, r, canvas.w)[HudElem::Perf as usize];
+    let k = w / hud_perf::size(h).0;
+    let d = Glass::hud(canvas.w, 1.0);
+    let mut out = frost.unwrap_or(SceneFrost { rects: Default::default(), n: 0, radius: d.d(12.0) * k * s, blur: 12.0 * size.1 as f32 / 720.0, fade: [0.0; SCENE_FROST_RECTS] });
+    if out.n < SCENE_FROST_RECTS {
+        out.rects[out.n] = ([ox + (x + w * 0.5) * s, oy + (y + hh * 0.5) * s], [w * 0.5 * s, hh * 0.5 * s]);
+        out.fade[out.n] = 1.0;
+        out.n += 1;
+    }
+    Some(out)
+}
+
+/// REMASTER (#545): the FPS counter alone on a modern HUD batch, for its layer over the race and the pause screens.
+pub fn draw_perf(g: &Game, r: &RaceState, b: &mut Batch, px: f32) {
+    let h = &g.settings.hud.shown(g.settings.info_detail);
+    let (w, x0) = g.settings.hud.hud_box(b.canvas.w);
+    let mut lay = Lay { h, w, x0, z: sizes(g, r), rects: HudRects::default() };
+    perf_piece(g, r, b, &mut lay, placement_w(g, r, w), false, px);
 }
 
 /// The layout editor's splits block (#542): `rows` rows of the field in race order with made-up gaps (yours with a
@@ -1333,14 +1390,17 @@ mod tests {
                     let h = HudSettings { scale, margin, ..Default::default() };
                     let rows = 3;
                     let pl = h.place(w, &extents(&h, map, rows));
-                    let f = freeze_with(pl, w, map, rows, scale);
+                    let z = Sizes { map, rows, perf: hud_perf::size(&h) };
+                    let f = freeze_with(pl, w, z, scale);
                     assert!(f.custom);
                     for e in HudElem::ALL.into_iter().filter(|e| e.movable()) {
-                        let home = home(e, w, map, rows);
+                        let home = home(e, w, z);
                         let want = moved(home, stock_eff(e, pl, w, home));
                         let got = f.get(e).placed(home, w, scale);
+                        // half a percent of the HUD Scale on the piece's longer side, and a px of offset rounding
+                        let slack = 1.0 + home[2].max(home[3]) * scale as f32 / 100.0 * 0.005;
                         for i in 0..4 {
-                            assert!((want[i] - got[i]).abs() <= 2.0, "{e:?} at {w}, scale {scale}, margin {margin}: {want:?} {got:?}");
+                            assert!((want[i] - got[i]).abs() <= slack.max(2.0), "{e:?} at {w}, scale {scale}, margin {margin}: {want:?} {got:?}");
                         }
                     }
                     // the pieces that scale only keep their size: plates 100 %, the arrows the cluster's
@@ -1358,7 +1418,7 @@ mod tests {
         let map = hud_glass::map_size();
         for w in [640.0, 853.3, 1146.7] {
             for e in HudElem::ALL.into_iter().filter(|e| e.movable()) {
-                let h = home(e, w, map, 8);
+                let h = home(e, w, Sizes { map, rows: 8, perf: hud_perf::size(&HudSettings::default()) });
                 let p = stock.get(e).put(h, w, 100);
                 assert_eq!(p.k, 1.0);
                 assert!(p.off.0.abs() < 0.5 && p.off.1.abs() < 0.5, "{e:?} at {w}: {:?}", p.off);

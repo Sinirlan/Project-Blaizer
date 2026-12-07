@@ -40,6 +40,10 @@ pub const METALLIC_ENV: f32 = 2.0;
 /// REMASTER (#351, 09-remaster 9.41): `Vertex::env` of a car body face painted in a Pearl zone, also inside
 /// the paint band (fragment code 5.25). shader.wgsl `tag_finish` reads the three tags (1 gloss, 1.75, 2).
 pub const PEARL_ENV: f32 = 1.75;
+/// REMASTER (#770 phase 2): `Vertex::env` of a generated or imported car body's window glass (`Scene::remaster_cars` only),
+/// inside the paint band as gloss (Classic `vs_main` and every finish reader take it as 1); `vs_remaster` hands it on as
+/// fragment code 4.6 (Enhanced) / 1.25 (Reflection), so the rain's water beads know glass from paint (`car_glass`).
+pub const CAR_GLASS_ENV: f32 = 1.25;
 /// `Vertex::env` of an env-mapped scene-object polygon (Gouraud types 8/9 with flags & 0x60,
 /// 05-formats "Env-mapped polygons"): the track's `EnvMapName` texture times the vertex light (CLASSIC: the D3D
 /// env polygon, `0x4402f3` with `0x43ecfc`, #459; REMASTER: the software path's even light `0x42d044`)
@@ -186,7 +190,7 @@ fn is_night_lamp(name: &str) -> bool {
 }
 
 /// The spare normal byte for a texture: `LIT_LAMP`, `LIT_WINDOW` or 0.
-fn night_lit_byte(name: &str) -> i8 {
+pub(crate) fn night_lit_byte(name: &str) -> i8 {
     if is_night_lamp(name) {
         LIT_LAMP
     } else if is_night_lit(name) {
@@ -439,6 +443,10 @@ impl Scene {
         };
         self.hide_boxes = boxes;
         self.grass_cut = procgen::grass::cut(&self.grass, &self.grass_shares, &self.grass_src, self);
+        // REMASTER RT emissive lights (#842): no light from a hidden surface
+        let mut em = std::mem::take(&mut self.emitters);
+        em.refresh(&self.tris, |t| self.hidden_by_remaster(t) || self.fill_hide.get(t).copied().unwrap_or(false));
+        self.emitters = em;
     }
 
     /// World corner `i` as what the world fill shows copies it (#699): its colour and light (share bytes, `world_shares`,
@@ -562,9 +570,6 @@ pub struct Scene {
     pub wet_road: Vec<Vertex>,
     /// #699: per `wet_road` triangle the world triangle it copies (`procgen::road::wet_road`)
     pub wet_src: Vec<u32>,
-    /// #201 phase 4e: the lap length (m) the wet road's road coordinates (`uv`, procgen/road.rs) are laid out over; 0 when
-    /// they have none (no race line, or a dry race)
-    pub wet_lap: f32,
     pub water_params: Vec<[[f32; 4]; procgen::water::ROWS]>,
     pub water_hide: Vec<bool>,
     /// REMASTER the generated bed under the water (procgen/water.rs `Mesh::bed`)
@@ -657,6 +662,9 @@ pub struct Scene {
     pub remaster_car_halos: Vec<Vec<HaloInst>>,
     /// the track's MYW point lights, lit objects only (05-formats section 8)
     pub point_lights: PointLights,
+    /// REMASTER RT emissive lights (#842): the world's lit surfaces as area lights, with their grid (`emitters.rs`); empty on
+    /// a scene without a world
+    pub emitters: crate::emitters::Emitters,
     pub view_distance: f32,
     pub start_pos: Vec3,
     pub start_dir: Vec3,
@@ -971,7 +979,15 @@ struct Layers {
     world_names: HashMap<String, Option<f32>>,
     world: HashMap<usize, (Option<f32>, u32, u32)>,
     world_ratios: HashMap<usize, Vec<f32>>,
+    /// REMASTER night glow gain (#852): the recipe's `NAME GlowGain` textures (upper-case stem -> gain) and, per base layer
+    /// whose pack material was found, its gain
+    glow_gains: HashMap<String, f32>,
+    glow_gain_layers: HashMap<usize, f32>,
 }
+
+/// REMASTER (#574): the brightness the generated rims' shape (spoke count and angle, the floor's rings) is read at:
+/// Track1.trk's `3DAccBrightness` [O], so the same car has the same rims on every track. The colours stay the track's.
+const RIM_SHAPE_GAIN: f32 = 1.5;
 
 /// A track's `.trk` colour triple `k`, or `d`.
 fn trk_rgb(trk: &Config, k: &str, d: [f32; 3]) -> [f32; 3] {
@@ -998,6 +1014,8 @@ impl Layers {
             world_names: if pack { texpack::mapping(root, track) } else { HashMap::new() },
             world: HashMap::new(),
             world_ratios: HashMap::new(),
+            glow_gains: if pack { texpack::glow_gain(root, track) } else { HashMap::new() },
+            glow_gain_layers: HashMap::new(),
         }
     }
 
@@ -1092,6 +1110,9 @@ impl Layers {
             } else if let Some((root, track)) = self.pack_dir.clone() {
                 let m = texpack::find(&root, track, name, &mut self.pack_notes);
                 if !m.is_empty() {
+                    if let Some(&g) = self.glow_gains.get(&texpack::stem(name).to_ascii_uppercase()) {
+                        self.glow_gain_layers.insert(self.data.len() - 1, g);
+                    }
                     self.pending.push((self.data.len() - 1, m));
                 }
             }
@@ -1157,6 +1178,10 @@ impl Layers {
             if let Some(px) = emissive {
                 if pack.glow.len() < MAX_GLOW_LAYERS {
                     pack.map[*base][2] = pack.glow.len() as i32;
+                    if let Some(&g) = self.glow_gain_layers.get(base) {
+                        pack.glow_gain.resize(pack.glow.len(), 1.0);
+                        pack.glow_gain.push(g);
+                    }
                     pack.glow.push(px);
                     pack.counts[3] += 1;
                 } else if !pack.notes.iter().any(|n| n == "glow layer limit reached") {
@@ -1170,6 +1195,19 @@ impl Layers {
             }
         }
         pack
+    }
+
+    /// REMASTER (#574): the texels of layer `layer` at `RIM_SHAPE_GAIN` instead of the track's gain, as `get` makes them.
+    /// None when the track's gain already is that (read `data`), or the layer does not decode (a checker).
+    fn shape_texels(&self, lib: &TexLib, layer: usize) -> Option<Vec<u8>> {
+        if self.gain == [RIM_SHAPE_GAIN; 3] {
+            return None;
+        }
+        let ((name, zero_transparent, clamp), _) = self.by_name.iter().find(|(_, v)| v.0 == layer)?;
+        let img = lib.decode(name)?;
+        let mut pix = resample(&img, zero_transparent.then_some(0), *clamp);
+        pix.iter_mut().for_each(|c| *c = (*c as f32 * RIM_SHAPE_GAIN).min(255.0) as u8);
+        Some(pix)
     }
 
     /// #528 per layer: true for a clamped layer (`get` with UVs within one tile), which the shaders
@@ -2018,7 +2056,6 @@ fn load_parts(root: &Path, track: u32, car_ids: &[u32], paint: &[(usize, CarPain
         water: Vec::new(),
         wet_road: Vec::new(),
         wet_src: Vec::new(),
-        wet_lap: 0.0,
         water_params: Vec::new(),
         water_hide: Vec::new(),
         trees: Vec::new(),
@@ -2056,6 +2093,7 @@ fn load_parts(root: &Path, track: u32, car_ids: &[u32], paint: &[(usize, CarPain
         car_halos,
         remaster_car_halos,
         point_lights: if lean { PointLights::default() } else { PointLights::new(&world, look.light_intensity) },
+        emitters: crate::emitters::Emitters::default(),
         view_distance: fv(&trk, "ViewDistance").and_then(|v| v.first().copied()).unwrap_or(180.0),
         start_pos,
         start_dir,
@@ -2123,6 +2161,10 @@ fn load_parts(root: &Path, track: u32, car_ids: &[u32], paint: &[(usize, CarPain
         return Ok(scene);
     }
     Progress::report(progress, Stage::Remaster, 0.0)?;
+    // REMASTER RT emissive lights (#842): the lit surfaces, while the self-lit corners are known (the grid is finished by
+    // `set_hide` below)
+    scene.emitters = crate::emitters::build(&scene, &world_selflit);
+    log::info!(target: "render", "track {track}: emitters built in {:.0} ms", scene.emitters.build_ms);
     // REMASTER lighthouse beacons (#676)
     let halo = scene.fx.halo.map(|l| (l as f32, scene.layers.get(l).map_or([1.0; 3], |px| dominant(px))));
     scene.beacons = beacons(track, &scene.world_objects, halo);
@@ -2213,10 +2255,13 @@ fn load_parts(root: &Path, track: u32, car_ids: &[u32], paint: &[(usize, CarPain
     if !scene.hide_boxes.is_empty() {
         scene.stats.push_str(&format!("; {} hide boxes ({} tris)", scene.hide_boxes.len(), scene.fill_hide.iter().filter(|&&h| h).count()));
     }
+    if !scene.emitters.patches.is_empty() {
+        scene.stats.push_str(&format!("; {}", scene.emitters.summary()));
+    }
     // after the tree models: a fill's stamps (#466) leave out the cards they replace (`tree_hide`)
     if !fill.pieces.is_empty() {
         (scene.fill, scene.fill_shares) = procgen::fill::mesh(&fill, &scene);
-        scene.stats.push_str(&format!("; world fill {} pieces, {} tris", fill.pieces.len(), scene.fill.len() / 3));
+        scene.stats.push_str(&format!("; world fill {}, {} tris", crate::world_edit::pieces_text(fill.pieces.len()), scene.fill.len() / 3));
     }
     // REMASTER grass: the fill's bodies, else the built-in rule (`Grass none` turns it off);
     // after the fill so its ground pieces can join
@@ -2359,23 +2404,10 @@ pub struct WheelFit {
 }
 
 impl Scene {
-    /// REMASTER rain (#656): how much of the wet road stands in puddles (`WeatherLook::puddles`, 0 in a dry race).
-    pub fn puddles(&self) -> f32 {
-        self.look.weather.as_ref().map_or(0.0, |w| w.puddles.clamp(0.0, 1.0))
-    }
-
-    /// REMASTER rain (#734): `puddles` as the view draws them: the F11 Weather override's amount when it is on (the same rule as
-    /// `render::rain_look`: Remaster only), else the scene's own; 0 in a dry race.
-    pub fn puddles_in(&self, v: &crate::render::View) -> f32 {
-        let own = self.look.weather.as_ref();
-        let shown = own.map(|w| (v.mode == crate::render::RenderMode::Remaster).then_some(v.remaster.weather_tune).flatten().unwrap_or(*w));
-        shown.map_or(0.0, |w| w.puddles.clamp(0.0, 1.0))
-    }
-
     /// REMASTER rain (#201): the race on `track` is `w`. A wet race takes the track's rain look (`weather::load`), a dry
     /// one none: the scene as loaded. Call it before the scene goes to the GPU (`Gpu::load` copies the look). The sky photo
     /// follows the weather (#639, `sky::pick`; `Gpu::set_weather` takes it up after the load). A wet race also picks the wet road out of the world (`procgen::road`, phase 2) from `world`'s paved faces (none without a world).
-    pub fn set_weather(&mut self, root: &Path, track: u32, w: motor_sim::Weather, world: Option<&motor_sim::world::World>, line: Option<&motor_sim::race::Centreline>) {
+    pub fn set_weather(&mut self, root: &Path, track: u32, w: motor_sim::Weather, world: Option<&motor_sim::world::World>) {
         self.look.weather = crate::weather::look(root, track, w);
         // REMASTER rain sky (#639): the weather's photo (`sky::pick`), decoded only when it is another file (the Tron
         // grid keeps Goldbridge's)
@@ -2384,20 +2416,19 @@ impl Scene {
                 self.hdri = crate::sky::load_pick(&p).or_else(|| crate::sky::load(root, track));
             }
         }
-        self.wet_lap = line.filter(|_| w.wet() && world.is_some()).map_or(0.0, |l| l.length);
-        (self.wet_road, self.wet_src) = if let Some(world) = world.filter(|_| w.wet()) { Self::wet_road_of(&self.tris, world, line) } else { Default::default() };
+        (self.wet_road, self.wet_src) = if let Some(world) = world.filter(|_| w.wet()) { Self::wet_road_of(&self.tris, world) } else { Default::default() };
     }
 
     /// REMASTER rain: the wet road of this scene whatever its weather is now, kept by the game (which frees the scene
     /// after the upload) so `makeitrain` can wet a dry race later (`Gpu::set_weather_parts`).
-    pub fn wet_kit(&self, world: &motor_sim::world::World, line: &motor_sim::race::Centreline) -> WetKit {
-        let (road, src) = Self::wet_road_of(&self.tris, world, Some(line));
-        WetKit { cut: procgen::road::cut(&road, &src, |t| self.fill_hide.get(t).copied().unwrap_or(false)), road, lap: line.length }
+    pub fn wet_kit(&self, world: &motor_sim::world::World) -> WetKit {
+        let (road, src) = Self::wet_road_of(&self.tris, world);
+        WetKit { cut: procgen::road::cut(&road, &src, |t| self.fill_hide.get(t).copied().unwrap_or(false)), road }
     }
 
     /// The wet race's `WetKit` as this scene holds it (`wet_road`, `wet_cut`).
     pub fn wet_kit_now(&self) -> WetKit {
-        WetKit { road: self.wet_road.clone(), cut: self.wet_cut(), lap: self.wet_lap }
+        WetKit { road: self.wet_road.clone(), cut: self.wet_cut() }
     }
 
     /// REMASTER hide boxes (#699): the wet road without the copies of what `fill_hide` hides, drawn with the world fill;
@@ -2406,9 +2437,9 @@ impl Scene {
         procgen::road::cut(&self.wet_road, &self.wet_src, |t| self.fill_hide.get(t).copied().unwrap_or(false))
     }
 
-    fn wet_road_of(tris: &[Vertex], world: &motor_sim::world::World, line: Option<&motor_sim::race::Centreline>) -> (Vec<Vertex>, Vec<u32>) {
+    fn wet_road_of(tris: &[Vertex], world: &motor_sim::world::World) -> (Vec<Vertex>, Vec<u32>) {
         let t0 = std::time::Instant::now();
-        let r = procgen::road::wet_road_of(tris, world, line);
+        let r = procgen::road::wet_road_of(tris, world);
         log::debug!(target: "render", "wet road: {} of {} world triangles in {:.1} ms", r.0.len() / 3, tris.len() / 3, t0.elapsed().as_secs_f32() * 1000.0);
         r
     }
@@ -2438,13 +2469,12 @@ impl Scene {
     }
 }
 
-/// The wet-road mesh and the lap length its road coordinates span (`Scene::wet_road`, `Scene::wet_lap`), kept apart from the scene.
+/// The wet-road mesh (`Scene::wet_road`), kept apart from the scene.
 #[derive(Clone, Default)]
 pub struct WetKit {
     pub road: Vec<Vertex>,
     /// #699: the road without a hide box's hidden objects, drawn with the world fill (`Scene::wet_cut`; None: no cut)
     pub cut: Option<Vec<Vertex>>,
-    pub lap: f32,
 }
 
 /// REMASTER (#530): a generated car's model matrix moved straight down in world space by `drop` (m at full
@@ -2527,7 +2557,8 @@ fn build_car(
         // REMASTER: a rim file from `rimshop` (<install>/remaster/rims/carNN.rim) or the built-in
         let rim = procgen::rimfile::load(root, car).zip(face).map(|(style, f)| {
             let px = &layers.data[f.layer as usize];
-            let look = procgen::analyse(r, &|y, z| texel(px, f.fit, y, z), Some(style.spokes));
+            let shape = layers.shape_texels(lib, f.layer as usize);
+            let look = procgen::analyse(r, &|y, z| texel(shape.as_deref().unwrap_or(px), f.fit, y, z), &|y, z| texel(px, f.fit, y, z), Some(style.spokes));
             procgen::Rim { style, look }
         });
         let spec = procgen::WheelSpec { radius: r, half_width: half_w, side, face, rim, scale, tyre };
@@ -2823,6 +2854,8 @@ pub struct ShowroomCar {
     pub generated: Vec<Vertex>,
     /// RGBA8, TEX x TEX per layer (`Vertex::layer` indexes it)
     pub layers: Vec<Vec<u8>>,
+    /// REMASTER (#574): the wheel face layers' texels at `RIM_SHAPE_GAIN`, where the track's gain differs (layer -> texels)
+    pub shape: HashMap<usize, Vec<u8>>,
     /// wheel centres at rest, as `Scene::wheel_hubs`
     pub hubs: [Vec3; 4],
     /// FL, FR, BR, BL; None where the car has no such wheel
@@ -2855,7 +2888,8 @@ impl ShowroomCar {
             let Some(w) = w else { continue };
             let rim = w.face.map(|f| {
                 let px = &self.layers[f.layer as usize];
-                let look = procgen::analyse(w.radius, &|y, z| texel(px, f.fit, y, z), Some(style.spokes));
+                let shape = self.shape.get(&(f.layer as usize)).unwrap_or(px);
+                let look = procgen::analyse(w.radius, &|y, z| texel(shape, f.fit, y, z), &|y, z| texel(px, f.fit, y, z), Some(style.spokes));
                 procgen::Rim { style: style.clone(), look }
             });
             let spec = procgen::WheelSpec { radius: w.radius, half_width: w.half_width, side: w.side, face: w.face, rim, scale: w.scale, tyre: w.tyre };
@@ -2899,17 +2933,23 @@ pub fn load_showroom(root: &Path, track: u32, car: u32) -> Res<ShowroomCar> {
             Some(imp) => imp.body,
             None => job.filter(|_| procgen::carmodel::source() != procgen::carmodel::CarSource::Original).map(|j| run_bodies(vec![j]).swap_remove(0).1).unwrap_or_default(),
         };
+        let mut shape = HashMap::new();
         let wheels = std::array::from_fn(|i| {
             let m = wheel_myo(root, &c, i).filter(|_| hubs[i] != Vec3::ZERO)?;
             let (radius, half_width) = wheel_size(&m);
             // the layers are cached by name: the same indices as build_car's
             let (face, side) = wheel_face(&m, layers, lib, scale, i);
+            if let Some(f) = face.filter(|f| !shape.contains_key(&(f.layer as usize))) {
+                if let Some(t) = layers.shape_texels(lib, f.layer as usize) {
+                    shape.insert(f.layer as usize, t);
+                }
+            }
             Some(ShowroomWheel { radius, half_width, side, face, tyre: layers.tyre(), scale, fit: fit.k[i] })
         });
         if layers.data.is_empty() {
             layers.data.push(checker());
         }
-        Ok(ShowroomCar { name: car_name(root, car), body: std::mem::take(&mut meshes[0]), generated, layers: std::mem::take(&mut layers.data), hubs, wheels, halos, model })
+        Ok(ShowroomCar { name: car_name(root, car), body: std::mem::take(&mut meshes[0]), generated, layers: std::mem::take(&mut layers.data), shape, hubs, wheels, halos, model })
     })
 }
 
@@ -3116,6 +3156,8 @@ impl BodyJob {
         }
         if let Some(g) = &st.glass {
             procgen::body::inset_glass(faces, g, &st.flat_glass);
+            // REMASTER (#770 phase 2): the panes tagged as glass (gloss to everything but the rain's beads)
+            faces.iter_mut().filter(|f| f.rgb == g.rgb && (0.5..1.5).contains(&f.env)).for_each(|f| f.env = CAR_GLASS_ENV);
         }
         for l in &st.lamps {
             procgen::body::inset_glass(faces, &l.housing, &[]);
@@ -3236,7 +3278,7 @@ impl BodyJob {
 
 /// `f` over `items` on all cores but one, the results in the items' order whatever the thread timing
 /// (`run_bodies`' scheme for borrowed items).
-fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+pub(crate) fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     use std::sync::{atomic::{AtomicUsize, Ordering}, Mutex};
     let out: Vec<Mutex<Option<R>>> = items.iter().map(|_| Mutex::new(None)).collect();
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(1).clamp(1, items.len().max(1));
@@ -3406,6 +3448,8 @@ motor_tune::tunable! {
 /// original strips are long, a few lines would not show motion). Shared edges are drawn once,
 /// and the diagonal of a quad (the longest edge of both coplanar triangles) is dropped
 /// [design choice]. `tris` are view-space triangles (game z negated).
+/// The lines come in the order their edges were first met (a hash order differs per process, and the blended
+/// lines round differently in a few pixels: #785).
 /// Per COL material (`World::materials`): is it the road surface (`asphalt`).
 pub fn asphalt_materials(world: &motor_sim::world::World) -> Vec<bool> {
     world.materials.iter().map(|m| m.name.eq_ignore_ascii_case("asphalt")).collect()
@@ -3425,14 +3469,19 @@ pub fn road_lines(tris: &[Vertex], world: &motor_sim::world::World) -> Vec<Verte
     let asphalt = asphalt_materials(world);
     // quantised endpoints (1 cm) -> the edge's key
     let q = |p: Vec3| [(p.x * 100.0).round() as i32, (p.y * 100.0).round() as i32, (p.z * 100.0).round() as i32];
-    let mut edges: HashMap<([i32; 3], [i32; 3]), Edge> = HashMap::new();
+    let mut edges: Vec<Edge> = Vec::new();
+    let mut index: HashMap<([i32; 3], [i32; 3]), usize> = HashMap::new();
     let mut add = |p: [Vec3; 3], n: Vec3| {
         let len: [f32; 3] = std::array::from_fn(|k| p[k].distance(p[(k + 1) % 3]));
         let longest = (0..3).max_by(|&a, &b| len[a].total_cmp(&len[b])).unwrap();
         for k in 0..3 {
             let (a, b) = (q(p[k]), q(p[(k + 1) % 3]));
             let key = if a < b { (a, b) } else { (b, a) };
-            let e = edges.entry(key).or_insert(Edge { ends: [p[k], p[(k + 1) % 3]], uses: 0, longest: 0, normal: n });
+            let i = *index.entry(key).or_insert_with(|| {
+                edges.push(Edge { ends: [p[k], p[(k + 1) % 3]], uses: 0, longest: 0, normal: n });
+                edges.len() - 1
+            });
+            let e = &mut edges[i];
             e.uses += 1;
             e.longest += (k == longest) as u32;
             if e.uses == 2 && e.normal.dot(n) < 0.99 {
@@ -3469,7 +3518,7 @@ pub fn road_lines(tris: &[Vertex], world: &motor_sim::world::World) -> Vec<Verte
     let colour = [1.0, 1.0, 1.0, HOLO_ROAD_LINE.get()];
     let vertex = |p: Vec3| Vertex { pos: (p * flip).to_array(), uv: [0.0; 2], color: colour, layer: -1.0, normal: [0.0; 3], env: 0.0 };
     let mut out = Vec::with_capacity(edges.len() * 2);
-    for e in edges.into_values() {
+    for e in edges {
         if e.uses == 2 && e.longest == 2 {
             continue;
         }
@@ -3671,13 +3720,32 @@ mod sort_tests {
             let style = crate::procgen::RimStyle::default();
             for (i, (w, hub)) in car.wheels.iter().zip(car.hubs).enumerate() {
                 let w = w.as_ref().unwrap_or_else(|| panic!("car {id} wheel {i}"));
-                let alone = super::ShowroomCar { wheels: std::array::from_fn(|k| (k == i).then_some(*w)), name: String::new(), body: Vec::new(), generated: Vec::new(), layers: car.layers.clone(), hubs: car.hubs, halos: Vec::new(), model: None };
+                let alone = super::ShowroomCar { wheels: std::array::from_fn(|k| (k == i).then_some(*w)), name: String::new(), body: Vec::new(), generated: Vec::new(), layers: car.layers.clone(), shape: car.shape.clone(), hubs: car.hubs, halos: Vec::new(), model: None };
                 let v = alone.wheels(&style);
                 let (lo, hi) = v.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(lo, hi), v| (lo.min(v.pos.into()), hi.max(v.pos.into())));
                 // #530: inside the original octagon (cos 22.5° = 0.924 for a regular one)
                 assert!((0.9..0.935).contains(&w.fit), "car {id} wheel {i}: fit {}", w.fit);
                 let want = Vec3::new(w.half_width, w.radius * w.fit, w.radius * w.fit);
                 assert!((hi - hub - want).abs().max_element() < 1e-3 && (lo - hub + want).abs().max_element() < 1e-3, "car {id} wheel {i}: {lo}..{hi} round {hub}");
+            }
+        }
+    }
+
+    /// #574: a car's generated wheels have the same geometry on every track (positions and normals; the colours follow the
+    /// track's brightness)
+    #[test]
+    fn generated_wheels_do_not_depend_on_the_track() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../installed_game");
+        if !root.join("Game").exists() {
+            eprintln!("skipped: no installed_game next to the workspace");
+            return;
+        }
+        for id in motor_data::fs::car_ids(&root) {
+            let style = crate::procgen::rim_style(id).unwrap_or_default();
+            let geometry = |track: u32| -> Vec<([f32; 3], [f32; 3])> { super::load_showroom(&root, track, id).unwrap().wheels(&style).iter().map(|v| (v.pos, v.normal)).collect() };
+            let base = geometry(1);
+            for track in 2..=8 {
+                assert!(geometry(track) == base, "car {id}: the wheels of track {track} differ from track 1's");
             }
         }
     }

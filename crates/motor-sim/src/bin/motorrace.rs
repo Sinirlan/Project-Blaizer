@@ -4,6 +4,9 @@
 //!             [--ai-style classic|rivals]   how the AI cars drive (#577; default classic = the original's driver)
 //!             [--weather dry|light|rain]   the race's weather (#201; default dry): rain makes the paved surfaces slippery
 //!             [--no-shelter]     a wet race is wet under cover too (#736: as before the shelter map), for a comparison
+//!             [--no-water]       a wet race's puddles neither drag the cars nor float their tyres (#744 phase 3: as
+//!                                before it), for a comparison; with the water on a wet --batch adds the car-seconds
+//!                                with a wheel in 3 mm of water or more and with a tyre floating past half
 //!             [--stats]          after the result: finishers, position changes (all, and after the first 15 s: the start
 //!                                scramble is not racing), car-to-car contacts (all, and in the first 15 s), the spread of
 //!                                the field 8 s after GO (leader to last car, m), laps down at the flag, the Rivals attacks
@@ -185,6 +188,10 @@ struct Stats {
     spins: u32,
     /// seconds a car spent with its side more than `OFF_ROAD_M` past the road edge, all cars added up (#579)
     off_road_s: f32,
+    /// #744 phase 3: seconds a car raced with a wheel in `WATER_S_DEPTH` of water or more / a tyre floating past half,
+    /// all cars added up
+    water_s: f32,
+    float_s: f32,
     winner_ms: Option<u32>,
     /// the finishers' mean race time (ms): the field's pace, not just the winner's
     mean_ms: Option<f64>,
@@ -237,6 +244,8 @@ const LOCK_S: f64 = 1.0;
 const STAND_IN_S: f64 = 20.0;
 /// A car counts as off the road with its side this far past the edge (m): about two wheels on the verge.
 const OFF_ROAD_M: f32 = 1.0;
+/// #744 phase 3: the depth from which `--batch` counts a car as in the water (m)
+const WATER_S_DEPTH: f32 = 0.003;
 /// #604: a car above this speed (km/h) whose race distance does not move in a frame is a stall of the progress tracking.
 const STALL_KMH: f32 = 36.0;
 
@@ -263,6 +272,9 @@ struct Tracker {
     spins: Vec<u32>,
     /// #592 (`MOTOR_SPIN_LOG`): per car the last mode other than Cruise and the race clock (s) it was last in it
     last_move: Vec<(&'static str, f32)>,
+    /// #744 phase 4 (`MOTOR_SPIN_LOG`): per car, its most floating moment in water (`WATER_S_DEPTH`) of the last 2 s: the
+    /// race second, the deepest wheel (m), the largest float, the brake pedal and the AI's steering then
+    last_water: Vec<[f32; 5]>,
     /// the stand-in's slot (`--stand-in`)
     stand_in: Option<usize>,
     /// the early contacts, the spread and the stand-in's places are taken
@@ -283,7 +295,7 @@ struct Tracker {
 
 impl Tracker {
     fn new(n: usize, stand_in: Option<usize>) -> Tracker {
-        Tracker { stats: Stats { cars: n, ..Stats::default() }, pairs: vec![Pair::default(); n * n], flagged: false, spun: vec![false; n], off_road: vec![0.0; n], spins: vec![0; n], last_move: vec![("-", f32::MIN); n], stand_in, early_done: false, spread_done: false, stand_in_done: false, lead_held: 0.0, grid_off: vec![None; n], moved: vec![0.0; n], locked: vec![0.0; n], swerve_done: false, last_m: vec![None; n], gaps: vec![None; n] }
+        Tracker { stats: Stats { cars: n, ..Stats::default() }, pairs: vec![Pair::default(); n * n], flagged: false, spun: vec![false; n], off_road: vec![0.0; n], spins: vec![0; n], last_move: vec![("-", f32::MIN); n], last_water: vec![[f32::MIN, 0.0, 0.0, 0.0, 0.0]; n], stand_in, early_done: false, spread_done: false, stand_in_done: false, lead_held: 0.0, grid_off: vec![None; n], moved: vec![0.0; n], locked: vec![0.0; n], swerve_done: false, last_m: vec![None; n], gaps: vec![None; n] }
     }
 
     /// Call after every `Race::step` of `dt` seconds.
@@ -415,11 +427,19 @@ impl Tracker {
             if mode != "Cruise" {
                 self.last_move[i] = (mode, (race.clock_ms / 1000.0) as f32);
             }
+            let (deep, float) = (r.car.wheel_water.iter().copied().fold(0.0, f32::max), r.car.wheel_float.iter().copied().fold(0.0, f32::max));
+            // (the most floating moment of the last 2 s: a car that spins has slowed down out of its float by then)
+            let now = (race.clock_ms / 1000.0) as f32;
+            if (deep >= WATER_S_DEPTH || float > 0.1) && (now - self.last_water[i][0] > 2.0 || float >= self.last_water[i][2]) {
+                self.last_water[i] = [now, deep, float, r.ai.terms.pedal.min(0.0).abs(), r.ai.raw_steer];
+            }
             let off = race.started() && !r.progress.done() && r.ai.traffic().align < 0.5;
             if off && !self.spun[i] {
                 if std::env::var_os("MOTOR_SPIN_LOG").is_some() {
                     let tr = r.ai.traffic();
                     eprintln!("spin track {} slot {i} node {} route {} off {:+.1} {:.0} km/h {} t {:.1} taken {} car {:02} lap {} was {} {:.1} s ago", race.track, tr.node, tr.route, tr.offset, tr.speed * 3.6, r.ai.racecraft().mode.name(), race.clock_ms / 1000.0, r.ai.routes_taken(), r.car_id, r.progress.lap, self.last_move[i].0, ((race.clock_ms / 1000.0) as f32 - self.last_move[i].1).min(999.0));
+                    let w = self.last_water[i];
+                    eprintln!("  water {:.1} mm float {:.2} brake {:.2} steer {:+.2} {:.1} s ago", w[1] * 1000.0, w[2], w[3], w[4], ((race.clock_ms / 1000.0) as f32 - w[0]).min(999.0));
                 }
                 self.stats.spins += 1;
                 self.spins[i] += 1;
@@ -427,6 +447,14 @@ impl Tracker {
             self.spun[i] = off || (self.spun[i] && r.ai.traffic().align < 0.9);
             if race.started() && !r.progress.done() && r.ai.off_road() > OFF_ROAD_M {
                 self.off_road[i] += dt;
+            }
+            if race.started() && !r.progress.done() {
+                if r.car.wheel_water.iter().any(|&d| d >= WATER_S_DEPTH) {
+                    self.stats.water_s += dt;
+                }
+                if r.car.wheel_float.iter().any(|&f| f > 0.5) {
+                    self.stats.float_s += dt;
+                }
             }
         }
         // the flag: the first car home; every other car's laps behind it count
@@ -487,13 +515,9 @@ impl Tracker {
     }
 }
 
+/// An unknown word is Medium, as before `Difficulty::parse` (#818).
 fn parse_difficulty(s: &str) -> Difficulty {
-    match s {
-        "easy" => Difficulty::Easy,
-        "beginner" => Difficulty::Beginner,
-        "hard" => Difficulty::Hard,
-        _ => Difficulty::Medium,
-    }
+    Difficulty::parse(s).unwrap_or(Difficulty::Medium)
 }
 
 /// One quiet race to the end (or 20 minutes): the cars on the grid, bots that stand still for 4 s respawned like in the
@@ -559,6 +583,8 @@ struct Batch<'a> {
     weather: Weather,
     /// `--no-shelter` (#736): false = wet under cover too
     shelter: bool,
+    /// `--no-water` (#744 phase 3): false = the puddles do nothing to the cars
+    water: bool,
     /// `--cheat greatscott` (#712): every car hovers
     hover: bool,
     laps: u32,
@@ -678,7 +704,7 @@ fn print_by_driver(all: &[Stats]) {
 
 /// `--batch` (#577): every track x car, `jobs` races at a time; the table in track, car order.
 fn batch(b: &Batch) -> Result<(), String> {
-    let Batch { root, cars, tracks, difficulty, style, weather, shelter, hover, laps, dt, tick, jobs, field, mix, repeat, stand_in: skill, catchup, rotate, by_driver, table } = *b;
+    let Batch { root, cars, tracks, difficulty, style, weather, shelter, water, hover, laps, dt, tick, jobs, field, mix, repeat, stand_in: skill, catchup, rotate, by_driver, table } = *b;
     let with_stand_in = skill.is_some();
     let cells: Vec<(u32, u32)> = tracks.iter().flat_map(|&t| cars.iter().flat_map(move |&c| std::iter::repeat_n((t, c), repeat.max(1)))).collect();
     let profiles = if rotate { motor_sim::session::load_drivers(root) } else { Vec::new() };
@@ -713,6 +739,7 @@ fn batch(b: &Batch) -> Result<(), String> {
                 let r = Race::load_field(root, track, &grid, player, (laps > 0).then_some(laps), AiRow::Difficulty(difficulty), rotate.then_some(&drivers[..])).map(|mut race| {
                     race.set_weather(weather);
                     race.set_shelter_grip(shelter);
+                    race.set_water_drag(water);
                     race.set_hover(hover);
                     race.set_fixed_tick((tick > 0.0).then_some(tick));
                     if !catchup {
@@ -737,6 +764,7 @@ fn batch(b: &Batch) -> Result<(), String> {
         let st = r.lock().unwrap().take().ok_or("a race did not run")??;
         println!("{track:>5} {car:>3}  {:>2}/{:<2} {:>9} {:>5} {:>8} {:>5} {:>6.0} {:>8} {:>7} {:>5} {:>7.1} {:>7} {:>6} {:>7} {:>7} {:>4} {:>6} {:>6} {:>7}  {}  {} {:>5.1}", st.finishers, st.cars, st.swaps, st.late_swaps, st.contacts, st.early_contacts, st.spread, st.laps_down, st.rescues, st.spins, st.off_road_s, st.attacks, st.passes, st.aborts, st.defends, st.held, st.yields, st.routes, if with_stand_in { stand_in_cell(&st) } else { "-".into() }, st.winner_ms.map_or("-".into(), fmt_ms), st.mean_ms.map_or("-".into(), |m| fmt_ms(m as u32)), st.finish_spread_ms.unwrap_or(0) as f32 / 1000.0);
         (sum.swaps, sum.late_swaps, sum.contacts, sum.laps_down, sum.rescues, sum.spins) = (sum.swaps + st.swaps, sum.late_swaps + st.late_swaps, sum.contacts + st.contacts, sum.laps_down + st.laps_down, sum.rescues + st.rescues, sum.spins + st.spins);
+        (sum.water_s, sum.float_s) = (sum.water_s + st.water_s, sum.float_s + st.float_s);
         (sum.attacks, sum.passes, sum.aborts, sum.off_road_s) = (sum.attacks + st.attacks, sum.passes + st.passes, sum.aborts + st.aborts, sum.off_road_s + st.off_road_s);
         (sum.defends, sum.held, sum.yields, sum.early_contacts, sum.spread, sum.stand_in_gain) = (sum.defends + st.defends, sum.held + st.held, sum.yields + st.yields, sum.early_contacts + st.early_contacts, sum.spread + st.spread, sum.stand_in_gain + st.stand_in_gain);
         sum.abreast_s += st.abreast_s;
@@ -765,6 +793,9 @@ fn batch(b: &Batch) -> Result<(), String> {
     println!("      times: the field's mean finish adds up to {}, the last finisher is {:.1} s behind the winner per race", fmt_ms((mean_ms / 10.0) as u32 * 10), gap_ms as f32 / 1000.0 / all.max(1) as f32);
     println!("      defence per race: {:.1} moves, {:.1} held; {:.1} lapping cars let through; {:.1} switchbacks", per(sum.defends), per(sum.held), per(sum.yields), per(sum.switchbacks));
     println!("      mistakes per race: {}", slips_line(&sum.slips, all.max(1) as f32));
+    if weather.wet() && water {
+        println!("      water per race (#744): {:.1} car-seconds with a wheel in {:.0} mm or more, {:.1} with a tyre floating past half", sum.water_s / all.max(1) as f32, WATER_S_DEPTH * 1000.0, sum.float_s / all.max(1) as f32);
+    }
     if sum.aborts > 0 {
         println!("      given up because: {}", why_line(&sum.why, all.max(1) as f32));
     }
@@ -1105,6 +1136,7 @@ fn main() -> Result<(), String> {
     let style = AiStyle::parse(&arg(&args, "--ai-style", "classic".to_string())).ok_or("--ai-style classic|rivals")?;
     let weather = Weather::parse(&arg(&args, "--weather", "dry".to_string())).ok_or("--weather dry|light|rain")?;
     let shelter = !args.iter().any(|a| a == "--no-shelter");
+    let water = !args.iter().any(|a| a == "--no-water");
     let catchup = match arg(&args, "--catchup", "on".to_string()).as_str() {
         "on" => true,
         "off" => false,
@@ -1147,12 +1179,13 @@ fn main() -> Result<(), String> {
             f => Some(std::fs::read_to_string(&f).map_err(|e| format!("{f}: {e}"))?),
         };
         let hover = arg(&args, "--cheat", String::new()).split(',').any(|c| c.trim().eq_ignore_ascii_case("greatscott"));
-        return batch(&Batch { root: &root, cars: &cars, tracks: &tracks, difficulty, style, weather, shelter, hover, laps, dt, tick: arg(&args, "--tick", 0.0), jobs: arg(&args, "--jobs", 4), field: arg(&args, "--field", 8), mix: &mix, repeat: arg(&args, "--repeat", 1), stand_in: stand_in_skill, catchup, rotate: flag("--rotate"), by_driver: flag("--by-driver"), table: batch_table.as_deref() });
+        return batch(&Batch { root: &root, cars: &cars, tracks: &tracks, difficulty, style, weather, shelter, water, hover, laps, dt, tick: arg(&args, "--tick", 0.0), jobs: arg(&args, "--jobs", 4), field: arg(&args, "--field", 8), mix: &mix, repeat: arg(&args, "--repeat", 1), stand_in: stand_in_skill, catchup, rotate: flag("--rotate"), by_driver: flag("--by-driver"), table: batch_table.as_deref() });
     }
     let player = stand_in_skill.map(|_| cars.len().saturating_sub(1));
     let mut race = Race::load_with(&root, track, &cars, player, (laps > 0).then_some(laps), difficulty)?;
     race.set_weather(weather);
     race.set_shelter_grip(shelter);
+    race.set_water_drag(water);
     let poles: String = arg(&args, "--test-poles", String::new());
     if !poles.is_empty() {
         let v: Vec<f32> = poles.split(',').filter_map(|x| x.parse().ok()).collect();

@@ -451,6 +451,9 @@ fn hash_rotation(p: Vec3) -> Quat {
 /// Bricks around the road: every brick a COL `asphalt` face reaches (game coordinates, z
 /// negated here), then one brick more on each side and one above (cars and roadside props
 /// stand there) [APPROX: design choice].
+/// (#775) Also every brick of a covered column of the sim's shelter map (`World::shelter`, #736: baked over all paved
+/// faces, so a concrete tunnel too, Olympos at (419, -412)): without bricks the rain's shelter test reads such a
+/// tunnel as open. Not every paved face: the sidewalks and kerbs in the open would triple the volume [design choice].
 pub fn road_bricks(world: &motor_sim::world::World) -> Vec<[i32; 3]> {
     let asphalt = crate::scene::asphalt_materials(world);
     let mut core: HashSet<[i32; 3]> = HashSet::new();
@@ -471,6 +474,10 @@ pub fn road_bricks(world: &motor_sim::world::World) -> Vec<[i32; 3]> {
                 }
             }
         }
+    }
+    for (x, z, y, _) in world.shelter.layers() {
+        let b = (Vec3::new(x as f32 + 0.5, y, -(z as f32 + 0.5)) / BRICK).floor().as_ivec3();
+        core.insert([b.x, b.y, b.z]);
     }
     let mut out: HashSet<[i32; 3]> = HashSet::new();
     for [x, y, z] in core {
@@ -928,6 +935,39 @@ pub struct Packed {
     pub sun: Vec<u8>,
 }
 
+impl Packed {
+    /// REMASTER sun beams (#839): the bricks (brick coordinates) with a probe whose open sky above (`Probe::open`) is under
+    /// `open_below` and (#848) whose sky visibility (`Probe::vis` constant term) is under `vis_below`: the covered, closed-in
+    /// places the beams' pass is drawn near (render.rs `sunbeam_near`).
+    pub fn covered_bricks(&self, open_below: f32, vis_below: f32) -> Vec<[i32; 3]> {
+        let [nx, ny, _] = self.index_size;
+        let (w, h) = (self.atlas_size[0] as usize, self.atlas_size[1] as usize);
+        // the vis channel is the atlas's first quarter of the depth
+        let vis = |t: usize| self.atlas.get(t * 4).map_or(1.0, |&b| half::f16::from_bits(b).to_f32());
+        let per_slab = ATLAS_SLOTS * ATLAS_SLOTS;
+        let limit = (open_below.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let mut out = Vec::new();
+        for (n, &s) in self.index.iter().enumerate() {
+            if s == 0 {
+                continue;
+            }
+            let slot = s as usize - 1;
+            let (sx, sy, sz) = (slot % ATLAS_SLOTS * SIDE, slot / ATLAS_SLOTS % ATLAS_SLOTS * SIDE, slot / per_slab * SIDE);
+            let covered = (0..SIDE * SIDE * SIDE).any(|l| {
+                let (i, j, k) = (l % SIDE, l / SIDE % SIDE, l / (SIDE * SIDE));
+                let t = (sx + i) + w * ((sy + j) + h * (sz + k));
+                self.sun.get(t * 2 + 1).is_some_and(|&open| open < limit) && vis(t) < vis_below
+            });
+            if covered {
+                let n = n as u32;
+                let b = [n % nx, n / nx % ny, n / (nx * ny)];
+                out.push(std::array::from_fn(|a| self.origin[a] + b[a] as i32));
+            }
+        }
+        out
+    }
+}
+
 impl ProbeVolume {
     /// The textures of the volume (None: no bricks).
     pub fn pack(&self) -> Option<Packed> {
@@ -1252,6 +1292,24 @@ mod tests {
         let t = (SIDE + 1) + w * (2 + h * 3);
         let q = v.probes[SIDE * SIDE * SIDE + l];
         assert_eq!((p.sun[t * 2], p.sun[t * 2 + 1]), ((q.sun * 255.0).round() as u8, (q.open * 255.0).round() as u8));
+    }
+
+    #[test]
+    fn covered_bricks_finds_the_roofed_brick() {
+        // brick [3, 0, -1] has one probe under a roof (open 0.1), brick [5, 1, -1] is open everywhere
+        let bricks = vec![[3, 0, -1], [5, 1, -1]];
+        let mut probes = vec![Probe::OPEN; 2 * SIDE * SIDE * SIDE];
+        probes[local(2, 1, 4)].open = 0.1;
+        probes[local(2, 1, 4)].vis[0] = 0.1;
+        // #848: brick [5, 1, -1] also has a roofed probe that sees much of the sky (a footbridge): not closed in
+        probes[SIDE * SIDE * SIDE + local(1, 1, 1)].open = 0.1;
+        probes[SIDE * SIDE * SIDE + local(1, 1, 1)].vis[0] = 0.5;
+        let v = ProbeVolume { index: bricks.iter().enumerate().map(|(i, &b)| (b, i as u32)).collect(), bricks, probes, stats: Default::default() };
+        let p = v.pack().unwrap();
+        assert_eq!(p.covered_bricks(0.5, 0.3), vec![[3, 0, -1]]);
+        assert_eq!(p.covered_bricks(0.5, 1.1), vec![[3, 0, -1], [5, 1, -1]]);
+        assert!(p.covered_bricks(0.05, 0.3).is_empty());
+        assert!(p.covered_bricks(0.5, 0.05).is_empty());
     }
 
     #[test]

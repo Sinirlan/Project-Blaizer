@@ -71,6 +71,9 @@ pub struct Header {
     /// a wet race gripped as dry on the road under cover (#736, `World::shelter_grip`); stored as flag bit 64, so a file
     /// of before #736 reads as off and replays as it was driven
     pub shelter: bool,
+    /// a wet race's puddles dragged the cars (#744 phase 3, `World::water_drag`); stored as flag bit 128, so a file of
+    /// before it reads as off and replays as it was driven
+    pub water: bool,
     pub player: Option<usize>,
     pub cars: Vec<u32>,
     pub track_name: String,
@@ -126,7 +129,7 @@ impl Header {
         let tick_hz = if version >= 3 { Some(r.f32()?).filter(|&h| h > 0.0) } else { None };
         let race_ms = Some(r.u32()?).filter(|&t| t > 0);
         let best_lap_ms = Some(r.u32()?).filter(|&t| t > 0);
-        Ok((Header { track, laps, catchup: flags & 1 != 0, manual: flags & 2 != 0, rules: if flags & 4 != 0 { Rules::Elimination } else { Rules::Normal }, row, ai_style: if flags & 8 != 0 { AiStyle::Rivals } else { AiStyle::Classic }, weather: if flags & 16 == 0 { Weather::Dry } else if flags & 32 != 0 { Weather::LightRain } else { Weather::Rain }, shelter: flags & 64 != 0, player, cars, track_name, nick, car_name, drivers, tick_hz, race_ms, best_lap_ms }, version))
+        Ok((Header { track, laps, catchup: flags & 1 != 0, manual: flags & 2 != 0, rules: if flags & 4 != 0 { Rules::Elimination } else { Rules::Normal }, row, ai_style: if flags & 8 != 0 { AiStyle::Rivals } else { AiStyle::Classic }, weather: if flags & 16 == 0 { Weather::Dry } else if flags & 32 != 0 { Weather::LightRain } else { Weather::Rain }, shelter: flags & 64 != 0, water: flags & 128 != 0, player, cars, track_name, nick, car_name, drivers, tick_hz, race_ms, best_lap_ms }, version))
     }
 }
 
@@ -179,6 +182,8 @@ impl Recording {
         race.set_weather(h.weather);
         // #736: a file of before it drove the wet road under cover wet too
         race.set_shelter_grip(h.shelter);
+        // #744 phase 3: a file of before it drove through the puddles with no drag
+        race.set_water_drag(h.water);
         // #674: the solids the race had, before the AI style plans round them (a race without solids skips it)
         if !self.solids.is_empty() {
             race.set_solids(self.solids.clone());
@@ -214,7 +219,7 @@ impl Recording {
         o.extend_from_slice(if self.solids.is_empty() { MAGIC } else { MAGIC_V4 });
         o.extend_from_slice(&h.track.to_le_bytes());
         o.extend_from_slice(&h.laps.to_le_bytes());
-        o.push(h.catchup as u8 | (h.manual as u8) << 1 | ((h.rules == Rules::Elimination) as u8) << 2 | ((h.ai_style == AiStyle::Rivals) as u8) << 3 | (h.weather.wet() as u8) << 4 | ((h.weather == Weather::LightRain) as u8) << 5 | (h.shelter as u8) << 6);
+        o.push(h.catchup as u8 | (h.manual as u8) << 1 | ((h.rules == Rules::Elimination) as u8) << 2 | ((h.ai_style == AiStyle::Rivals) as u8) << 3 | (h.weather.wet() as u8) << 4 | ((h.weather == Weather::LightRain) as u8) << 5 | (h.shelter as u8) << 6 | (h.water as u8) << 7);
         match h.row {
             AiRow::Difficulty(d) => o.extend([0, d as u8]),
             AiRow::Division(n) => o.extend([1, n as u8]),
@@ -614,6 +619,7 @@ mod tests {
             ai_style: AiStyle::Classic,
             weather: Weather::Dry,
             shelter: false,
+            water: false,
             player: Some(7),
             cars: vec![1, 2, 3],
             track_name: "NeoCity".into(),
@@ -716,6 +722,32 @@ mod tests {
             assert!(one.load_race(&root).unwrap().world.shelter_grip);
             one.header.shelter = false;
             assert!(!one.load_race(&root).unwrap().world.shelter_grip);
+        }
+    }
+
+    /// #744 phase 3: the water drag is flag bit 128; a file of before it (no bit) replays without it, as it was driven.
+    #[test]
+    fn water_drag_is_flag_bit_128_and_an_old_header_reads_off() {
+        let flags_at = 4 + 4 + 4;
+        let mut rec = sample();
+        rec.header.weather = Weather::Rain;
+        rec.header.water = true;
+        let b = rec.to_bytes();
+        assert_eq!(b[flags_at], 1 | 2 | 16 | 128);
+        assert_eq!(Recording::from_bytes(&b).unwrap(), rec);
+        let mut old = b.clone();
+        old[flags_at] &= !128;
+        let h = Recording::from_bytes(&old).unwrap().header;
+        assert!(!h.water && h.weather == Weather::Rain);
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../installed_game");
+        if root.exists() {
+            let mut one = rec.clone();
+            one.header.cars = vec![1];
+            one.header.player = Some(0);
+            one.header.drivers.clear();
+            assert!(one.load_race(&root).unwrap().world.water_drag);
+            one.header.water = false;
+            assert!(!one.load_race(&root).unwrap().world.water_drag);
         }
     }
 

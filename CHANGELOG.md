@@ -4,6 +4,65 @@ What changed in each release, newest first. Game data is never part of a release
 
 ## Unreleased
 
+## v0.9.5 - 2026-12-07
+
+### Gameplay
+
+- Wet roads (Remaster): water collects on the road as the rain goes on. Puddles and streams fill the dips over the first minutes and slow the wheels that run through them, and deep water at speed makes a car aquaplane. The AI plans its bends and braking around the water on its line.
+
+### Graphics (Classic)
+
+- Scenery outside the view is no longer drawn, for faster frames. The picture is unchanged.
+
+### Graphics (Remaster)
+
+- **Rain, second pass**: rain has depth now, with near drops of mixed sizes lit by the sky, distant rain in layers, grey wet air that shortens the view, a low mist over the road and splashes on the ground. Drops stream past at speed and look like glass. A new Rain option (Simple / Full) keeps only the near drops on slower machines.
+- **Wet cars**: water beads bend the paint's reflection and shiver in the wind. With Car water: Full, single drops run over the nearby cars with the wind, the braking and the corners, and leave a wet streak.
+- **Wheel spray** rebuilt: clusters of droplets, a mist plume that joins into one haze behind the cars, and a sheet of water off the tyres.
+- Puddles and streams are drawn where the water really lies on the road, with ripples flowing down slopes.
+- Lightning: a leader grows down before the strike, the clouds glow round the bolt, and a third of the strikes are sheet lightning.
+- **God rays**: beams of sunlight fan out from the sun past the cloud edges of the Dynamic sky (God rays, 0-200 %).
+- **Sun beams**: slanted beams of sunlight in the dusty air of tunnels and covered stretches, cut by passing cars (Sun beams, 0-200 %).
+- **Glass glare (ray tracing)**: sunlit glass fronts throw a bright patch of their panes onto the road and walls, and headlights bounce off them. Sunlit car windows throw a small patch beside the car. Without ray tracing, lamps and car lights still glint in building glass and car windows glint in the sun.
+- **Sign and window light (ray tracing)**: at night, lit windows and neon signs light the road, the walls and the cars in their own colours, with shadows (RT sign/window light).
+- Softer ray-traced sun shadows whose edges widen away from what casts them; lamp and headlight shadows stay soft without TAA, and cost less at night.
+- Headlights and tail lights come on in the rain on every track, headlights reach 35 m again, and walls and barriers block the nearest headlights.
+- Olympos has warmer sunlight.
+- Sparks fly as a flat fan with a glowing, fountain-like colour ramp, and no longer show black or white specks with MSAA.
+- Less shimmer in glass, grass and reflections.
+- Generated rims look the same on every track.
+- Motion blur no longer shows a faint copy of the car's rear under the car.
+- Faster frames: scenery outside the view and the shadow areas is skipped, and glass glare skips dark areas.
+
+### Audio
+
+- Water sounds in wet races: splashes, swish, the wash of deep water and plunges, for your car and the others.
+- Sheet lightning rumbles more quietly than a strike.
+
+### Menus and HUD
+
+- FPS counter: the original's ~ overlay (FPS, average FPS, wheel, throttle and brake) on a key of your choice, held or toggled. In Remaster it is a HUD piece you can move in the HUD editor.
+- Frame limit "Screen" (the new default) follows the monitor's refresh rate. 
+- V-Sync On no longer tears when a frame is late.
+- The loading screen says when shaders are being built and keeps moving meanwhile.
+- Rankings and race results mark laps driven in the rain with a WET flag.
+- New Remaster graphics rows: Rain, Car water, God rays, Sun beams, Ray-traced glass glare, Ray-traced car glass glare and RT sign/window light. Rows that cannot be used say why.
+
+### Multiplayer
+
+- Online races start together: each game reports itself loaded only after it has built its shaders and drawn the race once, and the players card shows who is still building.
+- The CAR row and hologram offer only the cars every player in the room has.
+- The Port field of ADD / EDIT SERVER takes typing again (it went to the player name).
+- Server records: official race times and weekly laps are kept, with a public leaderboard API, and can be published with their recordings to a website.
+- Discord feed: a server can post the weekly challenge, the week's roll, a new leader and big climbs to a Discord channel as picture cards.
+- Server web page: a console command line under the log, and a button to pin the weekly challenge files.
+- motornetbot: Rivals AI bots at a chosen difficulty join a room and race every race; its window adds and removes bots while racing.
+- A FreeBSD x86-64 server package.
+
+### Tools
+
+- `motorhead --film` records a replay or demo with its sound to a video, for trailers.
+
 ## v0.9.4 - 2026-12-01
 
 ### Gameplay

@@ -184,7 +184,7 @@ pub fn wheel_notches(ui: &mut egui::Ui, r: &egui::Response) -> i32 {
 }
 
 /// Wheel notches over a hovered widget step `v`.
-fn apply_wheel<N: Numeric>(ui: &mut egui::Ui, r: &mut egui::Response, v: &mut N, lo: f64, hi: f64) {
+pub(crate) fn apply_wheel<N: Numeric>(ui: &mut egui::Ui, r: &mut egui::Response, v: &mut N, lo: f64, hi: f64) {
     if !r.hovered() || !r.enabled() || r.dragged() {
         return;
     }

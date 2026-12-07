@@ -252,6 +252,16 @@ pub struct World {
     /// Rain (#736): a wet race grips as dry where `shelter` says the road is covered (`Car::grip`). On from the load;
     /// a recording made before #736 turns it off (`Race::set_shelter_grip`), so it replays as it was driven.
     pub shelter_grip: bool,
+    /// Rain (#744): where the rain water collects and runs on the paved road (`WaterMap`); built when the race first
+    /// turns wet (`Race::set_weather` / `switch_weather`), `None` in a race that was never wet. Shared (`Arc`) so a
+    /// frame can hand it to the renderer without a copy (#744 phase 2).
+    pub water: Option<std::sync::Arc<crate::water::WaterMap>>,
+    /// Rain (#744): the water standing in `water`'s basins now, stepped from the race clock (`Race::step_water`); empty
+    /// while the race has no map. Part of the race's snapshot.
+    pub water_state: crate::water::WaterState,
+    /// Rain (#744 phase 3): puddles drag the car and make its tyres float (`Car::grip`). On from the load; a recording
+    /// made before it turns it off (`Race::set_water_drag`), so it replays as it was driven.
+    pub water_drag: bool,
 }
 
 motor_tune::tunable! {
@@ -285,7 +295,7 @@ impl World {
         for m in &mut materials {
             m.paved = PAVED.iter().any(|p| m.name.eq_ignore_ascii_case(p));
         }
-        Ok(World { col, materials, surface, gravity: GRAVITY.get(), wet: false, hover: false, cuts: Default::default(), shelter: crate::shelter::Shelter::for_track(track), shelter_grip: true })
+        Ok(World { col, materials, surface, gravity: GRAVITY.get(), wet: false, hover: false, cuts: Default::default(), shelter: crate::shelter::Shelter::for_track(track), shelter_grip: true, water: None, water_state: Default::default(), water_drag: true })
     }
 
     /// The segment `a -> b` against the track (`Collision::raycast`). REMASTER (#687 phase 3): near a cut, a wall face

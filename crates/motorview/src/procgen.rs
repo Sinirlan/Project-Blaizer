@@ -16,6 +16,8 @@ pub mod cuts;
 pub mod diffuser;
 pub mod exhaust;
 pub mod fill;
+pub mod groundmesh;
+pub mod worldedge;
 pub mod glass;
 pub mod grass;
 pub mod lamps;
@@ -794,6 +796,9 @@ pub struct RimLook {
     pub metal: [f32; 3],
     /// the colour in the middle of the gaps between spokes, per ring
     pub backing: [[f32; 3]; BACKING_RINGS],
+    /// `backing` as the shape reading sees it (#574): `rim_3d` picks the floor's rings from this, so the
+    /// geometry does not depend on the track's texture brightness; the floor is coloured from `backing`
+    pub floor: [[f32; 3]; BACKING_RINGS],
 }
 
 /// A wheel's 3D rim: its shape and what its texture says.
@@ -806,14 +811,18 @@ pub struct Rim {
 /// Read the spoke count and angle, the metal colour and the colour seen through the gaps off
 /// the alloy texture. `sample(y, z)` is the texture colour at a point of the original face
 /// (wheel-local game axes, metres); `spokes` overrides the detected count for the phase.
-pub fn analyse(radius: f32, sample: &dyn Fn(f32, f32) -> [f32; 3], spokes: Option<usize>) -> RimLook {
+/// #574: the spoke count and angle and the `floor` come from `shape`, the texture at a fixed
+/// brightness (the same on every track); `metal` and `backing` from `sample`, the track's own.
+pub fn analyse(radius: f32, shape: &dyn Fn(f32, f32) -> [f32; 3], sample: &dyn Fn(f32, f32) -> [f32; 3], spokes: Option<usize>) -> RimLook {
     const N: usize = 256;
     let tau = std::f32::consts::TAU;
     // f: fraction of the rim radius on the generated wheel, which is RIM_TEXTURE of the
     // original wheel's radius on its face
-    let at = |f: f32, a: f32| sample(f * RIM_TEXTURE * radius * a.sin(), f * RIM_TEXTURE * radius * a.cos());
+    let at_in = |read: &dyn Fn(f32, f32) -> [f32; 3], f: f32, a: f32| read(f * RIM_TEXTURE * radius * a.sin(), f * RIM_TEXTURE * radius * a.cos());
+    let shape_at = |f: f32, a: f32| at_in(shape, f, a);
+    let at = |f: f32, a: f32| at_in(sample, f, a);
     let luma = |c: [f32; 3]| 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
-    let rings: Vec<Vec<f32>> = [0.5, 0.6, 0.7].iter().map(|&f| (0..N).map(|k| luma(at(f, k as f32 / N as f32 * tau))).collect()).collect();
+    let rings: Vec<Vec<f32>> = [0.5, 0.6, 0.7].iter().map(|&f| (0..N).map(|k| luma(shape_at(f, k as f32 / N as f32 * tau))).collect()).collect();
     // the n-th Fourier coefficient summed over the rings
     let coeff = |n: usize| -> Vec2 {
         rings.iter().flat_map(|ring| {
@@ -833,12 +842,16 @@ pub fn analyse(radius: f32, sample: &dyn Fn(f32, f32) -> [f32; 3], spokes: Optio
     face.sort_by(|a, b| luma(*b).total_cmp(&luma(*a)));
     let top = &face[..face.len() / 4];
     let metal = [0, 1, 2].map(|i| top.iter().map(|c| c[i]).sum::<f32>() / top.len() as f32);
-    let backing = std::array::from_fn(|i| {
-        let f = i as f32 / (BACKING_RINGS - 1) as f32;
-        let gaps: Vec<[f32; 3]> = (0..n).map(|k| at(f, phase + (k as f32 + 0.5) * tau / n as f32)).collect();
-        [0, 1, 2].map(|c| gaps.iter().map(|g| g[c]).sum::<f32>() / n as f32)
-    });
-    RimLook { spokes: detected, phase, metal, backing }
+    let gap_ring = |at: &dyn Fn(f32, f32) -> [f32; 3]| -> [[f32; 3]; BACKING_RINGS] {
+        std::array::from_fn(|i| {
+            let f = i as f32 / (BACKING_RINGS - 1) as f32;
+            let gaps: Vec<[f32; 3]> = (0..n).map(|k| at(f, phase + (k as f32 + 0.5) * tau / n as f32)).collect();
+            [0, 1, 2].map(|c| gaps.iter().map(|g| g[c]).sum::<f32>() / n as f32)
+        })
+    };
+    let backing = gap_ring(&at);
+    let floor = gap_ring(&shape_at);
+    RimLook { spokes: detected, phase, metal, backing, floor }
 }
 
 /// One rim vertex in the wheel's own axes with the rim on +x (mirrored to `side` on output).
@@ -876,13 +889,17 @@ fn rim_3d(out: &mut Vec<Vertex>, w: &WheelSpec, rim: &Rim, face: WheelFace, rr: 
     // the floor, coloured like the texture's gaps ring by ring
     // (sampled at 16 rings, thinned to the ones where the colour bends)
     let dense: Vec<Vec2> = (0..=16).map(|i| Vec2::new(back, st.flange * rr * i as f32 / 16.0)).collect();
-    let dense_cols: Vec<[f32; 4]> = dense.iter().map(|p| {
-        let x = (p.y / rr).clamp(0.0, 1.0) * (BACKING_RINGS - 1) as f32;
-        let (i, t) = (x.floor() as usize, x.fract());
-        let (a, b) = (look.backing[i], look.backing[(i + 1).min(BACKING_RINGS - 1)]);
-        tint([0, 1, 2].map(|c| a[c] + (b[c] - a[c]) * t))
-    }).collect();
-    let pts: Vec<[f32; 4]> = dense_cols.iter().enumerate().map(|(i, c)| [i as f32 / 16.0, c[0], c[1], c[2]]).collect();
+    let ring_cols = |rings: &[[f32; 3]; BACKING_RINGS]| -> Vec<[f32; 4]> {
+        dense.iter().map(|p| {
+            let x = (p.y / rr).clamp(0.0, 1.0) * (BACKING_RINGS - 1) as f32;
+            let (i, t) = (x.floor() as usize, x.fract());
+            let (a, b) = (rings[i], rings[(i + 1).min(BACKING_RINGS - 1)]);
+            tint([0, 1, 2].map(|c| a[c] + (b[c] - a[c]) * t))
+        }).collect()
+    };
+    let dense_cols = ring_cols(&look.backing);
+    // #574: the rings that are kept follow the track-independent reading
+    let pts: Vec<[f32; 4]> = ring_cols(&look.floor).iter().enumerate().map(|(i, c)| [i as f32 / 16.0, c[0], c[1], c[2]]).collect();
     let keep = simplify(&pts, 0.02);
     let floor: Vec<Vec2> = keep.iter().map(|&i| dense[i]).collect();
     let cols: Vec<[f32; 4]> = keep.iter().map(|&i| dense_cols[i]).collect();
@@ -1269,7 +1286,7 @@ mod tests {
         let style = rim_style(10).unwrap();
         // a five-spoke test pattern: bright along a = 0.3 + k 72°
         let sample = |y: f32, z: f32| [(5.0 * (y.atan2(z) - 0.3)).cos().max(0.0); 3];
-        let look = analyse(0.353, &sample, None);
+        let look = analyse(0.353, &sample, &sample, None);
         assert_eq!(look.spokes, 5);
         assert!((look.phase - 0.3).abs() < 0.02, "{}", look.phase);
         let face = WheelFace { layer: 0.0, fit: [[1.0, 0.0, 0.5], [0.0, 1.0, 0.5]], colour: [0.4, 0.4, 0.4, 1.0], lip: [0.3, 0.3, 0.3, 1.0] };
@@ -1329,7 +1346,7 @@ mod tests {
     fn titan_mesh_is_stable() {
         let fnv = |v: &[Vertex]| bytemuck::cast_slice::<Vertex, u8>(v).iter().fold(0xcbf29ce484222325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100000001b3));
         let sample = |y: f32, z: f32| [(5.0 * (y.atan2(z) - 0.3)).cos().max(0.0); 3];
-        let look = analyse(0.353, &sample, None);
+        let look = analyse(0.353, &sample, &sample, None);
         let face = WheelFace { layer: 0.0, fit: [[1.0, 0.0, 0.5], [0.0, 1.0, 0.5]], colour: [0.4, 0.4, 0.4, 1.0], lip: [0.3, 0.3, 0.3, 1.0] };
         let spec = WheelSpec { radius: 0.353, half_width: 0.153, side: -1.0, face: Some(face), rim: Some(Rim { style: rim_style(10).unwrap(), look }), scale: [1.0; 3], tyre: None };
         let plain = WheelSpec { rim: None, face: None, ..spec.clone() };
@@ -1351,7 +1368,7 @@ mod tests {
         let face = WheelFace { layer: 0.0, fit: [[1.0, 0.0, 0.5], [0.0, 1.0, 0.5]], colour: [0.4, 0.4, 0.4, 1.0], lip: [0.3, 0.3, 0.3, 1.0] };
         let got: Vec<u64> = [car09, car10, twin, curved].iter().map(|t| {
             let style = rimfile::from_text(t).unwrap();
-            let look = RimLook { spokes: style.spokes, phase: 0.7, metal: [0.8; 3], backing: [[0.1; 3]; BACKING_RINGS] };
+            let look = RimLook { spokes: style.spokes, phase: 0.7, metal: [0.8; 3], backing: [[0.1; 3]; BACKING_RINGS], floor: [[0.1; 3]; BACKING_RINGS] };
             fnv(&wheel(&WheelSpec { radius: 0.353, half_width: 0.153, side: -1.0, face: Some(face), rim: Some(Rim { style, look }), scale: [1.0; 3], tyre: Some(3.0) }))
         }).collect();
         assert_eq!(got, vec![0x376a2eaaad3a954e, 0xa8aa6f7c886bb50d, 0x9fe8f18dfac9845f, 0xf1e56088600251ea]);
@@ -1367,7 +1384,7 @@ mod tests {
                 for smooth in [false, true] {
                     let g = SpokeGroup { multiple: 2, phase: 0.3, points: vec![[0.2, 0.0, 0.0, 0.08, 0.0, 0.0], [0.6, 0.4, 0.02, 0.06, 0.05, 0.0], [0.9, 1.1, 0.03, 0.05, -0.05, 0.0]], mirror, section, depth: 0.1, smooth, onto_lip: false };
                     let style = RimStyle { groups: vec![g.clone()], ..Default::default() };
-                    let look = RimLook { spokes: 5, phase: 0.2, metal: [0.8; 3], backing: [[0.1; 3]; BACKING_RINGS] };
+                    let look = RimLook { spokes: 5, phase: 0.2, metal: [0.8; 3], backing: [[0.1; 3]; BACKING_RINGS], floor: [[0.1; 3]; BACKING_RINGS] };
                     let v = wheel(&WheelSpec { radius: 0.353, half_width: 0.153, side: 1.0, face: Some(face), rim: Some(Rim { style, look }), scale: [1.0; 3], tyre: None });
                     let (lo, hi) = bbox(&v);
                     let want = Vec3::new(0.153, 0.353, 0.353);
@@ -1417,7 +1434,7 @@ mod tests {
     }
 
     fn build_with(style: RimStyle) -> Vec<Vertex> {
-        let look = RimLook { spokes: style.spokes, phase: 0.2, metal: [0.8; 3], backing: [[0.1; 3]; BACKING_RINGS] };
+        let look = RimLook { spokes: style.spokes, phase: 0.2, metal: [0.8; 3], backing: [[0.1; 3]; BACKING_RINGS], floor: [[0.1; 3]; BACKING_RINGS] };
         let face = WheelFace { layer: 0.0, fit: [[1.0, 0.0, 0.5], [0.0, 1.0, 0.5]], colour: [0.4; 4], lip: [0.3; 4] };
         wheel(&WheelSpec { radius: 0.353, half_width: 0.153, side: 1.0, face: Some(face), rim: Some(Rim { style, look }), scale: [1.0; 3], tyre: None })
     }
@@ -1535,7 +1552,7 @@ mod tests {
     fn tread_spans_the_crown() {
         for shape in [3.2, 5.3] {
             let style = RimStyle { barrel: Barrel { tyre_shape: shape, ..Default::default() }, ..Default::default() };
-            let look = RimLook { spokes: 5, phase: 0.0, metal: [0.8; 3], backing: [[0.1; 3]; BACKING_RINGS] };
+            let look = RimLook { spokes: 5, phase: 0.0, metal: [0.8; 3], backing: [[0.1; 3]; BACKING_RINGS], floor: [[0.1; 3]; BACKING_RINGS] };
             let face = WheelFace { layer: 0.0, fit: [[1.0, 0.0, 0.5], [0.0, 1.0, 0.5]], colour: [0.4; 4], lip: [0.3; 4] };
             let h = 0.153;
             let v = wheel(&WheelSpec { radius: 0.353, half_width: h, side: 1.0, face: Some(face), rim: Some(Rim { style, look }), scale: [1.0; 3], tyre: Some(3.0) });

@@ -7,6 +7,7 @@
 //! viewer frosts them in the next frame's scene (`frost`); a panel that opens or closes is one frame late.
 //! Headless shots lay egui out before they draw, so their single frame has the rects.
 
+use crate::flat_ui;
 use crate::render::{SceneFrost, SCENE_FROST_RECTS};
 use crate::theme;
 use egui::epaint::Shadow;
@@ -27,13 +28,46 @@ fn solid_id() -> Id {
     Id::unique("glass_ui::solid")
 }
 
-/// Start a pass: forget the last pass's cards; `solid` = Solid panels (opaque glass, no frost).
+fn docked_id() -> Id {
+    Id::unique("glass_ui::docked")
+}
+
+fn flat_id() -> Id {
+    Id::unique("glass_ui::flat")
+}
+
+/// Start a pass: forget the last pass's cards; `solid` = Solid panels (opaque glass, no frost). Docked is off until
+/// `set_docked`.
 pub fn begin(ctx: &Context, solid: bool) {
     ctx.data_mut(|d| {
         d.insert_temp(rects_id(), Vec::<Rect>::new());
         d.insert_temp(solid_id(), solid);
+        d.insert_temp(docked_id(), false);
+        d.insert_temp(flat_id(), false);
         d.insert_temp(reset_tip_id(), None::<String>);
     });
+}
+
+/// This pass draws into docked panels of a fixed width (motorworld, #793) instead of cards that grow to fit their rows:
+/// rows that would widen the card wrap instead. Set after `begin`.
+pub fn set_docked(ctx: &Context, on: bool) {
+    ctx.data_mut(|d| d.insert_temp(docked_id(), on));
+}
+
+/// Docked panels are on (`set_docked`).
+pub fn docked(ctx: &Context) -> bool {
+    ctx.data(|d| d.get_temp(docked_id()).unwrap_or(false))
+}
+
+/// This pass draws the flat Blender-style look (motorworld, #793 phase 3b): the widgets below hand over to their
+/// `flat_ui` painters. Set after `begin`; the context should have `theme::apply_flat`.
+pub fn set_flat(ctx: &Context, on: bool) {
+    ctx.data_mut(|d| d.insert_temp(flat_id(), on));
+}
+
+/// The flat look is on (`set_flat`).
+pub fn flat(ctx: &Context) -> bool {
+    ctx.data(|d| d.get_temp(flat_id()).unwrap_or(false))
 }
 
 /// Solid panels are on (`begin`).
@@ -44,6 +78,10 @@ pub fn solid(ctx: &Context) -> bool {
 /// The tool glass card (`.glass`): navy glass, the `line` .30 rim, radius 12, the 0 10 26 shadow. Opaque with
 /// Solid panels. Callers set the inner margin; `finish` after `show` adds the top highlight and the frost.
 pub fn glass_frame(ctx: &Context) -> Frame {
+    if flat(ctx) {
+        // motorworld (#793): Blender's flat popup panel
+        return Frame::new().fill(theme::flat::PANEL).stroke(Stroke::new(1.0, theme::flat::EDGE)).corner_radius(theme::flat::R).shadow(Shadow { offset: [0, 2], blur: 8, spread: 0, color: Color32::from_black_alpha(110) });
+    }
     Frame::new()
         .fill(if solid(ctx) { theme::GLASS_SOLID } else { theme::GLASS })
         .stroke(Stroke::new(1.0, theme::line(0.30)))
@@ -54,6 +92,10 @@ pub fn glass_frame(ctx: &Context) -> Frame {
 /// A glass card was shown as `r`: its 1 pt top highlight (`inset 0 1px 0 rgba(255,255,255,.22)`) and its rect
 /// for the scene frost.
 pub fn finish(ctx: &Context, r: &Response) {
+    if flat(ctx) {
+        // no highlight, no frost
+        return;
+    }
     let rect = r.rect;
     let k = theme::RADIUS as f32;
     let y = rect.top() + 1.5;
@@ -118,6 +160,9 @@ fn ink(ui: &Ui, c: Color32) -> Color32 {
 
 /// A 1 pt hairline separator `h` tall (`.vsep`).
 pub fn vsep(ui: &mut Ui, h: f32) {
+    if flat(ui.ctx()) {
+        return flat_ui::vsep(ui, h);
+    }
     let (r, _) = ui.allocate_exact_size(Vec2::new(1.0, h), Sense::hover());
     ui.painter().rect_filled(r, 0.0, theme::line(0.14));
 }
@@ -263,6 +308,9 @@ pub struct SegOpt<'a> {
 /// A segmented control (`.seg`): the lit option has the tool's wash and rim. `square` = fixed option width (the number
 /// pickers). Returns the clicked option.
 pub fn seg(ui: &mut Ui, opts: &[SegOpt], sel: usize, square: Option<f32>) -> Option<usize> {
+    if flat(ui.ctx()) {
+        return flat_ui::seg(ui, opts, sel, square);
+    }
     let font = theme::glass_font(13.0);
     let gs: Vec<_> = opts.iter().map(|o| (if o.icon.is_empty() { None } else { Some(galley(ui, o.icon, FontId::proportional(14.0), Color32::PLACEHOLDER)) }, galley(ui, o.text, font.clone(), Color32::PLACEHOLDER))).collect();
     let ws: Vec<f32> = gs.iter().map(|(i, t)| square.unwrap_or_else(|| 22.0 + t.size().x + i.as_ref().map_or(0.0, |i| 6.0 + i.size().x))).collect();
@@ -299,7 +347,7 @@ pub fn seg(ui: &mut Ui, opts: &[SegOpt], sel: usize, square: Option<f32>) -> Opt
 
 /// A key cap (`.kc`): `quiet` = the plain outline cap of a settings row, else the lit cap of the status bar.
 pub fn kcap(ui: &mut Ui, key: &str, quiet: bool) -> Response {
-    let g = galley(ui, key, theme::glass_font(11.0), if quiet { theme::DIM } else { Color32::from_rgb(4, 36, 58) });
+    let g = if flat(ui.ctx()) { galley(ui, key, theme::inter_semi(10.0), Color32::from_rgb(0xf0, 0xf0, 0xf0)) } else { galley(ui, key, theme::glass_font(11.0), if quiet { theme::DIM } else { Color32::from_rgb(4, 36, 58) }) };
     let (rect, r) = ui.allocate_exact_size(Vec2::new(kcap_width(g.size().x), 18.0), Sense::hover());
     kcap_at(ui, rect, g, quiet);
     r
@@ -313,6 +361,12 @@ fn kcap_width(text_w: f32) -> f32 {
 /// A key cap drawn in `rect` (shared with `kcap`).
 pub fn kcap_at(ui: &Ui, rect: Rect, g: Arc<Galley>, quiet: bool) {
     let p = ui.painter();
+    if flat(ui.ctx()) {
+        // the mockup's `kbd`: a grey cap, 16 tall
+        p.rect_filled(Rect::from_center_size(rect.center(), Vec2::new(rect.width() - 2.0, 16.0)), 3.0, theme::flat::FIELD);
+        p.galley(rect.center() - g.size() / 2.0, g, Color32::PLACEHOLDER);
+        return;
+    }
     if quiet {
         p.rect(rect, 4.0, theme::white(0.06), Stroke::new(1.0, theme::line(0.3)), StrokeKind::Inside);
     } else {
@@ -351,6 +405,13 @@ pub fn ibtn(ui: &mut Ui, icon: &str, on: bool) -> Response {
 
 /// A square icon button whose picture `paint` draws in the button's rect with the button's ink.
 pub fn ibtn_shape(ui: &mut Ui, on: bool, paint: impl FnOnce(&egui::Painter, Rect, Color32)) -> Response {
+    if flat(ui.ctx()) {
+        let (rect, r) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+        let hot = r.hovered() && ui.is_enabled();
+        ui.painter().rect_filled(rect, theme::flat::R, if on { theme::flat::ACTIVE } else if hot { theme::flat::FIELD_HI } else { theme::flat::FIELD });
+        paint(ui.painter(), rect, ink(ui, if on || hot { Color32::WHITE } else { theme::flat::TEXT }));
+        return r;
+    }
     let (rect, r) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::click());
     let (fill, rim) = if on { (s1(0.14), s1(0.75)) } else { (theme::white(0.04), if r.hovered() { theme::line(0.5) } else { theme::line(0.22) }) };
     ui.painter().rect(rect, theme::RADIUS_TOOL, fill, Stroke::new(1.0, rim), StrokeKind::Inside);
@@ -588,6 +649,10 @@ pub fn tile_open_rim(ui: &Ui, rect: Rect) {
 fn pick_box(ui: &mut Ui, resp: &Response, shown: &str, names: &[&str], sel: usize, o: ListOpts) -> Option<usize> {
     let rect = resp.rect;
     let lit = resp.hovered() || list_is_open(ui.ctx(), resp);
+    if flat(ui.ctx()) {
+        flat_ui::pick_box(ui, rect, shown, lit);
+        return pick_list(ui, resp, names, sel, o);
+    }
     let rim = if lit { Stroke::new(1.0, theme::ORANGE) } else { Stroke::new(1.0, theme::line(0.16)) };
     ui.painter().rect(rect, theme::RADIUS_TOOL, Color32::from_rgba_unmultiplied(2, 8, 18, 89), rim, StrokeKind::Inside);
     let cy = rect.center().y;
@@ -603,7 +668,8 @@ fn pick_box(ui: &mut Ui, resp: &Response, shown: &str, names: &[&str], sel: usiz
 pub fn row_pick(ui: &mut Ui, icon: &str, name: &str, key: &str, names: &[&str], sel: usize, o: ListOpts) -> Option<usize> {
     let sel = sel.min(names.len().saturating_sub(1));
     let (_, ctl, r) = row_shell(ui, icon, name, key, Sense::hover(), 190.0);
-    let resp = ui.interact(Rect::from_center_size(ctl.center(), Vec2::new(ctl.width(), 28.0)), r.id.with("pick"), Sense::click());
+    let h = if flat(ui.ctx()) { flat_ui::ROW_H } else { 28.0 };
+    let resp = ui.interact(Rect::from_center_size(ctl.center(), Vec2::new(ctl.width(), h)), r.id.with("pick"), Sense::click());
     pick_box(ui, &resp, names.get(sel).copied().unwrap_or(""), names, sel, o)
 }
 
@@ -611,7 +677,8 @@ pub fn row_pick(ui: &mut Ui, icon: &str, name: &str, key: &str, names: &[&str], 
 /// and the wheel steps. `held` = its name for `--ribbon-pick`. The picked index.
 pub fn choice_dropdown(ui: &mut Ui, w: f32, held: &str, names: &[&str], sel: usize) -> Option<usize> {
     let sel = sel.min(names.len().saturating_sub(1));
-    let (_, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::click());
+    let size = if flat(ui.ctx()) { flat_ui::dropdown_size(ui, w) } else { Vec2::new(w, 30.0) };
+    let (_, resp) = ui.allocate_exact_size(size, Sense::click());
     pick_box(ui, &resp, names.get(sel).copied().unwrap_or(""), names, sel, ListOpts { wheel: true, hold: is_held(ui.ctx(), &[held]), width: Some(w.max(220.0)), ..ListOpts::default() })
 }
 
@@ -723,6 +790,9 @@ pub fn flyout(ctx: &Context, group: Rect, top: f32, title: &str, icon: &str, pag
 /// A settings row's frame: the label (icon, name, key cap) on the left, the control's rect on the right.
 fn row_shell(ui: &mut Ui, icon: &str, name: &str, key: &str, sense: Sense, ctl_w: f32) -> (Rect, Rect, Response) {
     harvest_row(name, key);
+    if flat(ui.ctx()) {
+        return flat_ui::row_shell(ui, icon, name, key, sense, ctl_w);
+    }
     let (rect, r)= ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_H), sense);
     let hot = r.hovered() && ui.is_enabled();
     if hot {
@@ -749,6 +819,10 @@ fn row_shell(ui: &mut Ui, icon: &str, name: &str, key: &str, sense: Sense, ctl_w
 /// A toggle row: the check box on the right (`.check`). True when clicked.
 pub fn row_check(ui: &mut Ui, icon: &str, name: &str, key: &str, on: bool) -> bool {
     let (_, ctl, r) = row_shell(ui, icon, name, key, Sense::click(), 22.0);
+    if flat(ui.ctx()) {
+        flat_ui::check_box(ui.painter(), Rect::from_center_size(Pos2::new(ctl.right() - 7.0, ctl.center().y), Vec2::splat(13.0)), on, r.hovered());
+        return r.clicked();
+    }
     let b = Rect::from_center_size(Pos2::new(ctl.right() - 10.0, ctl.center().y), Vec2::splat(20.0));
     if on {
         ui.painter().rect(b, 5.0, Color32::from_rgb(0x4d, 0xc1, 0xe9), Stroke::NONE, StrokeKind::Inside);
@@ -766,6 +840,14 @@ pub fn row_action(ui: &mut Ui, icon: &str, name: &str, key: &str) -> bool {
     harvest_row(name, key);
     let (rect, ctl, r) = row_shell(ui, icon, name, "", Sense::click(), 120.0);
     let cy = rect.center().y;
+    if flat(ui.ctx()) {
+        // Blender's menu item: the shortcut dim at the right edge
+        if !key.is_empty() {
+            let c = if r.hovered() && ui.is_enabled() { Color32::from_rgb(0xdd, 0xe6, 0xf4) } else { theme::flat::DIM };
+            ui.painter().text(Pos2::new(ctl.right(), cy), Align2::RIGHT_CENTER, key, theme::inter(11.0), ink(ui, c));
+        }
+        return r.clicked();
+    }
     ui.painter().text(Pos2::new(ctl.right() - 6.0, cy), Align2::CENTER_CENTER, crate::icons::FORWARD, FontId::proportional(11.0), ink(ui, theme::DIM));
     if !key.is_empty() {
         let kg = galley(ui, key, theme::glass_font(11.0), theme::DIM);
@@ -810,6 +892,9 @@ pub fn row_item(ui: &mut Ui, icon: &str, name: &str, lit: bool) -> bool {
 /// A row of motorview's command search (#436): icon, name, the dim `hint` after it, the key cap on the right. `sel` =
 /// the row the arrows picked (the orange rim, as hovered), `dim` = it does not run now.
 pub fn cmd_row(ui: &mut Ui, icon: &str, name: &str, hint: &str, key: &str, sel: bool, dim: bool) -> Response {
+    if flat(ui.ctx()) {
+        return flat_ui::cmd_row(ui, icon, name, hint, key, sel, dim);
+    }
     let (rect, r) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_H), Sense::click());
     let p = ui.painter();
     let hot = sel || r.hovered();
@@ -974,7 +1059,15 @@ pub fn row_shown(ctx: &Context, label: &str) -> bool {
 
 /// The dock's icon rail item (`.rail .ri`, 36x36): the open page is orange with a bar on the card's edge.
 pub fn rail_item(ui: &mut Ui, icon: &str, on: bool) -> Response {
-    let (rect, r) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::click());
+    rail_item_sized(ui, icon, on, 36.0)
+}
+
+/// `rail_item` at `size` points square (motorworld's Properties tabs shrink to fit the pane, #793); the icon scales with it.
+pub fn rail_item_sized(ui: &mut Ui, icon: &str, on: bool, size: f32) -> Response {
+    if flat(ui.ctx()) {
+        return flat_ui::rail_item(ui, icon, on, size);
+    }
+    let (rect, r) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     let p = ui.painter();
     if on {
         p.rect_filled(rect, theme::RADIUS_TOOL as f32, theme::ORANGE.gamma_multiply(0.08));
@@ -985,12 +1078,15 @@ pub fn rail_item(ui: &mut Ui, icon: &str, on: bool) -> Response {
         p.rect_filled(rect, theme::RADIUS_TOOL as f32, theme::white(0.05));
     }
     let c = if on { theme::ORANGE } else if r.hovered() { theme::TEXT } else { theme::DIM };
-    p.text(rect.center(), Align2::CENTER_CENTER, icon, FontId::proportional(18.0), c);
+    p.text(rect.center(), Align2::CENTER_CENTER, icon, FontId::proportional(size / 2.0), c);
     r
 }
 
 /// A hairline between two groups of rail items (`.rail .rs`).
 pub fn rail_sep(ui: &mut Ui) {
+    if flat(ui.ctx()) {
+        return flat_ui::hsep(ui, 22.0, 3.0);
+    }
     ui.add_space(4.0);
     let (r, _) = ui.allocate_exact_size(Vec2::new(24.0, 1.0), Sense::hover());
     ui.painter().rect_filled(r, 0.0, theme::line(0.14));
@@ -1040,6 +1136,9 @@ pub fn search(ui: &mut Ui, text: &mut String, hint: &str) -> Response {
 
 /// `search` with another icon (the outliner's filter funnel).
 pub fn search_with(ui: &mut Ui, text: &mut String, hint: &str, icon: &str) -> Response {
+    if flat(ui.ctx()) {
+        return flat_ui::search_with(ui, text, hint, icon);
+    }
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::hover());
     let bg = ui.painter().add(egui::Shape::Noop);
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(Vec2::new(10.0, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
@@ -1063,6 +1162,10 @@ pub fn search_with(ui: &mut Ui, text: &mut String, hint: &str, icon: &str) -> Re
 /// A section header (`.sect-h`, 32 tall): chevron, icon, name (Rajdhani Bold 15), an optional count, the dashed
 /// rule and a reset button. `open` is the section's state (a click on the header flips it). True when reset was clicked.
 pub fn section_header(ui: &mut Ui, icon: &str, title: &str, count: Option<&str>, open: &mut bool, reset: bool) -> bool {
+    if flat(ui.ctx()) {
+        let tip = reset_tip(ui.ctx());
+        return flat_ui::section_header(ui, title, count, open, reset, tip);
+    }
     let (rect, r) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::click());
     let p = ui.painter();
     if r.hovered() {
@@ -1108,6 +1211,9 @@ pub fn caption(ui: &mut Ui, text: &str) {
     if !filter(ui.ctx()).is_empty() {
         return;
     }
+    if flat(ui.ctx()) {
+        return flat_ui::caption(ui, text);
+    }
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         ui.add_space(6.0);
@@ -1150,6 +1256,10 @@ pub fn prow_cont(ui: &mut Ui, unit: Option<&str>, ctl: impl FnOnce(&mut Ui)) {
 
 /// The room a property row leaves for its label before `ctl_w` points of controls (the unit column included).
 pub fn label_room(ui: &Ui, ctl_w: f32) -> f32 {
+    if flat(ui.ctx()) {
+        // the flat label column cuts a long label instead of giving it its own line
+        return f32::INFINITY;
+    }
     ui.available_width() - 28.0 - 6.0 - ctl_w - 8.0
 }
 
@@ -1203,6 +1313,10 @@ fn prow_at(ui: &mut Ui, label: &str, modified: bool, unit: Option<&str>, after_l
     if !row_counted(ui.ctx(), label) {
         return;
     }
+    if flat(ui.ctx()) {
+        // the control column is right of the label already
+        return flat_ui::prow(ui, label, modified, unit, ctl);
+    }
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), PROW_H), Sense::hover());
     let p = ui.painter();
     if ui.rect_contains_pointer(rect) {
@@ -1253,6 +1367,9 @@ fn scope_wrap(ui: &mut Ui, size: Vec2, add: impl FnOnce(&mut Ui) -> Response) ->
 /// `num_at` with a suffix after the value (`4.0 m`).
 #[allow(clippy::too_many_arguments)]
 fn num_sfx(ui: &mut Ui, w: f32, v: &mut f32, speed: f32, range: Option<std::ops::RangeInclusive<f32>>, modified: bool, axis: Option<(&str, Color32)>, suffix: &str) -> Response {
+    if flat(ui.ctx()) {
+        return flat_ui::num(ui, w, v, speed, range, modified, suffix, egui::epaint::CornerRadius::same(theme::flat::R));
+    }
     let bar = range.clone();
     let r = scope_wrap(ui, Vec2::new(w, NUM_H), |ui| {
             ui.style_mut().drag_value_text_style = egui::TextStyle::Monospace;
@@ -1280,6 +1397,9 @@ fn num_sfx(ui: &mut Ui, w: f32, v: &mut f32, speed: f32, range: Option<std::ops:
 /// An X / Y / Z field row body (`.vec`): three 76 wide fields with the axis letters tinted. `orig` marks the
 /// components that differ from the file. True when one changed. Add inside `prow` (right to left).
 pub fn vec3_field(ui: &mut Ui, v: &mut glam::Vec3, speed: f32, orig: Option<glam::Vec3>) -> bool {
+    if flat(ui.ctx()) {
+        return flat_ui::vec3(ui, v, speed, orig);
+    }
     let mut ch = false;
     let (x, y, z) = (&mut v.x, &mut v.y, &mut v.z);
     // right to left: Z first
@@ -1315,21 +1435,32 @@ pub fn swatch_only(ui: &mut Ui, rgb: &mut [u8; 3]) -> bool {
 /// A slider row: the label and its slider with the value field (`.prow` + the sector-1 rail). A label's "(…)" part
 /// is the hover text. True when changed.
 pub fn slider_row<N: egui::emath::Numeric>(ui: &mut Ui, label: &str, v: &mut N, range: std::ops::RangeInclusive<N>) -> bool {
-    slider_row_at(ui, label, v, range, false)
+    slider_row_at(ui, label, v, range, false, None)
 }
 
 /// `slider_row` with the orange "changed" dot while the value differs from `default`.
 pub fn slider_row_d<N: egui::emath::Numeric>(ui: &mut Ui, label: &str, v: &mut N, range: std::ops::RangeInclusive<N>, default: N) -> bool {
     let modified = *v != default;
-    slider_row_at(ui, label, v, range, modified)
+    slider_row_at(ui, label, v, range, modified, Some(default))
 }
 
-fn slider_row_at<N: egui::emath::Numeric>(ui: &mut Ui, label: &str, v: &mut N, range: std::ops::RangeInclusive<N>, modified: bool) -> bool {
+/// A slider row; `default` = what a double-click puts back in the flat look (`flat_ui::drag_number`).
+fn slider_row_at<N: egui::emath::Numeric>(ui: &mut Ui, label: &str, v: &mut N, range: std::ops::RangeInclusive<N>, modified: bool, default: Option<N>) -> bool {
     let (name, tip) = match label.split_once(" (") {
         Some((n, t)) => (n, Some(t.trim_end_matches(')'))),
         None => (label, None),
     };
     let mut ch = false;
+    if flat(ui.ctx()) {
+        prow(ui, &cap_first(name), modified, None, |ui| {
+            let r = flat_ui::drag_number(ui, v, range, default);
+            ch = r.changed();
+            if let Some(t) = tip {
+                r.on_hover_text(t);
+            }
+        });
+        return ch;
+    }
     prow(ui, &cap_first(name), modified, None, |ui| {
         ui.spacing_mut().slider_width = 96.0;
         let r = crate::gui::wheel_slider(ui, v, range, |s| s);
@@ -1375,6 +1506,9 @@ pub fn chip_btn(ui: &mut Ui, text: &str, on: bool) -> Response {
 /// when `modified`, the orange rim while open. `body` draws the popup (property rows, `prow`) at `width`; it closes on a
 /// press outside or Esc. `hold` keeps it open (a headless shot). Returns the box's response.
 pub fn popup_btn(ui: &mut Ui, text: &str, modified: bool, hold: bool, width: f32, body: impl FnOnce(&mut Ui)) -> Response {
+    if flat(ui.ctx()) {
+        return flat_ui::popup_btn(ui, text, modified, hold, width, body);
+    }
     let g = galley(ui, text.to_uppercase(), FontId::proportional(11.0), theme::TEXT);
     let dot = if modified { 12.0 } else { 0.0 };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(10.0 + dot + g.size().x + 8.0 + 14.0 + 8.0, 28.0), Sense::click());
@@ -1406,6 +1540,9 @@ pub fn popup_btn(ui: &mut Ui, text: &str, modified: bool, hold: bool, width: f32
 /// A small text button for a dock card (motortex #517 phase 4: Apply, Save as, Copy look): icon and text on a tile, 26
 /// tall; `accent` = orange text and rim (the main action of its row). Dimmed and silent while the `ui` is disabled.
 pub fn text_btn(ui: &mut Ui, icon: &str, text: &str, accent: bool) -> Response {
+    if flat(ui.ctx()) {
+        return flat_ui::button(ui, icon, text, accent, None);
+    }
     let on = ui.is_enabled();
     let g = galley(ui, text, theme::glass_font(14.0), Color32::PLACEHOLDER);
     let (rect, r) = ui.allocate_exact_size(Vec2::new(g.size().x + 44.0, 26.0), if on { Sense::click() } else { Sense::hover() });
@@ -1530,14 +1667,15 @@ pub fn hint_row_fit(ui: &mut Ui, parts: &[HintPart], max_w: f32) {
     let gap = ui.spacing().item_spacing.x;
     let mut prev_text = false;
     // what each part takes of the row, the spacing after it included
+    let hf = hint_fonts(ui.ctx());
     let advances: Vec<f32> = parts
         .iter()
         .map(|part| {
             let width = |t: &str, font: FontId| galley(ui, t, font, theme::TEXT).size().x;
             let w = match part {
-                HintPart::Key(k) => kcap_width(width(k, theme::glass_font(11.0))) + if prev_text { 10.0 } else { 0.0 },
-                HintPart::Text(t) => width(t, FontId::proportional(13.0)),
-                HintPart::Head(t) => width(&t.to_uppercase(), theme::glass_font(13.0)),
+                HintPart::Key(k) => kcap_width(width(k, hf.key.clone())) + if prev_text { 10.0 } else { 0.0 },
+                HintPart::Text(t) => width(t, hf.text.clone()),
+                HintPart::Head(t) => width(&(hf.head_case)(t), hf.head.clone()),
             };
             prev_text = matches!(part, HintPart::Text(_));
             w + gap
@@ -1547,12 +1685,30 @@ pub fn hint_row_fit(ui: &mut Ui, parts: &[HintPart], max_w: f32) {
         hint_row(ui, parts);
         return;
     }
-    let more = galley(ui, "…", FontId::proportional(13.0), theme::DIM).size().x + gap;
+    let more = galley(ui, "…", hf.text.clone(), theme::DIM).size().x + gap;
     if more > max_w {
         return;
     }
     hint_row(ui, &parts[..hint_cut(parts, &advances, max_w - more)]);
-    ui.label(RichText::new("…").font(FontId::proportional(13.0)).color(theme::DIM)).on_hover_text(hint_text(parts));
+    ui.label(RichText::new("…").font(hf.text).color(hf.text_col)).on_hover_text(hint_text(parts));
+}
+
+/// The status hint's fonts and colours: Glass, or the flat look's (#793: Inter, the head in its own case).
+struct HintFonts {
+    key: FontId,
+    text: FontId,
+    text_col: Color32,
+    head: FontId,
+    head_col: Color32,
+    head_case: fn(&str) -> String,
+}
+
+fn hint_fonts(ctx: &Context) -> HintFonts {
+    if flat(ctx) {
+        HintFonts { key: theme::inter_semi(10.0), text: theme::inter(11.0), text_col: theme::flat::LABEL, head: theme::inter_semi(11.0), head_col: theme::flat::TEXT, head_case: |t| cap_first(&t.to_lowercase()) }
+    } else {
+        HintFonts { key: theme::glass_font(11.0), text: FontId::proportional(13.0), text_col: theme::DIM, head: theme::glass_font(13.0), head_col: theme::TEXT, head_case: |t| t.to_uppercase() }
+    }
 }
 
 /// How many leading parts fit in `max_w` by their `advances`, cut only between groups (never after a key cap).
@@ -1583,11 +1739,13 @@ pub fn hint_row(ui: &mut Ui, parts: &[HintPart]) {
                 prev_text = false;
             }
             HintPart::Text(t) => {
-                ui.label(RichText::new(t).font(FontId::proportional(13.0)).color(theme::DIM));
+                let hf = hint_fonts(ui.ctx());
+                ui.label(RichText::new(t).font(hf.text).color(hf.text_col));
                 prev_text = true;
             }
             HintPart::Head(t) => {
-                ui.label(RichText::new(t.to_uppercase()).font(theme::glass_font(13.0)).color(theme::TEXT));
+                let hf = hint_fonts(ui.ctx());
+                ui.label(RichText::new((hf.head_case)(t)).font(hf.head).color(hf.head_col));
                 prev_text = false;
             }
         }
@@ -1597,7 +1755,7 @@ pub fn hint_row(ui: &mut Ui, parts: &[HintPart]) {
 /// A 1 x 14 pt separator of the status bar (`.status .sep`).
 pub fn status_sep(ui: &mut Ui) {
     let (r, _) = ui.allocate_exact_size(Vec2::new(1.0, 14.0), Sense::hover());
-    ui.painter().rect_filled(r, 0.0, theme::line(0.18));
+    ui.painter().rect_filled(r, 0.0, if flat(ui.ctx()) { theme::flat::HAIR_HI } else { theme::line(0.18) });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1607,7 +1765,15 @@ pub fn status_sep(ui: &mut Ui) {
 /// A tool of the World palette (`#palette .tool.sm`, 42x40): the icon alone. `on` = lit blue (the gizmo mode), `armed`
 /// = orange with a glow (the place tool in use).
 pub fn tool_sm(ui: &mut Ui, icon: &str, on: bool, armed: bool) -> Response {
-    let (rect, r) = ui.allocate_exact_size(Vec2::new(42.0, 40.0), Sense::click());
+    tool_sized(ui, icon, on, armed, Vec2::new(42.0, 40.0))
+}
+
+/// `tool_sm` at any `size` (motorworld's docked toolbar column, #793).
+pub fn tool_sized(ui: &mut Ui, icon: &str, on: bool, armed: bool, size: Vec2) -> Response {
+    if flat(ui.ctx()) {
+        return flat_ui::tool(ui, icon, on, armed, size);
+    }
+    let (rect, r) = ui.allocate_exact_size(size, Sense::click());
     let hot = (r.hovered() || r.is_pointer_button_down_on()) && ui.is_enabled();
     let (fill, rim) = match (armed, on, hot) {
         (true, _, _) => (theme::ORANGE.gamma_multiply(0.08), theme::ORANGE),
@@ -1621,12 +1787,15 @@ pub fn tool_sm(ui: &mut Ui, icon: &str, on: bool, armed: bool) -> Response {
         // `text-shadow: 0 0 8px` of the armed icon
         ui.painter().circle_filled(rect.center(), 9.0, theme::ORANGE.gamma_multiply(0.12));
     }
-    ui.painter().text(rect.center(), Align2::CENTER_CENTER, icon, FontId::proportional(18.0), ink(ui, c));
+    ui.painter().text(rect.center(), Align2::CENTER_CENTER, icon, FontId::proportional((size.y * 0.45).min(18.0)), ink(ui, c));
     r
 }
 
 /// The hairline between the palette's groups (`width` x 1 with 5 pt above and below).
 pub fn palette_sep(ui: &mut Ui, width: f32) {
+    if flat(ui.ctx()) {
+        return flat_ui::hsep(ui, width.min(22.0), 4.0);
+    }
     ui.add_space(5.0);
     let (r, _) = ui.allocate_exact_size(Vec2::new(width, 1.0), Sense::hover());
     ui.painter().rect_filled(r, 0.0, theme::line(0.14));
@@ -1635,6 +1804,9 @@ pub fn palette_sep(ui: &mut Ui, width: f32) {
 
 /// A dim caption of the options strip (`.cap`: 11 pt, capitals).
 pub fn cap_label(ui: &mut Ui, text: &str) -> Response {
+    if flat(ui.ctx()) {
+        return flat_ui::cap_label(ui, text);
+    }
     ui.label(RichText::new(text.to_uppercase()).font(FontId::proportional(11.0)).color(theme::DIM))
 }
 
@@ -1645,6 +1817,10 @@ pub fn num_w(ui: &mut Ui, w: f32, v: &mut f32, speed: f32, range: Option<std::op
 
 /// `num_w` for a count: whole numbers with the range bar.
 pub fn num_count(ui: &mut Ui, w: f32, v: &mut usize, range: std::ops::RangeInclusive<usize>) -> Response {
+    if flat(ui.ctx()) {
+        // the drag-number field fills its row or keeps the strip's width
+        return flat_ui::drag_number_w(ui, w, v, range, None);
+    }
     let (lo, hi) = (*range.start(), *range.end());
     let r = ui
         .scope(|ui| {
@@ -1704,6 +1880,143 @@ pub fn piece_row(ui: &mut Ui, hidden: bool, sel: bool, name: &str, meta: &str) -
     (r, eye.clicked())
 }
 
+/// motorworld's Outliner ground (#793, the mockup's `--c-list`) and its odd rows (`--c-list-alt`).
+pub const TREE_BG: Color32 = Color32::from_rgb(0x1d, 0x1d, 0x1d);
+const TREE_ALT: Color32 = Color32::from_rgb(0x22, 0x22, 0x22);
+/// The selected row (the mockup's `.orow.sel.active`) and its dimmed parts.
+const TREE_SEL: Color32 = Color32::from_rgb(0x3f, 0x5f, 0x9f);
+const TREE_SEL_DIM: Color32 = Color32::from_rgb(0xcf, 0xd9, 0xee);
+/// A tree row's height and the indent of one depth step (the mockup's `.orow`).
+pub const TREE_ROW_H: f32 = 20.0;
+const TREE_INDENT: f32 = 14.0;
+
+/// One row of motorworld's Outliner tree (`tree_row`).
+pub struct TreeRow<'a> {
+    pub depth: u8,
+    /// a group: Some(open) draws the fold triangle; an item: None
+    pub open: Option<bool>,
+    pub icon: &'a str,
+    pub name: &'a str,
+    /// a group's count, beside the name
+    pub count: Option<usize>,
+    /// right-hand text (dim)
+    pub meta: &'a str,
+    /// the eye at the right edge: Some(hidden); None: no eye
+    pub hidden: Option<bool>,
+    pub sel: bool,
+    /// the odd row's lighter ground
+    pub zebra: bool,
+}
+
+/// What a `tree_row` click hit: the row, its fold triangle, its eye.
+pub struct TreeHit {
+    pub row: Response,
+    pub tri: bool,
+    pub eye: bool,
+}
+
+/// A row of motorworld's Outliner (#793, the mockup's `.orow`, 20 tall, zebra): fold triangle, icon, name, count, meta
+/// on the right, then the eye. Flat colours of the mockup (no Glass look: motorview has no tree). The name and count keep
+/// their width; the meta takes what is left and is cut at its end with an ellipsis (#832, hover shows it whole).
+pub fn tree_row(ui: &mut Ui, r: &TreeRow<'_>) -> TreeHit {
+    let (rect, row) = ui.allocate_exact_size(Vec2::new(ui.available_width(), TREE_ROW_H), Sense::click());
+    let p = ui.painter().clone();
+    let bg = if r.sel { TREE_SEL } else if row.hovered() { Color32::from_rgb(0x2a, 0x2a, 0x2a) } else if r.zebra { TREE_ALT } else { TREE_BG };
+    p.rect_filled(rect, 0.0, bg);
+    let fade = if r.hidden == Some(true) { 0.45 } else { 1.0 };
+    let (text, dim) = if r.sel { (Color32::WHITE, TREE_SEL_DIM) } else { (Color32::from_rgb(0xdc, 0xdc, 0xdc), Color32::from_rgb(0x9a, 0x9a, 0x9a)) };
+    let (text, dim) = (text.gamma_multiply(fade), dim.gamma_multiply(fade));
+    let cy = rect.center().y;
+    let mut x = rect.left() + 6.0 + f32::from(r.depth) * TREE_INDENT;
+    let mut tri = false;
+    if let Some(open) = r.open {
+        let tr = Rect::from_center_size(Pos2::new(x + 5.0, cy), Vec2::new(14.0, TREE_ROW_H));
+        let t = ui.interact(tr, row.id.with("tri"), Sense::click());
+        tri = t.clicked();
+        let c = tr.center();
+        let pts = if open { vec![c + Vec2::new(-3.5, -1.5), c + Vec2::new(0.0, 2.0), c + Vec2::new(3.5, -1.5)] } else { vec![c + Vec2::new(-1.5, -3.5), c + Vec2::new(2.0, 0.0), c + Vec2::new(-1.5, 3.5)] };
+        p.add(egui::Shape::line(pts, Stroke::new(1.4, if t.hovered() { text } else { dim })));
+    }
+    x += 15.0;
+    p.text(Pos2::new(x + 6.5, cy), Align2::CENTER_CENTER, r.icon, FontId::proportional(13.0), dim);
+    x += 18.0;
+    let (name_font, small_font) = if flat(ui.ctx()) { (theme::inter(12.0), theme::inter(11.0)) } else { (FontId::proportional(13.0), FontId::proportional(11.0)) };
+    // the eye from the right; then the name and its count (always whole when they fit the row); the meta gets what is left
+    // and is cut at its END with an ellipsis (#832, full text on hover)
+    let mut right = rect.right() - 6.0;
+    let mut eye = false;
+    if let Some(hidden) = r.hidden {
+        let er = Rect::from_center_size(Pos2::new(right - 8.0, cy), Vec2::new(18.0, TREE_ROW_H));
+        let e = ui.interact(er, row.id.with("eye"), Sense::click()).on_hover_text("hide while editing (not saved)");
+        eye = e.clicked();
+        p.text(er.center(), Align2::CENTER_CENTER, if hidden { crate::icons::EYE_OFF } else { crate::icons::EYE }, FontId::proportional(13.0), if e.hovered() { Color32::WHITE } else { Color32::from_rgb(0xbd, 0xbd, 0xbd).gamma_multiply(fade) });
+        right = er.left() - 4.0;
+    }
+    let g = galley(ui, r.name, name_font, text);
+    let gw = g.size().x;
+    let count = r.count.map(|n| galley(ui, n.to_string(), small_font.clone(), dim));
+    let head_w = gw + count.as_ref().map_or(0.0, |c| 5.0 + c.size().x);
+    let mut name_right = right;
+    if !r.meta.is_empty() {
+        let room = meta_room(right - x, head_w);
+        let full = galley(ui, r.meta, small_font.clone(), dim);
+        let shown = if full.size().x <= room {
+            Some(full)
+        } else if room >= TREE_META_MIN {
+            let cut = fit_end(r.meta, room, |s| ui.painter().layout_no_wrap(s.to_string(), small_font.clone(), dim).size().x);
+            Some(galley(ui, cut, small_font.clone(), dim))
+        } else {
+            None
+        };
+        if let Some(m) = shown {
+            let w = m.size().x;
+            if m.text() != r.meta {
+                row.clone().on_hover_text(r.meta);
+            }
+            p.galley(Pos2::new(right - w, cy - m.size().y / 2.0), m, Color32::PLACEHOLDER);
+            name_right = right - w - TREE_META_GAP;
+        }
+    }
+    // a name that does not fit even alone is clipped
+    let clip = Rect::from_min_max(Pos2::new(x, rect.top()), Pos2::new(name_right.max(x), rect.bottom()));
+    p.with_clip_rect(clip).galley(Pos2::new(x, cy - g.size().y / 2.0), g, Color32::PLACEHOLDER);
+    if let Some(c) = count {
+        p.with_clip_rect(clip).galley(Pos2::new(x + gw + 5.0, cy - c.size().y / 2.0), c, Color32::PLACEHOLDER);
+    }
+    TreeHit { row, tri, eye }
+}
+
+/// The narrowest meta worth drawing (a tree row below this shows the name only) and the gap kept between name and meta.
+const TREE_META_MIN: f32 = 24.0;
+const TREE_META_GAP: f32 = 8.0;
+
+/// The width a tree row's meta may take: what is left of `avail` (name start to the eye) after the name and count
+/// (`head_w`) and the gap. The name side has priority (#832).
+fn meta_room(avail: f32, head_w: f32) -> f32 {
+    (avail - head_w - TREE_META_GAP).max(0.0)
+}
+
+/// `text` cut at its end with an ellipsis so that `measure` (its width in points) is at most `max_w`; whole when it fits.
+/// The longest such prefix; an empty string when not even "…" fits.
+fn fit_end(text: &str, max_w: f32, measure: impl Fn(&str) -> f32) -> String {
+    if measure(text) <= max_w {
+        return text.to_string();
+    }
+    let mut ends: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+    ends.push(text.len());
+    // binary search the number of kept chars (the width grows with it)
+    let (mut lo, mut hi) = (0usize, ends.len());
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let cand = format!("{}…", text[..ends[mid]].trim_end());
+        if measure(&cand) <= max_w { lo = mid } else { hi = mid - 1 }
+    }
+    if lo == 0 && measure("…") > max_w {
+        return String::new();
+    }
+    format!("{}…", text[..ends[lo]].trim_end())
+}
+
 /// One row of the Sim page's race table (#433, 26 tall): place, car, lap, gap, speed. `head` = the column captions
 /// (small capitals, no hover); otherwise `sel` = the followed car (orange rim like `piece_row`) and a click follows it.
 /// The car column takes what the three right-aligned ones leave and is clipped to it.
@@ -1735,9 +2048,24 @@ pub fn race_row(ui: &mut Ui, head: bool, sel: bool, cells: [&str; 5]) -> Respons
     if head { r.on_hover_cursor(egui::CursorIcon::Default) } else { r.on_hover_cursor(egui::CursorIcon::PointingHand) }
 }
 
+/// A button of a docked pane (the World tabs' actions: Mark water, Remove body...): the flat look's compact button
+/// (#793), else the requester's (`req_button`).
+pub fn pane_button(ui: &mut Ui, icon: &str, text: &str) -> Response {
+    if flat(ui.ctx()) {
+        // Blender's buttons are in their own case: "MARK WATER" -> "Mark water"
+        let text = if text.chars().any(char::is_lowercase) { text.to_string() } else { cap_first(&text.to_lowercase()) };
+        return flat_ui::button(ui, icon, &text, false, None);
+    }
+    req_button(ui, icon, text, false)
+}
+
 /// A requester button (`.btn`, 184 x 44): icon 20 and Rajdhani Bold 22 capitals. `sel` = the default / keyboard choice:
 /// orange text and rim with the 19.4 pulse halo.
 pub fn req_button(ui: &mut Ui, icon: &str, text: &str, sel: bool) -> Response {
+    if flat(ui.ctx()) {
+        // a requester's button: 26 tall, at least 110 wide
+        return flat_ui::button(ui, icon, text, sel, Some(Vec2::new(110.0, 26.0)));
+    }
     let (rect, r) = ui.allocate_exact_size(Vec2::new(184.0, 44.0), Sense::click());
     let hot = r.hovered() || r.is_pointer_button_down_on();
     let k = 12.0;
@@ -1760,6 +2088,19 @@ pub fn req_button(ui: &mut Ui, icon: &str, text: &str, sel: bool) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn meta_is_cut_at_its_end() {
+        // 1 pt per char
+        let m = |s: &str| s.chars().count() as f32;
+        assert_eq!(fit_end("44.0 x 7.0 x 18.0 m", 30.0, m), "44.0 x 7.0 x 18.0 m");
+        assert_eq!(fit_end("44.0 x 7.0 x 18.0 m, rain covered", 12.0, m), "44.0 x 7.0…");
+        assert_eq!(fit_end("abcdef", 1.0, m), "…");
+        assert_eq!(fit_end("abcdef", 0.5, m), "");
+        // the name and count keep their width; the meta gets the rest
+        assert_eq!(meta_room(200.0, 60.0), 132.0);
+        assert_eq!(meta_room(50.0, 60.0), 0.0);
+    }
 
     #[test]
     fn hints_parse() {

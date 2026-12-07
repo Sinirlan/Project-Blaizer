@@ -63,15 +63,22 @@ pub struct Member {
     pub fp: Fingerprint,
     pub horn: String,
     pub spot: Spot,
+    /// #835: what the game says of its player for the race report (`ClientMsg::Profile`); none from a bot
+    pub profile: Option<Profile>,
 }
 
 impl Member {
     pub fn new(id: PlayerId, hash: KeyHash, name: &str, colour: [u8; 3], fp: Fingerprint) -> Member {
-        Member { id, hash, name: clean(name, NAME_CHARS), colour, fp, horn: String::new(), spot: Spot::Idle }
+        Member { id, hash, name: clean(name, NAME_CHARS), colour, fp, horn: String::new(), spot: Spot::Idle, profile: None }
     }
 
     pub fn with_horn(mut self, horn: &str) -> Member {
         self.horn = horn.to_owned();
+        self
+    }
+
+    pub fn with_profile(mut self, profile: Option<Profile>) -> Member {
+        self.profile = profile;
         self
     }
 }
@@ -153,6 +160,9 @@ pub struct Run {
     ghost_sent: [f64; GHOSTS],
     /// the car's own telemetry checks (#715; no pair checks: the weekly room's cars never touch)
     watch: Option<(CarWatch, Book)>,
+    /// #788: the game said it builds its shaders while loading (`Compiling`): the server lets it be silent up to the load
+    /// timeout
+    pub compiling: bool,
 }
 
 impl Run {
@@ -193,9 +203,10 @@ pub enum Event {
     /// an attempt started: one of the player's attempts is used, on the run's day
     AttemptStarted { hash: KeyHash, week: Week, day: Day, per_day: u32 },
     /// an attempt ended
-    LapTimed { hash: KeyHash, week: Week, day: Day, attempt: Attempt, official: bool },
-    /// a lap that counts was recorded whole (soon after its `LapTimed`: see `ghost`)
-    LapTaped { player: PlayerId, lap: LapTape },
+    LapTimed { player: PlayerId, hash: KeyHash, week: Week, day: Day, attempt: Attempt, official: bool },
+    /// attempt `n`, a lap that counts, was recorded whole (soon after its `LapTimed`, maybe after the next lap's: see
+    /// `ghost`)
+    LapTaped { player: PlayerId, n: u8, lap: LapTape },
     RunOver { player: PlayerId, hash: KeyHash, report: RunReport },
 }
 
@@ -258,6 +269,20 @@ impl Room {
 
     fn member_mut(&mut self, id: PlayerId) -> Option<&mut Member> {
         self.members.iter_mut().find(|m| m.id == id)
+    }
+
+    /// #835: member `id`'s game told its profile anew (`ClientMsg::Profile`).
+    pub fn set_profile(&mut self, id: PlayerId, profile: Profile) {
+        if let Some(m) = self.member_mut(id) {
+            m.profile = Some(profile);
+        }
+    }
+
+    /// #788: `player`'s run is loading and its game said it builds its shaders: the load timeout, as
+    /// `Session::compile_wait_ms`.
+    pub fn compile_wait_ms(&self, player: PlayerId) -> Option<u64> {
+        let waits = self.runs().any(|(_, r)| r.player == player && r.compiling && matches!(r.phase, RunPhase::Loading { .. }));
+        waits.then_some(self.timing.load_timeout_ms)
     }
 
     /// The run in `seat`.
@@ -388,6 +413,7 @@ impl Room {
             ghost_rows: Default::default(),
             ghost_sent: [f64::NEG_INFINITY; GHOSTS],
             watch,
+            compiling: false,
         });
         (self.changes.seats, self.changes.roster) = (true, true);
         true
@@ -410,7 +436,7 @@ impl Room {
         let Some(r) = self.seats[seat].as_mut() else { return };
         let colour = self.members.iter().find(|m| m.id == r.player).map_or([0; 3], |m| m.colour);
         for t in r.recorder.take() {
-            self.events.push(Event::LapTaped { player: r.player, lap: r.lap_tape(t, colour) });
+            self.events.push(Event::LapTaped { player: r.player, n: t.n, lap: r.lap_tape(t, colour) });
         }
     }
 
@@ -458,6 +484,12 @@ impl Room {
                 let text = clean(&text, CHAT_CHARS);
                 if !text.is_empty() {
                     out.extend(self.members.iter().map(|m| (m.id, ServerMsg::Chat { from: Some(from), text: text.clone() })));
+                }
+            }
+            ClientMsg::Compiling => {
+                if let Some(r) = seat.and_then(|s| self.seats[s].as_mut()).filter(|r| matches!(r.phase, RunPhase::Loading { .. }) && !r.compiling) {
+                    r.compiling = true;
+                    self.log.push(format!("weekly: {} builds its shaders: it may go quiet, the load waits up to {} s for it", r.name, self.timing.load_timeout_ms / 1000));
                 }
             }
             ClientMsg::Loaded => {
@@ -545,7 +577,7 @@ impl Room {
             };
             let attempt = Attempt { n: k - 1, ms: t, void };
             r.attempts.push(attempt);
-            self.events.push(Event::LapTimed { hash: r.hash, week: r.plan.week, day: r.plan.day, attempt, official: r.plan.official });
+            self.events.push(Event::LapTimed { player: r.player, hash: r.hash, week: r.plan.week, day: r.plan.day, attempt, official: r.plan.official });
             r.recorder.lap_end(ms, Some((attempt.n, t, void.is_none())));
         } else {
             r.recorder.lap_end(ms, None);
@@ -670,6 +702,21 @@ mod tests {
 
     fn started(events: &[Event]) -> usize {
         events.iter().filter(|e| matches!(e, Event::AttemptStarted { .. })).count()
+    }
+
+    /// #788: a run's game that builds its shaders while loading may be silent up to the load timeout, until its `Loaded`.
+    #[test]
+    fn a_compiling_run_waits_up_to_the_load_timeout() {
+        let mut r = room(2);
+        let mut out = Out::new();
+        assert!(msg(&mut r, 1, ClientMsg::Compiling, 500).is_empty());
+        assert_eq!(r.compile_wait_ms(1), None);
+        r.enqueue(1).unwrap();
+        assert!(r.begin(plan(3), 1000, &mut out));
+        assert!(msg(&mut r, 1, ClientMsg::Compiling, 1100).is_empty());
+        assert_eq!((r.compile_wait_ms(1), r.compile_wait_ms(2)), (Some(T.load_timeout_ms), None));
+        msg(&mut r, 1, ClientMsg::Loaded, 40_000);
+        assert_eq!(r.compile_wait_ms(1), None);
     }
 
     #[test]
@@ -915,7 +962,7 @@ mod tests {
         assert!(!r.drain_events().iter().any(|e| matches!(e, Event::LapTaped { .. })), "not before a state past the line");
         send(&mut r, 140_000, 140_001);
         let ev = r.drain_events();
-        let [Event::LapTaped { player: 1, lap }] = &ev[..] else { panic!("{ev:?}") };
+        let [Event::LapTaped { player: 1, lap, .. }] = &ev[..] else { panic!("{ev:?}") };
         let clocks: Vec<f64> = lap.states.iter().map(super::super::ghost::clock_of).collect();
         assert_eq!((lap.ms, lap.official, lap.name.as_str(), lap.colour, lap.track, lap.car, lap.week), (80_000, true, "P1", [1, 2, 3], 3, 5, week()));
         assert!(clocks[0] < 33.0 && *clocks.last().unwrap() >= 80_000.0, "{} .. {}", clocks[0], clocks.last().unwrap());

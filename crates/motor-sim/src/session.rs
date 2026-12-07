@@ -199,6 +199,7 @@ pub struct Snapshot {
     acc: f32,
     prev: Vec<ViewPose>,
     last_dt: f32,
+    water: crate::water::WaterState,
 }
 
 /// Which AI parameter row of the .trk a race uses.
@@ -218,6 +219,19 @@ pub enum Difficulty {
     Medium = 1,
     Hard = 2,
     Beginner = 3,
+}
+
+impl Difficulty {
+    /// `beginner` / `easy` / `medium` / `hard`, any case (the command-line word).
+    pub fn parse(s: &str) -> Option<Difficulty> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "beginner" => Some(Difficulty::Beginner),
+            "easy" => Some(Difficulty::Easy),
+            "medium" => Some(Difficulty::Medium),
+            "hard" => Some(Difficulty::Hard),
+            _ => None,
+        }
+    }
 }
 
 /// How the AI cars drive (#577, our design, not in the original). `Classic` is the original's driver (`GameAi::drive`,
@@ -410,6 +424,13 @@ pub struct Race {
     ai_style: AiStyle,
     /// RIVALS (#593): a car that gets nowhere is put back (`lost_timer`); the practice benches turn it off
     lost_reset: bool,
+    /// Rain (#744 phase 4): where the AI drivers read the water on their lines (`ai_water`): per line (the main one,
+    /// then the routes'), three points per node, on the node and `AI_WATER_BAND` either side across (about the wheels);
+    /// empty until needed
+    ai_water_pts: Vec<Vec<[Vec3; 3]>>,
+    /// Rain (#744 phase 4): the water step whose depths the drivers have (`None` inside: none, the water is off);
+    /// `None` = hand them again at the next step
+    ai_water_sent: Option<Option<u32>>,
     /// RIVALS: the corner speed of the track's Hard level (AI3) over this race's level: the room an attacker has to push
     /// (`GameAi::set_headroom`)
     ai_headroom: f32,
@@ -551,7 +572,7 @@ impl Race {
             .iter()
             .map(|r| RacerState { airborne_s: r.airborne_s, flip_s: r.flip_s, stuck: r.stuck, lost: r.lost, car: r.car.clone(), progress: r.progress.clone(), ai: r.ai.state(), telemetry: r.telemetry, brake: r.brake })
             .collect();
-        Snapshot { racers, countdown: self.countdown, clock_ms: self.clock_ms, ai_vector: self.ai_vector, props: self.props.state(), acc: self.acc, prev: self.prev.clone(), last_dt: self.last_dt }
+        Snapshot { racers, countdown: self.countdown, clock_ms: self.clock_ms, ai_vector: self.ai_vector, props: self.props.state(), acc: self.acc, prev: self.prev.clone(), last_dt: self.last_dt, water: self.world.water_state.clone() }
     }
 
     /// Go back to a snapshot of this race. The cars keep the race's current size (`car_scale`).
@@ -569,6 +590,9 @@ impl Race {
         (self.countdown, self.clock_ms, self.ai_vector) = (s.countdown, s.clock_ms, s.ai_vector);
         self.props.set_state(&s.props);
         (self.acc, self.prev, self.last_dt, self.view_lead) = (s.acc, s.prev.clone(), s.last_dt, 0.0);
+        self.world.water_state = s.water.clone();
+        // (the drivers' water follows the water's: handed again at the next step)
+        self.ai_water_sent = None;
     }
 
     /// `cars[i]` goes to grid slot `i`; `player` is the slot driven by the caller (or none).
@@ -590,7 +614,13 @@ impl Race {
     /// slot keeps the player's driver, as in `load_field`). The AI row only sets up the cars' traffic tracking.
     /// Scene objects listed in `props::NET_REMOVED` are left out (#706).
     pub fn load_net(root: &Path, track: u32, cars: &[u32], me: usize, laps: Option<u32>, drivers: Option<&[Driver]>) -> Result<Race, String> {
-        Self::load_inner(root, track, cars, Some(me), laps, AiRow::Difficulty(Difficulty::Medium), drivers, true)
+        Self::load_net_row(root, track, cars, me, laps, AiRow::Difficulty(Difficulty::Medium), drivers)
+    }
+
+    /// `load_net` on the AI row `row` (#818): the row also sets how fast the local car drives under `autopilot`
+    /// (`ai_level`, `GameAi`'s vector), which a network bot (motornetbot `--difficulty`) needs.
+    pub fn load_net_row(root: &Path, track: u32, cars: &[u32], me: usize, laps: Option<u32>, row: AiRow, drivers: Option<&[Driver]>) -> Result<Race, String> {
+        Self::load_inner(root, track, cars, Some(me), laps, row, drivers, true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -658,7 +688,7 @@ impl Race {
             cfg::parse_lwmo(&t.data).ok()
         };
         let start_camera = crate::startcam::StartCamera::new(start_spline("StartSpline1"), start_spline("StartSpline2"));
-        let mut race = Race { track, world, line, ai_file_line: ai_line.clone(), ai_line, racers, laps, rules: Rules::Normal, countdown: COUNTDOWN, clock_ms: 0.0, autopilot: false, start_spread: true, goal_wheel, stops: Vec::new(), grid, ai_vector, props, solids: crate::solids::Solids::default(), goal_camera, tv_camera, start_camera, car_scale: (1.0, 1.0), name_cheat: None, solid_remote: net, remote_props: true, susp: (1.0, 1.0), tick_s: None, tick_hz: None, acc: 0.0, prev: Vec::new(), ticks_last_frame: 0, last_dt: 0.0, view_lead: 0.0, net, ai_style: AiStyle::Classic, lost_reset: true, ai_line_racing: false, ai_routes: Vec::new(), ai_solved: None, ai_road: None, ai_obstacles: Vec::new(), ai_flights: Vec::new(), ai_caps: None, ai_headroom, ai_easy, ai_row: row, pace_car: None, car_contacts: 0, touching: 0, light_rain: false };
+        let mut race = Race { track, world, line, ai_file_line: ai_line.clone(), ai_line, racers, laps, rules: Rules::Normal, countdown: COUNTDOWN, clock_ms: 0.0, autopilot: false, start_spread: true, goal_wheel, stops: Vec::new(), grid, ai_vector, props, solids: crate::solids::Solids::default(), goal_camera, tv_camera, start_camera, car_scale: (1.0, 1.0), name_cheat: None, solid_remote: net, remote_props: true, susp: (1.0, 1.0), tick_s: None, tick_hz: None, acc: 0.0, prev: Vec::new(), ticks_last_frame: 0, last_dt: 0.0, view_lead: 0.0, net, ai_style: AiStyle::Classic, lost_reset: true, ai_water_pts: Vec::new(), ai_water_sent: None, ai_line_racing: false, ai_routes: Vec::new(), ai_solved: None, ai_road: None, ai_obstacles: Vec::new(), ai_flights: Vec::new(), ai_caps: None, ai_headroom, ai_easy, ai_row: row, pace_car: None, car_contacts: 0, touching: 0, light_rain: false };
         race.restart();
         Ok(race)
     }
@@ -680,6 +710,9 @@ impl Race {
             return;
         }
         self.world.wet = w.wet();
+        if self.world.wet {
+            self.ensure_water();
+        }
         self.ai_weather();
         self.restart();
     }
@@ -729,8 +762,63 @@ impl Race {
         self.light_rain = w == Weather::LightRain;
         if w.wet() != self.world.wet {
             self.world.wet = w.wet();
+            if self.world.wet && self.world.water.is_none() {
+                // the rain starts now: the road is dry until it does
+                self.ensure_water();
+                self.world.water_state = self.world.water.as_ref().map(|m| m.empty_state(self.water_ticks_now())).unwrap_or_default();
+            }
             self.ai_weather();
         }
+    }
+
+    /// Rain (#744): build the track's water map if the race has none yet (once per race: it is the same all race long).
+    fn ensure_water(&mut self) {
+        if self.world.water.is_none() {
+            self.world.water = Some(std::sync::Arc::new(crate::water::WaterMap::build(&self.world)));
+        }
+    }
+
+    /// Rain (#744): the water at the race's init: what `WATER_WARMUP` minutes of the race's rain left (none in a dry
+    /// race), for a race with a water map.
+    fn reset_water(&mut self) {
+        let rate = self.water_rate();
+        self.world.water_state = self.world.water.as_ref().map(|m| m.warm_state(rate)).unwrap_or_default();
+    }
+
+    /// The rain falling on the race now (m/s; `water::rain_rate`).
+    fn water_rate(&self) -> f32 {
+        crate::water::rain_rate(self.world.wet, self.light_rain)
+    }
+
+    /// The water steps due at the race clock (`since_init_s`).
+    fn water_ticks_now(&self) -> u32 {
+        (self.since_init_s() / crate::water::WATER_TICK.get().max(0.01)).floor() as u32
+    }
+
+    /// Rain (#744): step the water up to the race clock, `WATER_TICK` at a time (nothing in a race without a map).
+    fn step_water(&mut self) {
+        let (due, tick, rate) = (self.water_ticks_now(), crate::water::WATER_TICK.get().max(0.01), crate::water::rain_rate(self.world.wet, self.light_rain));
+        let w = &mut self.world;
+        let Some(map) = &w.water else { return };
+        while w.water_state.ticks < due {
+            map.step(&mut w.water_state, rate, tick);
+            w.water_state.ticks += 1;
+        }
+    }
+
+    /// Rain (#744): the track's water map and the race's water on it; `None` while the race was never wet.
+    pub fn water(&self) -> Option<(&crate::water::WaterMap, &crate::water::WaterState)> {
+        self.world.water.as_deref().map(|m| (m, &self.world.water_state))
+    }
+
+    /// Rain (#744): how deep the water stands on the road at `p` (m; `WaterMap::depth_at`); 0 without a map.
+    pub fn water_depth_at(&self, p: Vec3) -> f32 {
+        self.world.water.as_ref().map_or(0.0, |m| m.depth_at(&self.world.water_state, p))
+    }
+
+    /// Rain (#744): the water running over the road at `p` (`WaterMap::flow_at`); none without a map.
+    pub fn water_flow_at(&self, p: Vec3) -> (glam::Vec2, f32) {
+        self.world.water.as_ref().map_or((glam::Vec2::ZERO, 0.0), |m| m.flow_at(&self.world.water_state, p))
     }
 
     /// Rain (#736): whether a wet race grips as dry on the road under cover (`World::shelter_grip`; on from the load).
@@ -745,6 +833,14 @@ impl Race {
         if self.world.wet {
             self.ai_weather();
         }
+    }
+
+    /// Rain (#744 phase 3): whether the puddles drag the cars and make their tyres float (`World::water_drag`; on from
+    /// the load). A recording made before it turns it off (`Recording::load_race`), motorrace `--no-water` for a
+    /// comparison. Call it before the first step.
+    pub fn set_water_drag(&mut self, on: bool) {
+        self.world.water_drag = on;
+        self.ai_water_sent = None;
     }
 
     /// Rain (#640): every AI driver plans on the world's grip, wet or dry (`GameAi::set_weather`; a network car's AI
@@ -762,16 +858,58 @@ impl Race {
     fn ai_cover(&mut self) {
         let on = self.world.wet && self.world.shelter_grip && !self.world.shelter.is_empty();
         let (main, routes) = if on && !self.racers.is_empty() {
-            let spawn = self.grid_spawn(0).0;
-            let d2 = |k: usize| (self.ai_line.nodes[k].x - spawn.x).powi(2) + (self.ai_line.nodes[k].z - spawn.z).powi(2);
-            let start = (0..self.ai_line.nodes.len()).min_by(|&a, &b| d2(a).total_cmp(&d2(b))).unwrap_or(0);
-            let ground = self.ground_walk(&self.ai_line, start, spawn.y);
+            let ground = self.ai_main_ground();
             (self.open_along(&self.ai_line, &ground), self.ai_routes.iter().map(|r| self.open_along(&r.line, &r.ground)).collect::<Vec<_>>())
         } else {
             (Vec::new(), Vec::new())
         };
         for r in self.racers.iter_mut().filter(|r| r.net.is_none()) {
             r.ai.set_cover(&main, &routes);
+        }
+        // #744: the cover took the drivers' water with it (and the lines may be new)
+        (self.ai_water_pts, self.ai_water_sent) = (Vec::new(), None);
+    }
+
+    /// Rain (#736): the ground under the AI's main line, walked from the first grid slot, so a call in the middle of a
+    /// race reads the same road as one at the start.
+    fn ai_main_ground(&self) -> Vec<f32> {
+        if self.racers.is_empty() {
+            return Vec::new();
+        }
+        let spawn = self.grid_spawn(0).0;
+        let d2 = |k: usize| (self.ai_line.nodes[k].x - spawn.x).powi(2) + (self.ai_line.nodes[k].z - spawn.z).powi(2);
+        let start = (0..self.ai_line.nodes.len()).min_by(|&a, &b| d2(a).total_cmp(&d2(b))).unwrap_or(0);
+        self.ground_walk(&self.ai_line, start, spawn.y)
+    }
+
+    /// Rain (#744 phase 4): hand the AI drivers the water on their lines (`GameAi::set_water`) when the water has stepped
+    /// since they last had it, and nothing more while the puddles do not drag (`World::water_drag`), the race is dry or
+    /// the cars hover. A function of the water's state only, so a rewind hands the same.
+    fn ai_water(&mut self) {
+        let w = &self.world;
+        let on = w.wet && w.water_drag && !w.hover && w.water.is_some() && crate::ai::AI_WATER_FLOAT.get() > 0.0;
+        let key = on.then_some(w.water_state.ticks);
+        if self.ai_water_sent == Some(key) {
+            return;
+        }
+        self.ai_water_sent = Some(key);
+        if on && self.ai_water_pts.is_empty() {
+            let main = self.ai_main_ground();
+            let pts = std::iter::once(water_points(&self.ai_line, &main)).chain(self.ai_routes.iter().map(|r| water_points(&r.line, &r.ground))).collect();
+            self.ai_water_pts = pts;
+        }
+        // the float a tyre would have at full speed (the car's law, `Car::water_under`), the mean of the three points: the
+        // car's grip goes with the mean float of its wheels
+        let (map, state) = (self.world.water.as_deref(), &self.world.water_state);
+        let (lo, hi) = (crate::car::WATER_FLOAT_DEPTH_LO.get(), crate::car::WATER_FLOAT_DEPTH_HI.get());
+        let float = |d: f32| if d > 0.0 { crate::car::smoothstep(lo, hi, d) } else { 0.0 };
+        let lines: Vec<Vec<f32>> = match map.filter(|_| on) {
+            Some(map) => self.ai_water_pts.iter().map(|pts| pts.iter().map(|p| p.iter().map(|&q| float(map.depth_at(state, q))).sum::<f32>() / 3.0).collect()).collect(),
+            None => Vec::new(),
+        };
+        let (main, routes) = lines.split_first().map_or((&[][..], &[][..]), |(m, r)| (m.as_slice(), r));
+        for r in self.racers.iter_mut().filter(|r| r.net.is_none()) {
+            r.ai.set_water(main, routes);
         }
     }
 
@@ -1160,6 +1298,7 @@ impl Race {
         self.props.reset();
         (self.acc, self.ticks_last_frame, self.last_dt, self.view_lead) = (0.0, 0, 0.0, 0.0);
         self.prev.clear();
+        self.reset_water();
     }
 
     /// Where `restart` places slot `slot`'s body and its forward direction: the model origin at the grid slot's
@@ -1370,6 +1509,8 @@ impl Race {
         }
         let net_to = self.net_clock_ms();
         let now = self.clock_ms as u32;
+        self.step_water();
+        self.ai_water();
         // CHEAT ramlosa / h2o (0x45c2d6, #317): once the clock runs, the sim steps half the frame while the clock keeps
         // real time. `dt` stays the clock's (the countdown, the clock, the wrong-way time in `progress.update`); `sim_dt`
         // drives the world: props, physics substeps, the AI, the car's frame end and the respawn timers [I: the
@@ -2291,6 +2432,24 @@ pub fn made_up_times(rows: &[ResultRow], now: u32, seed: u32) -> Vec<Option<u32>
         .collect()
 }
 
+
+/// Rain (#744 phase 4): where the AI reads the water at each node of `line` (`Race::ai_water`): on the node and
+/// `AI_WATER_BAND` either side across the line, at the `ground` height under it; empty where the two do not match.
+fn water_points(line: &aidat::RacingLine, ground: &[f32]) -> Vec<[Vec3; 3]> {
+    let n = line.nodes.len();
+    if ground.len() != n || n < 2 {
+        return Vec::new();
+    }
+    let band = crate::ai::AI_WATER_BAND.get().max(0.0);
+    (0..n)
+        .map(|k| {
+            let (a, b) = (&line.nodes[(k + n - 1) % n], &line.nodes[(k + 1) % n]);
+            let along = glam::Vec2::new(b.x - a.x, b.z - a.z).normalize_or_zero();
+            let q = &line.nodes[k];
+            [0.0, -band, band].map(|side| Vec3::new(q.x - along.y * side, ground[k], q.z + along.x * side))
+        })
+        .collect()
+}
 #[cfg(test)]
 mod rewind_tests {
     use super::*;
@@ -2319,6 +2478,55 @@ mod rewind_tests {
         assert_eq!(Weather::parse("light"), Some(Weather::LightRain));
         assert_eq!((Weather::parse("Heavy"), Weather::parse("wet")), (Some(Weather::Rain), Some(Weather::Rain)));
         assert_eq!((Weather::LightRain.name(), Weather::LightRain.label(), Weather::Rain.label()), ("light", "Light rain", "Heavy rain"));
+    }
+
+    /// #744: a dry race never builds the water map; a wet one starts with the warm-up's water, steps it with the race
+    /// clock (the countdown included), keeps it in its snapshot, and dries it once the rain stops (needs the install).
+    #[test]
+    fn the_water_follows_the_race_clock() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../installed_game");
+        if !root.exists() {
+            return;
+        }
+        let dt = 1.0 / 60.0;
+        let mut race = Race::load(&root, 2, &[1, 2], None, Some(3)).unwrap();
+        race.set_weather(Weather::Dry);
+        for _ in 0..120 {
+            race.step(dt, Input::default());
+        }
+        assert!(race.water().is_none() && race.world.water.is_none());
+        assert_eq!(race.water_depth_at(Vec3::ZERO), 0.0);
+
+        race.set_weather(Weather::Rain);
+        let (map, w) = race.water().unwrap();
+        assert!(map.stats.basins > 0 && w.stored() > 0.0 && w.ticks == 0);
+        let warm = w.stored();
+        for _ in 0..600 {
+            race.step(dt, Input::default());
+        }
+        assert_eq!(race.water().unwrap().1.ticks, race.water_ticks_now());
+        assert!(race.water().unwrap().1.ticks >= 39);
+        let snap = race.snapshot();
+        let run = |race: &mut Race| {
+            for _ in 0..300 {
+                race.step(dt, Input::default());
+            }
+            race.water().unwrap().1.clone()
+        };
+        let first = run(&mut race);
+        race.restore(&snap);
+        assert_eq!(first, run(&mut race));
+        assert!(first.stored() >= warm);
+
+        race.switch_weather(Weather::Dry);
+        for _ in 0..600 {
+            race.step(dt, Input::default());
+        }
+        let w = race.water().unwrap().1;
+        assert!(w.stored() < first.stored() && w.dried > 0.0 && w.rate() == 0.0);
+        // a restart of the (now dry) race: an empty road
+        race.restart();
+        assert_eq!(race.water().unwrap().1.stored(), 0.0);
     }
 
     /// #736: the drivers of a wet race know the cover over their line; a dry race, a recording of before the shelter map
@@ -2433,6 +2641,38 @@ mod rewind_tests {
         assert_eq!(first, run(&mut race));
         // the layer was live: the cars saw each other
         assert!(race.racers.iter().any(|r| r.ai.racecraft().dwell > 0.0));
+    }
+
+    /// #744 phase 4: in heavy rain the drivers plan on the water on their lines, and a rewind hands them the same water,
+    /// so the race plays on identically (needs the install).
+    #[test]
+    fn a_wet_race_with_water_replays_identically() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../installed_game");
+        if !root.exists() {
+            return;
+        }
+        let mut race = Race::load(&root, 7, &[1, 2, 3], None, Some(3)).unwrap();
+        race.set_weather(Weather::Rain);
+        race.set_ai_style(AiStyle::Rivals);
+        let dt = 1.0 / 60.0;
+        for _ in 0..1320 {
+            race.step(dt, Input::default());
+        }
+        assert!(race.racers.iter().all(|r| r.ai.water_nodes() > 0), "the drivers know the water");
+        let snap = race.snapshot();
+        let run = |race: &mut Race| {
+            for _ in 0..300 {
+                race.step(dt, Input::default());
+            }
+            race.racers.iter().map(|r| (r.car.pos, r.car.vel, r.progress.lap, r.ai.racecraft().clone())).collect::<Vec<_>>()
+        };
+        let first = run(&mut race);
+        race.restore(&snap);
+        assert_eq!(first, run(&mut race));
+        // without the drag, the drivers plan on no water
+        race.set_water_drag(false);
+        race.step(dt, Input::default());
+        assert!(race.racers.iter().all(|r| r.ai.water_nodes() == 0));
     }
 
     /// #577 phase 6: RuhrStadt's alternative routes load as lines of their own, the drivers take them, and a rewind with

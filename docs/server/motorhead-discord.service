@@ -1,0 +1,75 @@
+# motorhead-discord.service: runs motorhead-discord, the Discord poster of the weekly challenge, as a system service
+# (Linux, systemd), on the machine of the server whose FeedFile it reads.
+#
+# Install (the guide, docs/server.md "Discord feed", has the whole list):
+#   program   /opt/motorhead-discord/motorhead-discord
+#   art pack  /opt/motorhead-discord/art             (motorhead GAME --card-art DIR, made on a PC with the game)
+#   settings  /etc/motorhead-discord/motorhead-discord.cfg  (holds the webhook: chmod 640, chown root:motorhead)
+#   this file /etc/systemd/system/motorhead-discord.service
+# then: systemctl daemon-reload && systemctl enable --now motorhead-discord
+#
+# The user: the poster has to read the server's FeedFile, and the server writes it for its own user only (umask 077).
+# Both services therefore run as one fixed system user, "motorhead", made once with
+#   useradd --system --no-create-home --shell /usr/sbin/nologin motorhead
+# and motorhead-server.service needs "User=motorhead" and "Group=motorhead" in place of "DynamicUser=yes" (a user that
+# only exists while one service runs cannot share a file with another). The guide shows that change.
+#
+# What it posts, how far it has read the feed, is kept in /var/lib/motorhead-discord, the one folder it may write to
+# (StateFile in the settings). The journal has its log: journalctl -u motorhead-discord.
+
+[Unit]
+Description=Motorhead Discord poster (weekly challenge)
+After=network-online.target motorhead-server.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/opt/motorhead-discord/motorhead-discord --config /etc/motorhead-discord/motorhead-discord.cfg
+
+# A crash or a lost network starts it again (it waits and retries on its own while Discord is away or busy). It ends
+# with exit status 1 when a restart would not help: a mistake in the settings, or a webhook Discord says is wrong or
+# deleted (401, 403, 404). Then it stays stopped with the line it could not post still in the feed: fix the settings or
+# make a new webhook, then systemctl start motorhead-discord.
+Restart=on-failure
+RestartSec=30
+RestartPreventExitStatus=1
+
+# The fixed user it shares with the server (see the top of this file), and its own folder to write in.
+User=motorhead
+Group=motorhead
+StateDirectory=motorhead-discord
+WorkingDirectory=/var/lib/motorhead-discord
+
+# It reads the feed, the art pack and its settings, writes its state, and sends HTTPS to Discord: nothing else.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProcSubset=pid
+# AF_UNIX for the name lookup of discord.com (systemd-resolved, nscd)
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+UMask=0077
+
+# A card takes about 0.1 s of one core and a few MB; it stays far below these.
+MemoryMax=256M
+TasksMax=16
+
+[Install]
+WantedBy=multi-user.target

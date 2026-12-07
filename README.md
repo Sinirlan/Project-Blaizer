@@ -75,6 +75,8 @@ for example `v0.9.1-alpha`):
 | `motorhead-<tag>-windows-x86_64.zip` | `motorhead.exe` (the game) for Windows 11 | Windows players |
 | `motorinstall-<tag>-linux-x86_64.tar.gz`, `motorinstall-<tag>-windows-x86_64.exe` | `motorinstall`, the installer: builds the game folder from your CD image | Anyone without an installed game |
 | `motorview-<tag>-linux-x86_64.tar.gz`, `motorview-<tag>-windows-x86_64.exe` | `motorview`, the developer viewer: free camera, tuning pages, headless screenshots (point it at your game folder) | Tinkerers; not needed to play |
+| `motorworld-<tag>-linux-x86_64.tar.gz`, `motorworld-<tag>-windows-x86_64.exe` | `motorworld`, the World Editor: places scenery round a track for the game's Remaster mode ([how](#world-editor)) | Modders and anyone who wants to dress a track; not needed to play |
+| `motorhead-server-<tag>-linux-x86_64.tar.gz`, `motorhead-server-<tag>-windows-x86_64.zip`, `motorhead-server-<tag>-freebsd-x86_64.tar.gz` | `motorhead-server`, the multiplayer server, with its [hosting guide](docs/server.md) and settings file | People who host a server; not needed to play |
 | `motorhead-remaster-<tag>.zip` (+ `.sha256`) | The optional **Remaster pack**, about 180 MB | Anyone who wants the full Remaster look |
 | `SHA256SUMS` | Checksums of the program files | Optional check |
 
@@ -176,6 +178,32 @@ Motorhead/                    <- the game folder: the one that holds motor.exe
 If `remaster/` ended up one level deeper (`Motorhead/motorhead-remaster-<tag>/remaster/`), move it up
 so that it sits directly beside `Game/` and `motor.exe`.
 
+## World Editor
+
+`motorworld` is a small editor for the Remaster scenery that the game draws around each track: grass, hills,
+cliffs, trees, ponds, buildings, street lamps, glass and cover. It opens straight on a track in the Remaster
+look, with a Blender-style window: a menu bar, a toolbar on the left, the **Outliner** (everything you placed,
+by kind) over **Properties** (the settings of what you selected) on the right, and a status bar that always
+says what the mouse and keys do next. It reads and writes the game's own files, so it needs your game folder.
+
+```sh
+./motorworld ~/games/motorhead --track 2           # Linux
+.\motorworld.exe D:\Games\Motorhead --track 2      # Windows
+```
+
+Like the game, it uses the folder it sits in (or the working folder) when you give none. The **Track** dropdown
+in the menu bar changes track; **F1** lists every key.
+
+**For modders: where the work goes.** Each track has one file, `remaster/fill/trackNN.fill` inside the game
+folder (`track02.fill` is NolbyHills). The game reads it every time a track loads in Remaster mode, so a file saved
+in the editor shows in the next race with no other step. The Remaster pack ships fill files for its tracks; a file you
+save replaces the pack's, so keep a copy of it if you want to go back.
+
+A `.fill` file is plain text with the pieces' parameters (kind, position, size, texture names) and **no game data
+and no meshes**: the game builds the geometry from the file and the track at load time. That makes it safe to
+share: send the file, and the other player drops it into the same folder. It only works with the same track data,
+and Classic mode ignores it.
+
 ## Classic and Remaster
 
 **Classic** follows the original's pipeline: the same textures, lighting, fog and cameras as the
@@ -238,7 +266,7 @@ cargo run --release --bin motorhead -- ~/games/motorhead
 cargo test --release --workspace
 ```
 
-The programs are in `target/release/` (`motorhead`, `motorinstall`, `motorview`). The version lives
+The programs are in `target/release/` (`motorhead`, `motorinstall`, `motorview`, `motorworld`). The version lives
 in one place, `version` in the root `Cargo.toml`.
 
 **Windows `.exe` from Linux** (needs a MinGW linker, for example `sudo pacman -S mingw-w64-gcc`):
@@ -254,6 +282,7 @@ cargo build --release --target x86_64-pc-windows-gnu
 
 ```sh
 cargo run --release -p motorview --bin motorview -- ~/games/motorhead --track 1 --car 1   # developer viewer
+cargo run --release -p motorview --bin motorworld -- ~/games/motorhead --track 2           # World Editor
 cargo run --release -p motor-sim --bin motorrace -- ~/games/motorhead --track 1            # headless AI race
 ```
 
@@ -264,14 +293,14 @@ A headless screenshot of any game screen: `motorhead ~/games/motorhead --shot SC
 - `motor-data`: loaders for the original file formats
 - `motor-sim`: car physics, race rules and the AI
 - `motor-audio`: the sound mixer
-- `motorview`: the renderer and the game (`motorhead`), and a developer viewer (`motorview`)
+- `motorview`: the renderer and the game (`motorhead`), a developer viewer (`motorview`) and the World Editor (`motorworld`)
 - `motorinstall`: installs the game from your disc image
 
 ## About this repository
 
 This repository is generated from the author's development repository, one commit per release. Each
-release is tagged `vX.Y.Z`; pushing the tag builds the Linux and Windows packages and attaches them
-to the Release.
+release is tagged `vX.Y.Z`; pushing the tag builds the Linux and Windows packages and the FreeBSD
+server, and attaches them to the Release.
 
 ## Credits
 

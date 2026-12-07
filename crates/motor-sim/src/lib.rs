@@ -32,6 +32,7 @@ pub mod solids;
 pub mod standin;
 pub mod startcam;
 pub mod tvcam;
+pub mod water;
 pub mod world;
 
 pub use car::{Car, CarParams, Input, Pedals, SteerKeys, WorldHit};

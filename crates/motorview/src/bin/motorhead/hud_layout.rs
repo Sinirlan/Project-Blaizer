@@ -38,8 +38,20 @@ pub const INFO_CUSTOM: usize = 3;
 /// A box on the canvas: x, y, width, height (canvas px; the canvas is `canvas_w` x 480).
 pub type Rect = [f32; 4];
 
-/// The pieces of the Race line HUD the player can place (#542). The first nine move, scale and hide; the last two
-/// follow cars in the world, so they only scale and hide.
+/// The FPS counter's look in Remaster (#545; Classic always draws the original's text): the original's text as a piece
+/// of the layout, or the Modern Glass card (mockup `perf-overhaul/B-scope.html`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PerfStyle {
+    Original,
+    Modern,
+}
+
+pub const PERF_STYLES: [&str; 2] = ["Original", "Modern"];
+/// The settings.cfg `PerfScope` values (off / on) and the row's choices.
+pub const PERF_SCOPES: [&str; 2] = ["Off", "FrameTime"];
+
+/// The pieces of the Race line HUD the player can place (#542). They move, scale and hide, but two follow cars in the
+/// world, so they only scale and hide; the FPS counter (#545) shows with its key instead of a switch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HudElem {
     /// speed, gear, rev swoosh (top left)
@@ -63,11 +75,13 @@ pub enum HudElem {
     Proximity,
     /// the rivals' name plates
     Plates,
+    /// the FPS counter (#545)
+    Perf,
 }
 
 impl HudElem {
     /// How many pieces there are.
-    pub const COUNT: usize = 11;
+    pub const COUNT: usize = 12;
 
     pub const ALL: [HudElem; HudElem::COUNT] = [
         HudElem::Cluster,
@@ -81,11 +95,12 @@ impl HudElem {
         HudElem::Chat,
         HudElem::Proximity,
         HudElem::Plates,
+        HudElem::Perf,
     ];
 
     /// The name in settings.cfg `HudPlace` lines.
     pub fn key(self) -> &'static str {
-        ["cluster", "stack", "map", "splits", "countdown", "messages", "wrongway", "tags", "chat", "proximity", "plates"][self as usize]
+        ["cluster", "stack", "map", "splits", "countdown", "messages", "wrongway", "tags", "chat", "proximity", "plates", "perf"][self as usize]
     }
 
     pub fn from_key(s: &str) -> Option<HudElem> {
@@ -94,7 +109,7 @@ impl HudElem {
 
     /// The name the layout editor shows.
     pub fn name(self) -> &'static str {
-        ["SPEEDOMETER", "CLOCKS & PLACE", "MAP", "SPLITS", "COUNTDOWN", "MESSAGES", "WRONG WAY", "MODE TAGS", "CHAT", "PROXIMITY ARROWS", "NAME PLATES"][self as usize]
+        ["SPEEDOMETER", "CLOCKS & PLACE", "MAP", "SPLITS", "COUNTDOWN", "MESSAGES", "WRONG WAY", "MODE TAGS", "CHAT", "PROXIMITY ARROWS", "NAME PLATES", "FPS COUNTER"][self as usize]
     }
 
     /// False for the pieces that follow cars in the world: only their scale counts.
@@ -230,7 +245,7 @@ impl HudLayout {
         use Anchor::*;
         HudLayout {
             custom: false,
-            elems: [e(TopLeft, 12, 8), e(TopRight, -12, 8), e(BottomRight, -10, -10), e(BottomLeft, 12, -10), e(Centre, 0, -91), e(Top, 0, 32), e(Centre, 0, -39), e(Top, 0, 9), e(TopLeft, 19, 157), e(Centre, 0, 0), e(Centre, 0, 0)],
+            elems: [e(TopLeft, 12, 8), e(TopRight, -12, 8), e(BottomRight, -10, -10), e(BottomLeft, 12, -10), e(Centre, 0, -91), e(Top, 0, 32), e(Centre, 0, -39), e(Top, 0, 9), e(TopLeft, 19, 157), e(Centre, 0, 0), e(Centre, 0, 0), e(TopLeft, 24, 175)],
         }
     }
 
@@ -324,11 +339,17 @@ pub struct HudSettings {
     pub layout: HudLayout,
     /// #703: the HUD over the whole window or its centre 16:9
     pub width: HudWidth,
+    /// REMASTER (#545): the FPS counter's style, and the Modern card's steering and pedal gauge, frame-time graph and
+    /// background (off: the readings straight over the race)
+    pub perf_style: PerfStyle,
+    pub perf_controls: bool,
+    pub perf_scope: bool,
+    pub perf_back: bool,
 }
 
 impl Default for HudSettings {
     fn default() -> Self {
-        HudSettings { cluster: true, clocks: [true; 3], lap: true, pos: true, map: true, proximity: true, scale: 100, margin: 0, map_mode: MapMode::Circuit, map_rotate: false, map_numbers: true, plate_frame: true, lap_delay: LAP_DELAY_DEFAULT, live_gaps: false, sector_delay: LAP_DELAY_DEFAULT, countdown: true, messages: true, wrong_way: true, mode_tags: true, chat: true, splits: true, plates: true, snap: true, layout: HudLayout::stock(), width: HudWidth::Full }
+        HudSettings { cluster: true, clocks: [true; 3], lap: true, pos: true, map: true, proximity: true, scale: 100, margin: 0, map_mode: MapMode::Circuit, map_rotate: false, map_numbers: true, plate_frame: true, lap_delay: LAP_DELAY_DEFAULT, live_gaps: false, sector_delay: LAP_DELAY_DEFAULT, countdown: true, messages: true, wrong_way: true, mode_tags: true, chat: true, splits: true, plates: true, snap: true, layout: HudLayout::stock(), width: HudWidth::Full, perf_style: PerfStyle::Modern, perf_controls: true, perf_scope: true, perf_back: true }
     }
 }
 
@@ -391,7 +412,7 @@ impl HudSettings {
     pub fn extra_text(&self) -> String {
         let b = |x: bool| x as u8;
         format!(
-            "HudCountdown {}\nHudMessages {}\nHudWrongWay {}\nHudModeTags {}\nHudChat {}\nHudSplits {}\nHudPlates {}\nHudSnap {}\nHudWidth {}\n{}",
+            "HudCountdown {}\nHudMessages {}\nHudWrongWay {}\nHudModeTags {}\nHudChat {}\nHudSplits {}\nHudPlates {}\nHudSnap {}\nHudWidth {}\nPerfStyle {}\nPerfControls {}\nPerfScope {}\nPerfBackground {}\n{}",
             b(self.countdown),
             b(self.messages),
             b(self.wrong_way),
@@ -401,6 +422,10 @@ impl HudSettings {
             b(self.plates),
             b(self.snap),
             HUD_WIDTHS[self.width as usize],
+            PERF_STYLES[self.perf_style as usize],
+            b(self.perf_controls),
+            PERF_SCOPES[self.perf_scope as usize],
+            b(self.perf_back),
             self.layout.lines()
         )
     }

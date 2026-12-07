@@ -156,3 +156,146 @@ pub fn apply(ctx: &Context) {
         s.spacing.slider_width = 90.0;
     });
 }
+
+/// motorworld's flat Blender-style look (#793 phase 3b, `reference_materials/world-blender/motorworld-blender.html`): the
+/// mockup's palette, after Blender's default dark theme. Set on motorworld's egui context by `apply_flat`; the widgets
+/// switch with `glass_ui::set_flat` (painters in `flat_ui.rs`). motorview and the other tools keep the Glass tokens above.
+pub mod flat {
+    use egui::Color32;
+    /// top bar, status bar, tool column and the Properties tab column (`--c-top`)
+    pub const TOP: Color32 = Color32::from_rgb(0x18, 0x18, 0x18);
+    /// editor headers and the Properties ground (`--c-header`, `--c-panel`)
+    pub const PANEL: Color32 = Color32::from_rgb(0x30, 0x30, 0x30);
+    /// the Outliner list and its zebra row (`--c-list`, `--c-list-alt`)
+    pub const LIST: Color32 = Color32::from_rgb(0x1d, 0x1d, 0x1d);
+    pub const LIST_ALT: Color32 = Color32::from_rgb(0x22, 0x22, 0x22);
+    /// a panel header (`--c-subhead`)
+    pub const SUBHEAD: Color32 = Color32::from_rgb(0x3d, 0x3d, 0x3d);
+    /// number and text fields, dropdowns, segments, and hovered (`--c-field`, `--c-field-hi`)
+    pub const FIELD: Color32 = Color32::from_rgb(0x54, 0x54, 0x54);
+    pub const FIELD_HI: Color32 = Color32::from_rgb(0x64, 0x64, 0x64);
+    /// the selected Outliner row and the active one (`--c-sel`, `.orow.active`)
+    pub const SEL: Color32 = Color32::from_rgb(0x33, 0x4d, 0x80);
+    pub const SEL_ACTIVE: Color32 = Color32::from_rgb(0x3f, 0x5f, 0x9f);
+    /// the active tool, a ticked box, the chosen segment, a number field's fill (`--c-active`)
+    pub const ACTIVE: Color32 = Color32::from_rgb(0x47, 0x72, 0xb3);
+    /// the selected piece (`--c-orange`)
+    pub const ORANGE: Color32 = Color32::from_rgb(0xff, 0x8c, 0x19);
+    /// text, labels, dim text (`--c-text`, `.f > .l`, `--c-dim`)
+    pub const TEXT: Color32 = Color32::from_rgb(0xe6, 0xe6, 0xe6);
+    pub const LABEL: Color32 = Color32::from_rgb(0xcf, 0xcf, 0xcf);
+    pub const DIM: Color32 = Color32::from_rgb(0xa8, 0xa8, 0xa8);
+    /// a value or label that differs from its default (the mockup: "a brighter value text" for Glass's orange dot)
+    pub const BRIGHT: Color32 = Color32::WHITE;
+    /// the gap lines between areas (`--c-edge`)
+    pub const EDGE: Color32 = Color32::from_rgb(0x0b, 0x0b, 0x0b);
+    /// hairlines: the tool column's and a segment's (`.tsep`, `.seg span`), the header's (`.vsep`)
+    pub const HAIR: Color32 = Color32::from_rgb(0x3a, 0x3a, 0x3a);
+    pub const HAIR_HI: Color32 = Color32::from_rgb(0x48, 0x48, 0x48);
+    /// a property tab that is not open (`.ptab`)
+    pub const TAB: Color32 = Color32::from_rgb(0xa9, 0xa9, 0xa9);
+    /// the MOTORWORLD brand (`.brand`)
+    pub const BRAND: Color32 = Color32::from_rgb(0xe8, 0x7d, 0x0d);
+    /// corner radius of fields, buttons and headers
+    pub const R: u8 = 4;
+}
+
+/// Inter Regular / SemiBold at their own size (motorworld's flat widgets, `apply_flat`).
+pub const INTER_FAMILY: &str = "inter";
+pub const INTER_SEMI_FAMILY: &str = "inter-semi";
+
+/// An Inter Regular font id (flat look only: the family exists after `apply_flat`).
+pub fn inter(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(INTER_FAMILY.into()))
+}
+
+/// An Inter SemiBold font id (flat look only).
+pub fn inter_semi(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(INTER_SEMI_FAMILY.into()))
+}
+
+/// The scale of Inter under the Glass families' names (`apply_flat`): Rajdhani runs small for its size, so a Glass
+/// call such as `glass_font(15)` lands near 12.5 pt Inter.
+const REMAP_SCALE: f32 = 0.84;
+
+/// motorworld's flat Blender-style look (#793): call after `apply` on motorworld's own context. Inter (OFL) leads every
+/// family (the Glass names at `REMAP_SCALE`, so text without a flat branch follows), JetBrains Mono stays monospace,
+/// Lucide stays the icon fallback; the visuals make egui's own widgets flat grey with 4 pt corners.
+pub fn apply_flat(ctx: &Context) {
+    let mut fonts = FontDefinitions::default();
+    let defaults = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+    /// Inter Regular and SemiBold 4.1 (OFL 1.1, assets/fonts/LICENSES.md; its private-use glyphs taken out, so Lucide keeps them)
+    const REGULAR: &[u8] = include_bytes!("../../../assets/fonts/Inter-Regular.ttf");
+    const SEMI: &[u8] = include_bytes!("../../../assets/fonts/Inter-SemiBold.ttf");
+    let scaled = |name: &str, bytes: &'static [u8]| (name.to_string(), Arc::new(FontData::from_static(bytes).tweak(egui::FontTweak { scale: REMAP_SCALE, ..Default::default() })));
+    fonts.font_data.extend([
+        font("inter", REGULAR),
+        font("inter-semi", SEMI),
+        scaled("inter-remap", REGULAR),
+        scaled("inter-semi-remap", SEMI),
+        font("jetbrains", include_bytes!("../../../assets/fonts/JetBrainsMono-Regular.ttf")),
+        font("lucide", include_bytes!("../../../assets/fonts/lucide/lucide.ttf")),
+    ]);
+    let family = |lead: &str| std::iter::once(lead.to_string()).chain(defaults.iter().cloned()).chain(std::iter::once("lucide".to_string())).collect::<Vec<_>>();
+    fonts.families.insert(FontFamily::Proportional, family("inter-remap"));
+    fonts.families.insert(FontFamily::Name(GLASS_FAMILY.into()), family("inter-semi-remap"));
+    fonts.families.insert(FontFamily::Name(BRAND_FAMILY.into()), family("inter-semi-remap"));
+    fonts.families.insert(FontFamily::Name(INTER_FAMILY.into()), family("inter"));
+    fonts.families.insert(FontFamily::Name(INTER_SEMI_FAMILY.into()), family("inter-semi"));
+    fonts.families.entry(FontFamily::Monospace).or_default().insert(0, "jetbrains".into());
+    fonts.families.entry(FontFamily::Monospace).or_default().push("lucide".into());
+    ctx.set_fonts(fonts);
+
+    ctx.global_style_mut(|s| {
+        use FontFamily::Monospace;
+        s.text_styles = [
+            (TextStyle::Small, inter(11.0)),
+            (TextStyle::Body, inter(12.0)),
+            (TextStyle::Button, inter(12.0)),
+            (TextStyle::Heading, inter_semi(14.0)),
+            (TextStyle::Monospace, FontId::new(11.5, Monospace)),
+        ]
+        .into();
+        let v = &mut s.visuals;
+        *v = egui::Visuals::dark();
+        v.override_text_color = None;
+        v.weak_text_color = Some(flat::DIM);
+        v.panel_fill = flat::PANEL;
+        v.window_fill = flat::PANEL;
+        v.window_stroke = Stroke::new(1.0, flat::EDGE);
+        v.window_shadow = Shadow::NONE;
+        v.popup_shadow = Shadow { offset: [0, 2], blur: 6, spread: 0, color: Color32::from_black_alpha(90) };
+        v.extreme_bg_color = flat::FIELD;
+        v.text_edit_bg_color = Some(flat::FIELD);
+        v.code_bg_color = flat::FIELD;
+        v.faint_bg_color = flat::LIST_ALT;
+        v.selection.bg_fill = flat::ACTIVE;
+        v.selection.stroke = Stroke::new(1.0, Color32::WHITE);
+        v.hyperlink_color = Color32::from_rgb(0x8a, 0xb4, 0xf8);
+        v.slider_trailing_fill = true;
+        v.window_corner_radius = CornerRadius::same(flat::R);
+        v.menu_corner_radius = CornerRadius::same(flat::R);
+        let r = CornerRadius::same(flat::R);
+        let w = &mut v.widgets;
+        // (state, button fill, field fill, rim, ink)
+        for (st, wash, fill, rim, ink) in [
+            (&mut w.noninteractive, Color32::TRANSPARENT, flat::FIELD, Stroke::new(1.0, flat::HAIR), flat::TEXT),
+            (&mut w.inactive, flat::FIELD, flat::FIELD, Stroke::NONE, flat::TEXT),
+            (&mut w.hovered, flat::FIELD_HI, flat::FIELD_HI, Stroke::NONE, Color32::WHITE),
+            (&mut w.active, flat::ACTIVE, flat::ACTIVE, Stroke::NONE, Color32::WHITE),
+            (&mut w.open, flat::FIELD_HI, flat::FIELD_HI, Stroke::NONE, Color32::WHITE),
+        ] {
+            st.corner_radius = r;
+            st.weak_bg_fill = wash;
+            st.bg_fill = fill;
+            st.bg_stroke = rim;
+            st.fg_stroke = Stroke::new(1.0, ink);
+            st.expansion = 0.0;
+        }
+        s.spacing.item_spacing = Vec2::new(4.0, 3.0);
+        s.spacing.button_padding = Vec2::new(7.0, 2.0);
+        s.spacing.interact_size.y = 20.0;
+        s.spacing.slider_width = 90.0;
+        s.spacing.menu_margin = egui::Margin::same(4);
+    });
+}

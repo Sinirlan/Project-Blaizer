@@ -1277,6 +1277,18 @@ pub fn preview_cam(cam: Camera, rect: [f32; 4], win: (f32, f32)) -> Camera {
     Camera { zoom: cam.zoom * rect[2] / w, shift: glam::Vec2::new(2.0 * cx / w - 1.0, 1.0 - 2.0 * cy / h), ..cam }
 }
 
+/// The camera that shows `cam`'s view framed in `rect` (window pixels) of a `win` window as a window of the rect's own size
+/// would show it (motorworld's 3D view between docked panels, #793 phase 3a, design choice): `preview_cam`'s zoom and lens
+/// shift, and the zoom corrected for the rect's own aspect so its field follows Vert+ as the window's does
+/// (`render::field_aspect`).
+pub fn rect_cam(cam: Camera, rect: [f32; 4], win: (f32, f32)) -> Camera {
+    let (w, h) = (win.0.max(1.0), win.1.max(1.0));
+    let (aw, ar) = (w / h, rect[2].max(1.0) / rect[3].max(1.0));
+    let span = |a: f32| a / crate::render::field_aspect(!cam.lens_across, a);
+    let c = preview_cam(cam, rect, win);
+    Camera { zoom: c.zoom * span(aw) / span(ar), ..c }
+}
+
 /// APPROX [design choice]: auto zoom keeps a car at about the same size on screen, zoom 1.0 at `r` metres.
 pub fn auto_zoom(dist: f32, r: f32) -> f32 {
     (dist / r).clamp(1.0, ZOOM_MAX)
@@ -2534,6 +2546,24 @@ mod tests {
         // the mouse ray inverts the projection
         let (px, py, _) = crate::debug::project_any(&cam, size, 90.0, cam.pos + c * 20.0).unwrap();
         assert!((px - rect[0]).abs() < 1e-2 && (py - rect[1]).abs() < 1e-2);
+    }
+
+    #[test]
+    fn rect_cam_frames_the_view_as_a_window_of_its_size() {
+        // motorworld's view between panels (#793): a 1280x720 window, the view 922x642 at (37, 52)
+        let (win, size) = ((1280.0, 720.0), (1280, 720));
+        let rect = [37.0, 52.0, 922.0, 642.0];
+        let own = Camera::new(Vec3::new(1.0, 2.0, 3.0), 0.4, -0.1);
+        let cam = rect_cam(own, rect, win);
+        // the rect's centre looks straight ahead
+        let c = crate::debug::cursor_ray(&cam, size, 75.0, (rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5));
+        assert!((c - own.forward()).length() < 1e-4, "{c} {}", own.forward());
+        // each rect pixel's ray is the ray of a rect-sized window at the same pixel
+        for (fx, fy) in [(0.0, 0.0), (1.0, 0.0), (0.25, 0.8), (1.0, 1.0)] {
+            let r = crate::debug::cursor_ray(&cam, size, 75.0, (rect[0] + fx * rect[2], rect[1] + fy * rect[3]));
+            let w = crate::debug::cursor_ray(&own, (922, 642), 75.0, (fx * 922.0, fy * 642.0));
+            assert!((r - w).length() < 1e-3, "{fx} {fy}: {r} {w}");
+        }
     }
 
     #[test]

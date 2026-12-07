@@ -107,7 +107,7 @@ pub fn source() -> CarSource {
 pub enum Mat {
     /// CarColour1..3 (0..2) with that zone's finish
     Paint(usize),
-    /// reflects like the MYO glass (`Vertex::env` 1)
+    /// reflects like the MYO glass (gloss), tagged `scene::CAR_GLASS_ENV` for the rain's beads (#770)
     Glass,
     /// polished metal (`procgen::METAL_ENV`)
     Chrome,
@@ -457,7 +457,7 @@ fn emit(tris: &[MTri], fit: &Fit, centre: Vec3, paint: &Paint, scale: [f32; 3], 
             let own = [v.color[0] * scale[0], v.color[1] * scale[1], v.color[2] * scale[2], 1.0];
             let (color, env) = match t.mat {
                 Mat::Paint(k) => (paint.colours[k], paint.env[k]),
-                Mat::Glass => (own, 1.0),
+                Mat::Glass => (own, crate::scene::CAR_GLASS_ENV),
                 Mat::Chrome => (own, super::METAL_ENV),
                 Mat::Lamp(_) => (own, super::LAMP_ENV),
                 Mat::Caliper => (own, super::CALIPER_ENV),
@@ -808,7 +808,7 @@ mod tests {
         let face = |k: usize| v[k * 6];
         assert_eq!((face(0).color, face(0).env), ([0.0, 1.0, 0.0, 1.0], crate::scene::METALLIC_ENV));
         assert_eq!((face(1).color, face(1).env), ([1.0, 0.0, 0.0, 1.0], 1.0));
-        assert_eq!(face(2).env, 1.0);
+        assert_eq!(face(2).env, crate::scene::CAR_GLASS_ENV);
         assert_eq!(face(3).env, super::super::METAL_ENV);
         assert_eq!(face(4).env, 0.0);
         assert_eq!(face(5).env, crate::scene::PEARL_ENV);

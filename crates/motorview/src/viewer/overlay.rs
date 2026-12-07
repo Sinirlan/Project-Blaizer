@@ -5,13 +5,14 @@
 
 use egui::{Align2, Color32, FontId, Id, LayerId, Order, Pos2, Rect, Vec2};
 use glam::Vec3;
-use motorview::debug;
-use motorview::render::Camera;
-use motorview::glass_ui;
-use motorview::theme;
-use motorview::tune_changes::{Change, Key};
-use motorview::wire::Span;
-use motorview::ui::{Assets, Batch, Canvas, UiVertex, WHITE};
+use crate::debug;
+use super::Profile;
+use crate::render::Camera;
+use crate::glass_ui;
+use crate::theme;
+use crate::tune_changes::{Change, Key};
+use crate::wire::Span;
+use crate::ui::{Assets, Batch, Canvas, UiVertex, WHITE};
 
 /// Texture preview size in overlay pixels (at 720 lines).
 pub const PREVIEW: f32 = 192.0;
@@ -229,7 +230,7 @@ pub fn preview_frame(ctx: &egui::Context, slots: &FrameSlots, size: (u32, u32), 
         r(Pos2::new(0.0, y0), Pos2::new(x0, y1), dim),
         r(Pos2::new(x1, y0), Pos2::new(w, y1), dim),
     ];
-    let bar = letterbox.map_or(0, |a| motorview::cine::letterbox_bar(rect[2].round() as u32, rect[3].round() as u32, a)) as f32 / ppp;
+    let bar = letterbox.map_or(0, |a| crate::cine::letterbox_bar(rect[2].round() as u32, rect[3].round() as u32, a)) as f32 / ppp;
     if bar > 0.0 {
         shapes.push(r(Pos2::new(x0, y0), Pos2::new(x1, y0 + bar), Color32::BLACK));
         shapes.push(r(Pos2::new(x0, y1 - bar), Pos2::new(x1, y1), Color32::BLACK));
@@ -317,7 +318,7 @@ fn card(ctx: &egui::Context, t: &Telem, extra: &[Line], mut pos: Pos2) -> bool {
         .fold(0.0f32, f32::max);
     let inner_w = (CARD_W - 28.0).max(text_w).min((ctx.content_rect().right() - pos.x - 28.0 - 8.0).max(CARD_W - 28.0));
     let card_w = inner_w + 28.0;
-    let fly = crate::ribbon::fly_rect();
+    let fly = super::ribbon::fly_rect();
     if fly != Rect::NOTHING && fly.left() < pos.x + card_w && fly.right() > pos.x {
         pos.y = pos.y.max(fly.bottom() + 12.0);
     }
@@ -331,7 +332,7 @@ fn card(ctx: &egui::Context, t: &Telem, extra: &[Line], mut pos: Pos2) -> bool {
                 ui.add_space(4.0);
                 ui.label(egui::RichText::new("FPS").size(11.0).color(theme::DIM));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    copy = glass_ui::ibtn(ui, motorview::icons::COPY, false).on_hover_text("Copy as Markdown").clicked();
+                    copy = glass_ui::ibtn(ui, crate::icons::COPY, false).on_hover_text("Copy as Markdown").clicked();
                     ui.add_space(6.0);
                     let ms = t.fps.filter(|f| *f > 0.5).map_or(String::new(), |f| format!("{:.1} MS · ", 1000.0 / f));
                     ui.label(egui::RichText::new(format!("{ms}TRACK {}", t.track)).size(11.0).color(theme::DIM));
@@ -418,11 +419,11 @@ pub fn changes_card(ctx: &egui::Context, list: &[Change], anchor: Pos2) -> Optio
                 ui.add_space(8.0);
                 ui.label(egui::RichText::new(format!("{lost} unsaved")).size(11.0).color(theme::DIM));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if glass_ui::ibtn(ui, motorview::icons::CLOSE, false).on_hover_text("Close").clicked() {
+                    if glass_ui::ibtn(ui, crate::icons::CLOSE, false).on_hover_text("Close").clicked() {
                         out = Some(CardAct::Close);
                     }
                     ui.add_space(6.0);
-                    if glass_ui::ibtn(ui, motorview::icons::COPY, false).on_hover_text("Copy as Markdown").clicked() {
+                    if glass_ui::ibtn(ui, crate::icons::COPY, false).on_hover_text("Copy as Markdown").clicked() {
                         out = Some(CardAct::Copy);
                     }
                 });
@@ -475,7 +476,7 @@ fn reset_btn(ui: &mut egui::Ui) -> egui::Response {
     if r.hovered() {
         ui.painter().rect_filled(rect, 5.0, theme::white(0.06));
     }
-    ui.painter().text(rect.center(), Align2::CENTER_CENTER, motorview::icons::UNDO, FontId::proportional(14.0), if r.hovered() { theme::WHITE } else { theme::DIM });
+    ui.painter().text(rect.center(), Align2::CENTER_CENTER, crate::icons::UNDO, FontId::proportional(14.0), if r.hovered() { theme::WHITE } else { theme::DIM });
     r
 }
 
@@ -526,6 +527,8 @@ pub struct Ask {
     pub seq: Option<String>,
     /// tuning changes (physics, gravity, paint, camera values) that the step would lose
     pub changes: usize,
+    /// the program that asks (#829): names itself in the Exit card's title and text
+    pub profile: Profile,
 }
 
 impl Ask {
@@ -545,15 +548,16 @@ impl Ask {
         }
     }
 
-    fn title(&self) -> &'static str {
+    fn title(&self) -> String {
         match self.kind {
-            AskKind::Exit => "EXIT MOTORVIEW?",
-            AskKind::Track(_) => "SWITCH TRACK?",
-            AskKind::Car(_) => "SWITCH CAR?",
-            AskKind::WorldClose => "CLOSE WORLD EDITOR?",
-            AskKind::CineClose => "CLOSE SEQUENCE?",
-            AskKind::CineNew => "NEW SEQUENCE?",
-            AskKind::CineOpen(_) => "OPEN ANOTHER SEQUENCE?",
+            // the program's own name (#829): EXIT MOTORVIEW? / EXIT MOTORWORLD?
+            AskKind::Exit => format!("EXIT M{}?", self.profile.brand()),
+            AskKind::Track(_) => "SWITCH TRACK?".into(),
+            AskKind::Car(_) => "SWITCH CAR?".into(),
+            AskKind::WorldClose => "CLOSE WORLD EDITOR?".into(),
+            AskKind::CineClose => "CLOSE SEQUENCE?".into(),
+            AskKind::CineNew => "NEW SEQUENCE?".into(),
+            AskKind::CineOpen(_) => "OPEN ANOTHER SEQUENCE?".into(),
         }
     }
 
@@ -571,9 +575,9 @@ impl Ask {
     fn primary(&self) -> (&'static str, String) {
         let go = self.go().to_uppercase();
         match self.default_choice() {
-            Exit::Save => (motorview::icons::SAVE, format!("SAVE & {go}")),
-            Exit::Copy => (motorview::icons::COPY, format!("COPY & {go}")),
-            _ => (motorview::icons::EXIT, go),
+            Exit::Save => (crate::icons::SAVE, format!("SAVE & {go}")),
+            Exit::Copy => (crate::icons::COPY, format!("COPY & {go}")),
+            _ => (crate::icons::EXIT, go),
         }
     }
 
@@ -601,7 +605,12 @@ impl Ask {
             return if n > 0 {
                 format!("The world editor has unsaved changes in {f}, and {tuning} would be lost. Enter / Y: save the fill, copy the changes and exit, D: discard, Esc / N: cancel.")
             } else {
-                format!("The world editor has unsaved changes in {f}. Save them before the viewer closes? Enter / Y: save and exit, D: discard, Esc / N: cancel.")
+                // motorview keeps "the viewer"; motorworld names itself (#829)
+                let who = match self.profile {
+                    Profile::Dev => "the viewer",
+                    Profile::World => "motorworld",
+                };
+                format!("The world editor has unsaved changes in {f}. Save them before {who} closes? Enter / Y: save and exit, D: discard, Esc / N: cancel.")
             };
         }
         let mut head = lost.join(", and ");
@@ -630,7 +639,7 @@ pub fn requester(ctx: &egui::Context, ask: &Ask) -> Option<Exit> {
         ui.set_width(584.0);
         ui.spacing_mut().item_spacing = Vec2::ZERO;
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(motorview::icons::WARN).size(26.0).color(theme::ORANGE_TEXT));
+            ui.label(egui::RichText::new(crate::icons::WARN).size(26.0).color(theme::ORANGE_TEXT));
             ui.add_space(12.0);
             ui.label(egui::RichText::new(ask.title()).font(theme::glass_font(28.0)).color(theme::WHITE));
         });
@@ -643,10 +652,10 @@ pub fn requester(ctx: &egui::Context, ask: &Ask) -> Option<Exit> {
             if glass_ui::req_button(ui, icon, &label, true).clicked() {
                 out = Some(ask.default_choice());
             }
-            if ask.has_loss() && glass_ui::req_button(ui, motorview::icons::EXIT, "DISCARD", false).clicked() {
+            if ask.has_loss() && glass_ui::req_button(ui, crate::icons::EXIT, "DISCARD", false).clicked() {
                 out = Some(Exit::Discard);
             }
-            if glass_ui::req_button(ui, motorview::icons::CLOSE, "CANCEL", false).clicked() {
+            if glass_ui::req_button(ui, crate::icons::CLOSE, "CANCEL", false).clicked() {
                 out = Some(Exit::Cancel);
             }
         });
@@ -678,7 +687,7 @@ mod tests {
     }
 
     fn ask(kind: AskKind, fill: bool, seq: bool, changes: usize) -> Ask {
-        Ask { kind, fill: fill.then(|| "track 2's fill".to_string()), seq: seq.then(|| "track01.cine".to_string()), changes }
+        Ask { kind, fill: fill.then(|| "track 2's fill".to_string()), seq: seq.then(|| "track01.cine".to_string()), changes, profile: Profile::Dev }
     }
 
     #[test]
@@ -717,5 +726,16 @@ mod tests {
         assert_eq!(ask(AskKind::Exit, false, false, 2).primary().1, "COPY & EXIT");
         assert_eq!(ask(AskKind::Exit, true, false, 0).primary().1, "SAVE & EXIT");
         assert!(!ask(AskKind::Exit, false, false, 0).has_loss());
+        assert_eq!(ask(AskKind::Exit, false, false, 0).title(), "EXIT MOTORVIEW?");
+    }
+
+    #[test]
+    fn exit_ask_names_motorworld() {
+        let w = |fill: bool, changes: usize| Ask { profile: Profile::World, ..ask(AskKind::Exit, fill, false, changes) };
+        assert_eq!(w(false, 0).title(), "EXIT MOTORWORLD?");
+        assert_eq!(w(true, 0).text(), "The world editor has unsaved changes in track 2's fill. Save them before motorworld closes? Enter / Y: save and exit, D: discard, Esc / N: cancel.");
+        // the other variants never mention the program
+        assert_eq!(w(false, 0).text(), "Enter / Y: exit, Esc / N: cancel.");
+        assert_eq!(w(true, 3).text(), ask(AskKind::Exit, true, false, 3).text());
     }
 }

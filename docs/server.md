@@ -2,7 +2,7 @@
 
 `motorhead-server` is the program behind Motorhead's Internet races. It lists the race rooms, passes the cars from
 one player to the others and keeps the start and the finish fair. It needs no game data and no graphics, and almost
-no CPU: a small VPS or a spare PC at home will do. Linux, FreeBSD and Windows 11 (x86-64; FreeBSD also on ARM64).
+no CPU: a small VPS or a spare PC at home will do. Linux, FreeBSD and Windows 11 (x86-64).
 
 Players reach it from the game's Multi player page (Remaster menu): the INTERNET tab takes the server's address, and
 its rooms appear. For a race with friends that does not need a server that stays up, HOST ON THIS PC on the same page
@@ -74,9 +74,20 @@ kept in `/var/lib/motorhead-server/bans.txt` and the web page's accounts in `/va
 the service file puts them there whatever `BanFile` and `WebUsers` say; the log files (see "Log files") go to
 `/var/lib/motorhead-server/logs` the same way.
 
+- **From a source checkout,** `scripts/deploy-server.sh user@host --install` does all of the above over SSH, for the
+  server and the Discord poster of "Discord feed" (`--no-discord`: the server only, `--no-server`: the poster only,
+  `--dev`: the development pair of "Two servers on one machine"). It runs both services as the system user
+  `motorhead` instead of `DynamicUser`, installs the program as `/opt/motorhead/motorhead-server` and writes
+  `/etc/motorhead-server/motorhead-server.cfg` from the sample with `Port`, `WebPort` 16080, a new `WebToken` (shown at
+  the end), `Name` (`--name TEXT`) and, with the poster, `Daily On`, `DailyDir` and `FeedFile` in the state folder.
+  A unit or settings file that is already there is replaced and kept beside it as `.bak`; the script lists them, with
+  the ports and data folders that change, and asks first. `--dry-run` writes the files into a local folder to read
+  and changes nothing on the host. Change the other settings afterwards in the file or on the web page.
 - **Updating:** replace `/opt/motorhead-server/motorhead-server` and restart the service (from a source checkout,
-  `scripts/deploy-server.sh user@host` builds, uploads and restarts it for you; `--dir` names another install folder). Everybody connected is told
-  that the server is closing, and their games say SERVER CLOSED at once.
+  `scripts/deploy-server.sh user@host` builds, uploads and restarts it and the Discord poster for you, without touching
+  their settings; the same `--no-discord`, `--no-server` and `--dev`, `--dir` names another install folder).
+  Everybody connected is told that the server is closing, and their games say SERVER CLOSED at once (`--no-server`
+  updates only the poster and closes nothing).
 - **Stopping** (`systemctl stop`) does the same: the service is stopped with SIGTERM, and the server tells every
   player goodbye before it ends.
 - **A mistake in the settings** is not retried: the service stays stopped and the journal names the line.
@@ -87,11 +98,47 @@ the service file puts them there whatever `BanFile` and `WebUsers` say; the log 
   the service, stop it, add the address to `/var/lib/motorhead-server/bans.txt` as root (one address per line) and
   start it again.
 
+### Two servers on one machine
+
+A development server can run beside the production one (to try a new build with real games without touching the live
+server's bans, accounts, weekly challenge or race archive). They share nothing but the program's source; give the
+second one its own:
+
+| | Production | Development |
+|---|---|---|
+| Unit | `motorhead-server.service` | `motorhead-server-dev.service` |
+| Program and settings | `/opt/motorhead-server/` | `/opt/motorhead-dev/` |
+| State folder | `/var/lib/motorhead-server/` | `/var/lib/motorhead-server-dev/` |
+| `Port` (UDP) | 16000 | 16001 |
+| `WebPort` (TCP) | 16080 | 16081 |
+| Poster unit (if used) | `motorhead-discord.service` | `motorhead-discord-dev.service` |
+| Poster program | `/opt/motorhead-discord/` | `/opt/motorhead-discord-dev/` |
+| Poster settings | `/etc/motorhead-discord/` | `/etc/motorhead-discord-dev/` |
+| Poster state folder | `/var/lib/motorhead-discord/` | `/var/lib/motorhead-discord-dev/` |
+
+Copy the unit file and change the unit's name in its comments, `ExecStart` (program, `--config`, and the state folder
+in `--ban-file`, `--web-users`, `--log-dir`), `ReadWritePaths`, `StateDirectory` and `WorkingDirectory`. In the settings
+change `Port`, `WebPort`, `Name` (so the server list tells them apart), a `WebToken` of its own, and every path under the
+state folder (`RecordDir`, `DailyDir`): a path in the production folder is read-only for the other unit, and the server
+then stops at its start and says so. Open UDP 16001 in the firewall and the router. A reverse proxy for the dev web
+page needs its own site name pointing at `127.0.0.1:16081` (`WebHosts` for Caddy, see "Plain HTTP").
+A second poster (see "Discord feed") gets a copy of its unit file the same way: change `ExecStart` (program and
+`--config`), `After`, `StateDirectory` and `WorkingDirectory`. In its settings point `FeedFile` at the development
+server's feed and `StateFile` at its own state folder, and use another channel's `WebhookUrl`, so that test posts stay
+out of the live channel.
+
+`scripts/deploy-server.sh user@host --install --dev [--art DIR]` sets the second pair up in one go (program in
+`/opt/motorhead-dev/`, settings in `/etc/motorhead-server-dev/` and `/etc/motorhead-discord-dev/`, ports 16001 and
+16081, `Name` "Motorhead server (dev)"; it asks for the dev channel's webhook). Afterwards
+`scripts/deploy-server.sh user@host --dev` updates the second units (server and poster); without `--dev` it works on
+production.
+Players add `HOST:16001` to the game's server list.
+
 ## FreeBSD with rc.d
 
 The rc.d script runs the server as an ordinary user of its own (`motorhead`) under `daemon(8)`: it is started at boot,
 started again five seconds after a crash, and its log goes to syslog. As root, in the folder you unpacked the download
-to (the program is built for FreeBSD 14 and runs on 14 and 15; the ARM64 download is for ARM64 machines):
+to (the program is built for FreeBSD 14 on x86-64 and runs on 14 and 15; on ARM64, build it yourself, see below):
 
 ```sh
 pw useradd motorhead -d /nonexistent -s /usr/sbin/nologin -c "Motorhead server"
@@ -159,7 +206,7 @@ the message of the day may hold a web address. A flag is a key in lower case wit
 | `SeatTimeout` | 30 | Seconds a player who went quiet keeps the seat in a room (5 to 30; the game itself gives up after 30). |
 | `RejoinTimeout` | 90 | Seconds the car of a racer whose game was closed or crashed stays in the running race, counted from the last time the game was heard (30 to 300). Started again within this time, the game can take its place back. |
 | `ReadyDelay` | 5 | Seconds from "everybody is ready" to the race loading. |
-| `LoadTimeout` | 60 | Seconds the start waits for a game that is still loading; it is left out of the race after that. |
+| `LoadTimeout` | 60 | Seconds the start waits for a game that is still loading; it is left out of the race after that. A game that said it builds its shaders (the log line "builds its shaders") may also be silent this long, instead of `SeatTimeout`: its screen can stop while the shaders compile. |
 | `StartLead` | 13 | Seconds from "everybody has loaded" to GO. The game's fly-by and countdown take 12: leave it. |
 | `FinishTimeout` | 60 | Seconds a race goes on after the first car has finished. |
 | `MinLap` | 5 | A lap shorter than this many seconds is not believed (0 = off). |
@@ -174,6 +221,7 @@ the message of the day may hold a web address. A flag is a key in lower case wit
 | `WebUsers` | none | The file of the web page's accounts (see [Accounts](#accounts)), resolved like `BanFile`. Read at start and written back at once (only the server's user may read it); a line it cannot understand or a file it cannot write stops the server. None = no accounts. The service files set it. |
 | `WebProxy` | none | The address of a reverse proxy in front of the web interface: from that address only, the visitor's address is taken from `X-Forwarded-For`. See [Limits](#limits-of-the-web-interface). |
 | `WebHosts` | none | The names the web page may be opened under besides IP addresses and `localhost`, separated by spaces or commas (`status.example.org`, no port). A request for any other name gets "421". Behind Caddy, the site's name goes here; nginx as in the guide needs nothing. See [Limits](#limits-of-the-web-interface). |
+| `WebDev` | Off | On for a development server: its web page's tab icon is the blue dev rack instead of the orange one (`/favicon.ico`, `/icon.png`). |
 
 The weekly challenge (#578) gives every player the same track, car and weather for one UTC week. A server with `Daily On` rolls
 each week's track, car and weather and keeps them, its players, their times and their reputation in `DailyDir`. It has a permanent weekly
@@ -194,13 +242,19 @@ and sends each run a LEADER and a MY BEST ghost car from them.
 | `DailyDir` | none | The weekly challenge's folder, resolved like `BanFile`: its `salt` (keep it: the players are known by it), `players.txt` (with each player's attempt bank), `weeks/` (one file per week: the roll and every day's results), `reputation.txt`, `reference.txt` (after `daily pin`) and `tapes/` (one best lap per player and week; a finished week keeps its top 3 as a record). Made at the start if it is not there; a file in it the server cannot read stops the start, except a tape, which is left out and named in the log. A tape is a race recording: copy it into the game's `Demos` folder to watch it in the Ghost list. |
 | `DailyMax` | 32 | Players in the weekly room at most (1 to 1024). |
 | `DailyGrace` | 30 | Minutes a run that started before midnight (or Monday 00:00) still counts for the old day (or week) (0 to 240). |
+| `FeedFile` | none | A feed of what happens in the weekly challenge, for a Discord poster (`motorhead-discord`, #784): a new week, a lap that takes a place in the top 10 or improves the leader's time, blind Sunday, the week's final top 10 with tier promotions, a season's podium. One JSON line each is appended to this file, resolved like `BanFile`; its folder is made at the start, and a file the server cannot append to stops the start. Needs `Daily On`. Names only, never keys or addresses, and nothing blind Sunday hides. The server remembers the last 500 events of the file, so a restart tells nothing twice. Empty = no feed. Setting up the poster: "Discord feed" below. |
+| `Records` | Off | Keep the official race times and weekly laps for a leaderboard (`RecordsDir/records.txt`). A time is official only with the weekly challenge's pinned files (`Daily On` and `daily pin ID`) and the default tuning; without a pin nothing is kept, and the start log says so. The players' names are kept and published on the web interface (`/api/records`, [records-api.md](records-api.md)), never their addresses or keys. |
+| `RecordsDir` | none | The records' folder, resolved like `BanFile` (under the shipped systemd service give a folder in its state folder, `/var/lib/motorhead-server/records`: the settings file's folder is read-only there). Needed while `Records` is On. Made at the start if it is not there. `records.txt` is one line per official finisher or weekly lap, appended as they come; a line the server cannot read is skipped and counted in the start log. |
+| `RecordsTop` | 10 | The places each table of `/api/records` gives, the fastest first (1 to 100). |
+| `Upload` | Off | Write each official race, and each official weekly-challenge lap, as a report file (one JSON document with the recording, #835; a weekly lap is a one-lap report with its ghost tape) into `UploadDir`, for the uploader to send to the leaderboard site (`motorhead-upload` sends them on, see "Upload to motorhead.cc"). Official as for `Records`: needs `Daily On` and `daily pin ID`; without a pin nothing is written, and the start log says so. While it is On every race is recorded (as with `/record`, capped by `RecordMaxMb`), but only a race the owner named with `/record` goes to the race archive and to the players. A room takes the setting when it is made. |
+| `UploadDir` | none | The report files' folder, resolved like `BanFile` (under the shipped systemd service give a folder in its state folder). Needed while `Upload` is On; made at the start. One `<race id>.json` per official race, written as `<race id>.tmp` and renamed, so a reader never sees half a file. Each document holds the schema 1.0 fields (race id, start time, track, laps, conditions, results, the recording in base64) without the site's API key. A race's recording is about 0.5 MB a minute before the base64's third. |
 
 The game makes a small `player.key` file beside its settings.cfg at its first start: the player's identity on servers
 with the weekly challenge (the server keeps only a hash of it). Losing it means starting again under a new identity.
 
 **A player who lost the key file** (new PC, deleted file) starts again as a new player: no reputation, a fresh first day of attempts, and
 the weekly room says the name is taken (`NameTaken`) as long as the old key holds it. Run `daily release NAME` (console or the web
-page's admin box; admin role) to free the name, and the player can use it with the new key. The old reputation does not move to the
+page's Console; admin role) to free the name, and the player can use it with the new key. The old reputation does not move to the
 new key; an unused claim also lapses by itself after 90 days without a weekly lap. Back up `DailyDir` with its `salt`: the server
 knows players only by a hash made with it, so a lost `salt` makes every player a stranger.
 
@@ -212,7 +266,8 @@ Where you can type to the program (a window, `tmux`), these commands work. What 
 
 | Command | |
 |---|---|
-| `status` | The players, the rooms and who is in them, the traffic and what the limits dropped. |
+| `status` | The players, the rooms and who is in them (the weekly room too), the traffic and what the limits dropped. |
+| `help` | The commands. |
 | `say TEXT` | A line from the server in the chat of everybody connected. |
 | `motd TEXT` | A new message of the day from now on; `motd` alone switches it off. Until the next start: put it in the settings file to keep it. |
 | `kick ID` | Disconnects a player. The IDs are the ones `status` shows. |
@@ -224,7 +279,9 @@ Where you can type to the program (a window, `tmux`), these commands work. What 
 | `daily replay NAME` | The player's best lap of this week, the one its ghost drives: its time and file. With `RecordDir` it also goes into the race archive, where the web page lists it for download. |
 | `daily reroll` | Another track and car for this week, with a new weather draw for the new track. Only before anybody has used an attempt this week. |
 | `daily pin ID` | The track and car files of this connected player's game become the reference: from the next run on, a time set with other files is unofficial. |
+| `daily unpin` | Takes the pin away (the web page's **Unpin** button, #838): no time is official until the next `daily pin ID`. |
 | `daily release NAME` | Frees a name in the weekly challenge, for a player who lost the `player.key` file. |
+| `records strike NAME` | Every record of the player now called NAME (any case) is gone, from the leaderboard and from `records.txt` (`Records On`; moderator role). |
 | `quit` | Stops the server after telling the players. |
 
 An example of `status` during a race (the addresses are made up):
@@ -272,7 +329,8 @@ My Motorhead server (0.9.3), up 22 s: 4 players, 1 sessions
 - **Extra cars off (protocol 9, #705).** The creator of a session, and whoever owns it later, can switch the four patch 3.0
   cars off (EXTRA CARS in the create form and in the room). Nobody can then pick one; a player who joins with one
   selected, or has it when the owner switches them off, gets the lowest car everybody has instead. There is no
-  server-wide switch; the session list does not show it.
+  server-wide switch; the session list does not show it. Protocol 12 (#787): the room also tells the games which cars it can
+  drive (a game without the patch 3.0 cars in the room takes them off everybody's list), so the selector skips them.
 - The hashes come from the game itself: they help honest players find out why a race feels wrong, and are no
   protection against a game that lies.
 
@@ -286,13 +344,14 @@ Who may see and do more than the public status signs in, with an account (name a
 | `/` | everybody | The status page (see below). |
 | `/api/status` | everybody | The rooms, who is in them (name, car, ping, ready, lap, finish), the players connected, the traffic per second and the message of the day. With the weekly challenge, `daily`: the week, track, car, `weather` (`dry`, `light` or `heavy`), attempts a day, the time left, the room, the runs on the track and the top 10 of the week and of today (a time blind Sunday hides is `null`). No addresses and no log. |
 | `/api/admin` (GET) | signed in | Shaped by the role: the status, every connection (name, ping, room, idle time) and the counters; a moderator, an admin and the owner token also get each connection's address, the bans and the last 200 lines of the log (at the `LogLevel`). All get `me`: the name, the role and whether the password must be changed. |
-| `/api/admin` (POST) | moderator, admin, token | One console command in the body: `kick ID`, `close ID`, `ban IP`, `unban IP`, `say TEXT`, `daily`, `daily strike NAME`, `daily replay NAME` (moderator and up), `motd TEXT`, `daily reroll`, `daily pin ID`, `daily release NAME` (admin and up). |
+| `/api/admin` (POST) | moderator, admin, token | One console command in the body: `kick ID`, `close ID`, `ban IP`, `unban IP`, `say TEXT`, `daily`, `daily strike NAME`, `daily replay NAME`, `records strike NAME` (moderator and up), `motd TEXT`, `daily reroll`, `daily pin ID`, `daily release NAME` (admin and up). Also the console's `status` and `help` (moderator and up; `status` shows addresses); `quit` is the program's own console only. The answer is `{"ok", "text"}`. |
 | `/api/login`, `/api/logout` (POST) | accounts | Sign in with a name and a password for a sign-in key; sign out ends it. |
 | `/api/password` (POST) | an account | Change your own password. |
 | `/api/users` (GET, POST) | admin, token | The accounts; add one, change its role, give it a new start password, remove it. |
 | `/api/settings` (GET, POST) | token | The keys of the settings file: GET gives each key's value, group, help and whether it is live, after restart or read-only (`WebToken` only as `set`); POST takes `Key value` lines, as the file has them. See **Server Settings** below. |
 | `/api/races` | everybody | The race archive (`RecordDir`), the newest first: file, size, date, track, laps, the recording's name and each player's name and car. `[]` without an archive. |
 | `/api/races/FILE` | everybody | One recording of the archive, as a file to save (`NAME.MHNT`, without the date). At most 2 downloads at a time; nothing but the archive's own `.MHNT` files is served. |
+| `/api/records`, `/api/records/meta` | everybody | The leaderboard (`Records On`; else "404"): the best laps and race times per track, for another web site to show. May be cached for a minute. Parameters and fields: [records-api.md](records-api.md). |
 
 ```
 WebPort 16080
@@ -314,9 +373,20 @@ who is signed in and as what, **Password** (change your own) and **Sign out**. W
 
 - **Viewer:** every connection (name, ping, room, idle and connected time, resends, no address) and the counters.
 - **Moderator:** also each connection's address with **Kick** / **Ban**, **Close** on each room, the bans with **Unban**,
-  **Ban IP**, **Say** and the log.
-- **Admin:** also **Set MOTD** and the **Accounts** card (below).
+  **Ban IP**, **Say** and the **Console**: the log with a command line under it (below). The Connections table also gets a
+  **Files** column (#838): each game's track and car files against the weekly challenge's pin (same as the pin / differs /
+  no files / nothing pinned).
+- **Admin:** also **Set MOTD**, the **Accounts** card (below), and the weekly challenge's pin (#838): **Pin files** on each
+  Connections row whose game is not the pin already, and **Unpin** on the Weekly challenge card
+  ([how to pin](records-api.md#pinning-the-reference-files-daily-pin-id)).
 - **Owner token:** everything; with accounts also admin accounts in the **Accounts** card, and **Server Settings**.
+
+**Console** (moderator and up, #817). The log card has a command line: any command of [the console](#the-console) except
+`quit` works there, with the role the account has (`daily pin`, `daily unpin`, `daily release`, `daily reroll`, `records strike`, ... as well as
+`status` and `help`). The answer shows under the line, in a transcript of this tab's last commands; **Up** / **Down** recall
+earlier ones and **Esc** clears the line. The transcript and the recalled commands go when you sign out (the transcript holds
+addresses), the recalled commands also when the tab closes. A viewer sees the log without the line. A command is logged and
+rate-limited as the buttons' are; `status` and `help` only read, so they leave no line.
 
 **Server Settings** (owner token only, #634). The button at the right end of the uptime row opens every key of the settings
 file, in the file's groups and with its comments as help. Each key is marked:
@@ -496,6 +566,200 @@ on another site could be pointed at the server's address by its DNS name and use
 passwords from the visitor's address. A request without a `Host` header is 400.
 
 The page shows player names and chat-safe text only as text. A name like `<script>` is shown as it is, never run.
+
+## Discord feed
+
+With the weekly challenge on (`Daily On`), a second program, `motorhead-discord`, can post what happens in it to a
+channel of your Discord server, as it happens:
+
+- **a new week** (always a picture card: the week, the track and its map, the car, the weather, attempts a day, when
+  the week ends);
+- **a new leader**: "Name takes the lead: 1:23.45 (-0.31 s)", as a card (the default) or as text;
+- **a climb** into the top 5 (or another `PlacesTop`): "Name climbs to P4", as text (the default) or as a card;
+- **blind Sunday starts**, **the week's final** (top 10, tier promotions), **a season is over** (its podium): text.
+
+Nothing that blind Sunday hides is ever posted. The server itself never talks to Discord: it only appends one line per
+event to its `FeedFile`, and the poster, on the same machine, reads that file and sends the posts. The webhook address
+(the secret that lets anybody post to the channel) is only in the poster's settings.
+
+The cards show the car and the track map as the game draws them. The server's machine has no game data and no
+graphics card, so you make this art once on a PC with the game and copy it over (the "art pack"). It is made from
+your game data: keep it on your own machines.
+
+### Setting it up
+
+1. **A webhook in Discord.** In the channel's settings: Integrations, Webhooks, New Webhook; give it a name and a
+   picture, then Copy Webhook URL. You need the right to manage webhooks on that channel.
+2. **The server writes the feed.** In `motorhead-server.cfg`: `Daily On` and `FeedFile` (see "The settings"). Under
+   systemd it has to be in the state folder: `FeedFile /var/lib/motorhead-server/feed.txt`. Restart the server; the new
+   week is the first line of the file at once.
+3. **The art pack,** on a PC with the game installed (Linux or Windows), in the game's folder:
+
+   ```sh
+   ./motorhead --card-art art          # motorhead.exe --card-art art on Windows
+   ```
+
+   It takes a few seconds, opens no window, and writes `art/` with a picture of every car (`car01.png` ...), every
+   track map (`track1.png` ... `track8.png`) and `art.txt`, about 6 MB. Copy the whole folder to the server's machine
+   (for example `scp -r art you@server:` and then into `/opt/motorhead-discord/art`). Make it again only when a car or a
+   map of your install changes; the poster reads it anew for each card, so it needs no restart.
+4. **The poster** is not in the downloads: build it from the source, on the server's machine or on a Linux PC of the
+   same kind. It needs Rust (`rustup`) and a C compiler (`gcc` or `clang`; the HTTPS part is partly C):
+
+   ```sh
+   cargo build --release -p motor-discord
+   ```
+
+   The program is `target/release/motorhead-discord`. Build it from the same version as the server, and update both
+   together. A program built on a newer Linux than the server's does not start there
+   (``version `GLIBC_2.xx' not found``): build on the server, or cross-build against an older glibc with
+   [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild) (needs `zig`):
+   `cargo zigbuild --release --target x86_64-unknown-linux-gnu.2.35 -p motor-discord`, which writes
+   `target/x86_64-unknown-linux-gnu/release/motorhead-discord` (2.35 is Ubuntu 22.04; `ldd --version` on the server
+   shows its own). `scripts/deploy-server.sh` builds this way.
+5. **Its settings:** copy `docs/server/motorhead-discord.cfg`, put the webhook address after `WebhookUrl`, and check
+   `FeedFile`, `StateFile` and `ArtDir` (the table below). The file holds the secret: `chmod 600` (or `640` with the
+   service's group).
+6. **Try it** before it posts:
+
+   ```sh
+   motorhead-discord --card weekly week.png --art /opt/motorhead-discord/art   # a sample card, to look at
+   motorhead-discord --config motorhead-discord.cfg --dry-run --once          # what it would post now, posts nothing
+   ```
+
+   `--dry-run` prints the messages (and the size of each card) instead of sending them and remembers nothing, so the
+   real run afterwards still posts them. At its first start the poster passes over lines older than a day: a new
+   poster does not post last month.
+7. **Run it** as a service (next part), or by hand in `tmux` (`motorhead-discord --config FILE`). It checks the feed
+   every 2 seconds.
+
+| Key | Default | What it does |
+|---|---|---|
+| `WebhookUrl` | none | The channel's webhook address. A secret: never printed by the program. Not needed for `--dry-run`. |
+| `FeedFile` | none (required) | The server's `FeedFile`. |
+| `StateFile` | `motorhead-discord.state` | How far the feed is read and the last 500 posts, so a restart posts nothing twice. Written after every post. |
+| `Posts` | all | The kinds to post, from `weekly leader places blind final season`. |
+| `PlacesTop` | 5 | A climb is posted when it ends in this many places (1 to 10). A climb to P1 is a `leader` post. |
+| `ArtDir` | none | The art pack's folder. Without it, or with a file missing, the cards have no car and no map (the log says `card: ...`). |
+| `LeaderStyle` | card | A new leader as a `card` or as `text`. |
+| `PlacesStyle` | text | A climb as a `card` or as `text`. |
+
+A path that is not absolute is meant from the settings file's folder. Flags: `--config FILE`, `--once` (post what is
+new, then end), `--dry-run`, `--card weekly|leader|places OUT.png [--art DIR]`, `--version`, `--help`.
+
+### The poster under systemd
+
+The service file `docs/server/motorhead-discord.service` runs it like the server's: hardened, started again after a
+crash. One thing changes for the server: the poster has to read the server's `FeedFile`, and the server's own service
+runs as a temporary user (`DynamicUser`) whose files no other service can read. So both run as one ordinary system
+user, `motorhead`. As root, in the folder with the poster, its settings and the art pack:
+
+```sh
+useradd --system --no-create-home --shell /usr/sbin/nologin motorhead
+# in /etc/systemd/system/motorhead-server.service, replace the line DynamicUser=yes with these two:
+#   User=motorhead
+#   Group=motorhead
+# and let that user read the server's settings file, or the server stops with "Permission denied":
+chgrp motorhead /etc/motorhead-server/motorhead-server.cfg && chmod g+r /etc/motorhead-server/motorhead-server.cfg
+install -d /opt/motorhead-discord /etc/motorhead-discord
+install -m 755 motorhead-discord /opt/motorhead-discord/
+cp -r art /opt/motorhead-discord/
+install -m 640 -g motorhead motorhead-discord.cfg /etc/motorhead-discord/
+install -m 644 motorhead-discord.service /etc/systemd/system/
+systemctl daemon-reload
+systemctl restart motorhead-server
+systemctl enable --now motorhead-discord
+```
+
+At that restart systemd moves the server's state folder (bans, accounts, logs, the weekly challenge) back from the
+temporary user's hidden place and gives it to `motorhead` by itself; nothing is lost (`ls -l /var/lib/motorhead-server`
+shows `motorhead` as the owner of the files). `journalctl -u motorhead-discord -f` shows the poster's log.
+Updating it: replace `/opt/motorhead-discord/motorhead-discord` and `systemctl restart motorhead-discord`
+(`scripts/deploy-server.sh user@host` does it together with the server, `--no-server` alone; settings and art pack
+stay as they are).
+
+From a source checkout, `scripts/deploy-server.sh user@host --install --art DIR` does all of this for the server and
+the poster (it asks for the webhook, hidden, and keeps every replaced file as `.bak`); `--install --no-server --art
+DIR` sets up only the poster beside a server that is already there, reads that server's `FeedFile`, and warns if it
+has none. If that server still runs as `DynamicUser`, the poster cannot read its feed: it is installed but not
+started, and the script prints the commands that change the server's user. Without a webhook it is not started either.
+
+**FreeBSD:** the rc.d script already runs the server as `motorhead`. Build the poster there (`pkg install rust`, as for
+the server) and run it as that user under `daemon(8)`:
+`daemon -u motorhead -r -S -T motorhead-discord /usr/local/sbin/motorhead-discord --config /usr/local/etc/motorhead-discord.cfg`
+(with `FeedFile /var/db/motorhead-server/feed.txt` and a `StateFile` in a folder `motorhead` can write).
+**Windows:** run `motorhead-discord.exe` in a console window beside the server, or as a Task Scheduler task "at
+startup" with the settings file named by `--config`.
+
+### When the poster does not post
+
+- **It stopped, and the log says the webhook was refused (401, 403 or 404):** the webhook was deleted or the address is
+  wrong. Make a new one, put it in the settings and start the poster again. Nothing is lost: the line it could not post
+  is still the next one.
+- **It does not start, ``version `GLIBC_2.xx' not found``:** it was built on a newer Linux than this one. Build it as
+  in step 4 of "Setting it up".
+- **"waiting for FILE":** the feed does not exist yet. Is `Daily On` set, and is `FeedFile` the same file in both
+  settings?
+- **Discord is busy (429) or away (5xx, no network):** it waits as long as Discord asks, or 2, 4, 8 ... up to 300 seconds,
+  and posts it then. No post is skipped for that.
+- **A card without the car or the map, and `card: ...` in the log:** `ArtDir` is wrong or the pack lacks that file.
+  Make the art pack again. A card Discord refuses is posted as text instead.
+- **A post came twice or never:** the `StateFile` was deleted or is shared with another poster. Give each poster its own.
+
+## Upload to motorhead.cc
+
+A server can report its official races to the leaderboard site (#835; the format is [upload-api.md](upload-api.md)).
+Like the Discord poster, a second program does the talking: `motorhead-server` only writes one JSON file per official race
+into its `UploadDir` (with `Upload On`), and `motorhead-upload`, on the same machine, adds the server's API key and sends
+each file by HTTPS. The server holds no key and never waits for the site: if the site is down the files wait in the
+outbox and go when it is back.
+
+### Setting it up
+
+1. **The key.** The site gives each server an API key and knows the server by its name: the server's `Name` setting has
+   to be the name the key was made for (the site answers `403 Unknown server or invalid API key` otherwise). Only
+   players whose game is current (it sends its team, gearbox and controller) are reported; a bot is not.
+2. **The server writes the files.** In `motorhead-server.cfg`: `Upload On`, `UploadDir` (under systemd a folder in the
+   state folder: `UploadDir /var/lib/motorhead-server/outbox`), `Daily On` and `DailyDir`. Every room race is then
+   recorded (as with `/record`, capped by `RecordMaxMb`), but only a race the owner named with `/record` goes to the
+   race archive and the players; the recording of the others is only in the report.
+3. **Pin the reference files once.** A race is official only if the players' track and car files are the reference: join
+   the server with the game files to trust and run `daily pin ID` on the console (as for `Records`). Without a pin no
+   race is official and nothing is written; the start log says `upload: no pinned reference`.
+4. **The uploader** is built from the source like the poster (see "Discord feed", step 4): `cargo build --release -p
+   motor-upload` gives `target/release/motorhead-upload` (cross-build with `-p motor-upload` as there).
+5. **Its settings:** copy `docs/server/motorhead-upload.cfg`, put the site's address after `UploadUrl` and the key after
+   `ApiKey`, and check `OutboxDir` (the server's `UploadDir`). The file holds the key: `chmod 640` with the service's
+   group, or `600` (the program warns when everyone can read it).
+6. **Try it:** `motorhead-upload --config motorhead-upload.cfg --dry-run --once` lists what is waiting (race, mode, track,
+   rows, size) and sends and moves nothing. Then run it as a service (`docs/server/motorhead-upload.service`, the same
+   fixed user `motorhead` as the poster, see "The poster under systemd"), or by hand.
+
+| Key | Default | What it does |
+|---|---|---|
+| `UploadUrl` | none | The site's address for race reports (`https://...`). Not needed for `--dry-run`. |
+| `ApiKey` | none | The server's key at the site. A secret: never printed. Not needed for `--dry-run`. |
+| `OutboxDir` | none (required) | The server's `UploadDir`. Sent files go to `sent/`, refused ones to `rejected/`, inside it. |
+| `SentKeep` | 100 | How many sent files stay in `sent/` (0 deletes them at once). |
+
+Flags: `--config FILE`, `--once` (send what is waiting, then end; it gives up on a file after 6 failed tries), `--dry-run`,
+`--version`, `--help`. It looks at the outbox every 5 seconds.
+
+`scripts/deploy-server.sh user@host` updates the uploader together with the server when its service is already there;
+`--install` sets it up (it asks for the site's address and the key, hidden; the server gets `Upload On`, `Daily On` and
+`DailyDir`), `--no-upload` leaves it out. Without an address and key it is installed but not started and `Upload` stays Off.
+
+### When it does not send
+
+- **It stopped, and the log says the site does not take reports (401, 403, 404):** the address, the key or the server's
+  `Name` is wrong. Fix the settings and start it again; nothing is lost, the files are still in the outbox.
+- **A file is in `rejected/`:** the site refused that report; the log line has its message. Fix what it names and move the
+  file back into the outbox to try again. A `413` means the site's request size limit is smaller than the report (a
+  10-lap race with its recording is a few MB).
+- **The outbox stays empty after a race:** `Upload` is Off in the room (a room takes it when it is made), there is no
+  pinned reference, or the players' files are not the pinned ones (the server's log has an `upload:` line for each race).
+- **"waiting for FOLDER":** the outbox does not exist yet; is `UploadDir` the same folder in both settings?
+- **The site is busy (429) or away (5xx, no network):** it waits as the site asks, or 1, 2, 4 ... up to 300 seconds.
 
 ## What the server limits, and what it trusts
 

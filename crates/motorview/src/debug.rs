@@ -41,6 +41,15 @@ pub struct Layers {
     pub probes: bool,
     /// #577: every AI car's driving style and mode over the car, and the lane it steers to marked on the road
     pub ai: bool,
+    /// #770: the simulated drops running over the near cars (`carwater.rs`): a dot per standing drop, a streak per running
+    /// one and the paths of the last seconds
+    pub carwater: bool,
+    /// #744: the sim's water map on the road: a cell under water tinted by its depth, the streams by the road draining
+    /// through them
+    pub roadwater: bool,
+    /// #842: the RT emissive lights (`emitters.rs`) near the camera: each lit piece's rectangle and the way it shines,
+    /// coloured by kind, grey where it lights only the cars and the scene objects
+    pub emitters: bool,
 }
 
 impl Layers {
@@ -57,7 +66,10 @@ impl Layers {
                 "lights" => l.lights = true,
                 "probes" => l.probes = true,
                 "ai" => l.ai = true,
-                _ => return Err(format!("unknown debug layer {name} (car, all, track, col, bounds, lights, probes, ai)")),
+                "carwater" | "water" => l.carwater = true,
+                "roadwater" | "puddles" => l.roadwater = true,
+                "emitters" => l.emitters = true,
+                _ => return Err(format!("unknown debug layer {name} (car, all, track, col, bounds, lights, probes, ai, carwater, roadwater, emitters)")),
             }
         }
         Ok(l)
@@ -271,6 +283,69 @@ pub fn car(g: &mut Gizmos, sess: &Session, slot: usize, label: bool) {
 /// ones the drivers take, grey the ones practice found no quicker), each named at its start with its gain (#588: and the
 /// range of the cars' own gains; magenta when any car takes it); a car on a route has its marker on that route's line and
 /// the route's name after its mode.
+/// #770 phase 3: the running drops of every car that has them, as lines: a ring on the body for a standing drop (blue),
+/// a ring with a streak along the way it goes for a running one (orange), and the paths of the last seconds fading out
+/// (`CarWater::trace`).
+pub fn carwater(g: &mut Gizmos, sess: &Session) {
+    /// the lines sit this far off the body (m), above the texels' stepped heights, so they are not buried
+    const LIFT: f32 = 0.012;
+    for s in sess.water.slots.iter().filter(|s| s.ready()) {
+        let m = sess.model_of(s.car);
+        // mesh frame (view space) to game space
+        let game = |p: Vec3| m.transform_point3(p) * FLIP;
+        let dir = |v: Vec3| m.transform_vector3(v) * FLIP;
+        for d in &s.runners {
+            let Some((p, n)) = s.charts.point(d.chart as usize, d.uv) else { continue };
+            let (a, up) = (game(p), dir(n));
+            let moving = d.vel != Vec3::ZERO;
+            let col = if moving { [1.0, 0.7, 0.1, 1.0] } else { [0.3, 0.8, 1.0, 1.0] };
+            // a ring on the surface (its size is the drop's, drawn 6 times as big to be seen) and a spike off it
+            let side = up.cross(if up.y.abs() > 0.9 { Vec3::X } else { Vec3::Y }).normalize_or_zero();
+            let other = up.cross(side);
+            let ring: Vec<Vec3> = (0..8).map(|k| (k as f32 / 8.0 * std::f32::consts::TAU).sin_cos()).map(|(s, c)| a + up * LIFT + (side * c + other * s) * (d.r * 6.0)).collect();
+            g.polyline(&ring, true, col, false);
+            if moving {
+                g.line(a, a - dir(d.vel) * 0.25, col, false);
+            }
+        }
+        let now = s.trace.back().map_or(0.0, |t| t.t);
+        for t in &s.trace {
+            let k = (1.0 - (now - t.t) / 8.0).clamp(0.0, 1.0);
+            let up = dir(t.n) * LIFT;
+            // old paths are pale, the newest bright yellow
+            g.line(game(t.a) + up, game(t.b) + up, [0.55 + 0.45 * k, 0.55 + 0.45 * k, 0.75 - 0.75 * k, 1.0], false);
+        }
+    }
+}
+
+/// #744, the layer `roadwater`: the sim's water map (`motor_sim::water`) drawn over everything. A cell with water standing
+/// on it is a square tinted from pale cyan (a millimetre) to deep blue (`WATER_GULLY`, the deepest a puddle gets); a cell
+/// that drains 100 m² of road or more is a stroke the way the water runs, yellow to red as the stream grows to 10 000 m².
+/// Cells are drawn within 200 m of the camera plus twice its height over them, so a view from high up shows a whole track.
+pub fn roadwater(g: &mut Gizmos, map: &motor_sim::water::WaterMap, state: &motor_sim::water::WaterState, cam: Vec3) {
+    let (c, deep) = (map.cell_size(), motor_sim::water::WATER_GULLY.get().max(1e-3));
+    let h = c * 0.5;
+    for (p, depth, dir, acc) in map.cells(state) {
+        let d = Vec3::new(p.x - cam.x, 0.0, p.z - cam.z).length();
+        if d > 200.0 + 2.0 * (cam.y - p.y).abs() {
+            continue;
+        }
+        let top = p + Vec3::Y * (depth + 0.02);
+        if depth >= 0.001 {
+            let k = (depth / deep).clamp(0.0, 1.0);
+            let col = [0.55 * (1.0 - k), 0.95 - 0.6 * k, 1.0 - 0.3 * k, 1.0];
+            let [a, b, e, f] = [(-h, -h), (h, -h), (h, h), (-h, h)].map(|(x, z)| top + Vec3::new(x, 0.0, z));
+            g.tri(a, b, e, col);
+            g.tri(a, e, f, col);
+        }
+        if acc >= 100.0 {
+            let k = ((acc.log10() - 2.0) / 2.0).clamp(0.0, 1.0);
+            let v = Vec3::new(dir.x, 0.0, dir.y) * (c * 0.45);
+            g.line(top + Vec3::Y * 0.01 - v, top + Vec3::Y * 0.01 + v, [1.0, 0.9 - 0.75 * k, 0.2 - 0.2 * k, 1.0], true);
+        }
+    }
+}
+
 pub fn ai(g: &mut Gizmos, sess: &Session, cache: &TrackCache) {
     let race = &sess.race;
     for (k, (pts, _)) in cache.routes.iter().enumerate() {
@@ -615,6 +690,48 @@ pub fn lights(g: &mut Gizmos, s: &Scene, eye: Vec3, cars: &[(usize, Mat4)], prop
                 g.arrow(p, -fwd * TAIL_LIGHT_RANGE.get(), [0.8, 0.15, 0.1, 1.0], false);
             }
         }
+    }
+}
+
+/// REMASTER RT emissive lights (#842, `emitters.rs`) within `range` of `eye` (game space): each shown patch's rectangle and
+/// a normal of 1 m the way it shines (both ways when two-sided), yellow = self-lit corners, cyan = painted lit, magenta =
+/// glow map, grey = lights only the cars and the scene objects (near a 1998 baked light); hidden ones are not drawn. The
+/// nearest `EMITTER_LABELS` get their texture's name.
+pub fn emitters(g: &mut Gizmos, s: &Scene, eye: Vec3, range: f32) {
+    use crate::emitters::Kind;
+    const EMITTER_LABELS: usize = 12;
+    let mut near: Vec<(f32, usize)> = Vec::new();
+    for (i, p) in s.emitters.patches.iter().enumerate().filter(|(_, p)| !p.hidden) {
+        let d = (p.centre * FLIP).distance(eye);
+        if d > range {
+            continue;
+        }
+        let c = if !p.world {
+            GREY
+        } else {
+            match p.kind {
+                Kind::SelfLit => YELLOW,
+                Kind::Window => CYAN,
+                Kind::Glow => MAGENTA,
+            }
+        };
+        let (u, v) = (p.tangent * p.half[0], p.normal.cross(p.tangent) * p.half[1]);
+        let k = [p.centre - u - v, p.centre + u - v, p.centre + u + v, p.centre - u + v].map(|q| q * FLIP);
+        for e in 0..4 {
+            g.line(k[e], k[(e + 1) % 4], c, false);
+        }
+        let (o, n) = (p.centre * FLIP, p.normal * FLIP);
+        g.arrow(o, n, c, false);
+        if p.two_sided {
+            g.arrow(o, -n * 0.5, c, false);
+        }
+        near.push((d, i));
+    }
+    near.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    for &(_, i) in near.iter().take(EMITTER_LABELS) {
+        let p = &s.emitters.patches[i];
+        let name = s.world_textures.get(p.texture as usize).map_or("untextured", |n| n.rsplit_once('.').map_or(n.as_str(), |(st, _)| st));
+        g.label((p.centre + p.normal * 0.3) * FLIP, format!("{name} {:.1} m² {:.0} m", p.area, p.reach), WHITE);
     }
 }
 

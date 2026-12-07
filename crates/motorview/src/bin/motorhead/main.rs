@@ -8,12 +8,13 @@
 //! Menus: arrows move, Enter selects, Esc goes back (a gamepad's d-pad, A and B too).
 //! Race: the control layout's keys (Keyboard.clo: arrows drive, A/S gears, Space horn,
 //! Shift handbrake, Ctrl look back, F1 in-car, F2 chase, F4 switch car, F5 rear mirror),
-//! plus Respawn and Change camera (our tasks, R and V by default), Esc pause. F9 switches Classic / Remaster graphics, F8 / Pause freezes the race (comparison shots),
+//! plus Respawn, Change camera and the FPS counter (our tasks, R, V and ~ by default), Esc pause. F9 switches Classic / Remaster graphics, F8 / Pause freezes the race (comparison shots),
 //! Alt+Enter toggles fullscreen, F12 saves a screenshot (menus too) to the settings folder's `screenshots`. `--demo` lets the
 //! AI drive your car; `--mirror` turns the rear mirror on; `--remaster` shoots in Remaster mode.
 //! `--shot loading --menu-style modern --load-progress P` draws the Remaster loading screen's bar at P (1 = READY).
 //! `--shot car --remaster --car-reveal wait|T` draws the Car screen's disc scanning for the garage (`wait`), or T seconds
 //! into the car's reveal (0..0.4; the classic menu style: the photo's fade, 0..0.3); without it the car shows.
+//! `--card-art DIR` writes the Discord poster's art pack (#784): each car's Remaster preview and each track's map, transparent PNGs, `art.txt`.
 
 mod audio;
 mod cheats;
@@ -25,6 +26,7 @@ mod hud;
 mod hud_emblem;
 mod hud_glass;
 mod hud_layout;
+mod hud_perf;
 mod hud_transport;
 mod league;
 mod menu_fx;
@@ -61,7 +63,16 @@ fn parse_aa<K>(v: &str, kind: fn(&str) -> Option<K>) -> Result<(K, Option<u32>),
     Ok((kind(k).ok_or_else(|| format!("unknown anti-aliasing method {k:?}"))?, strength))
 }
 
-const USAGE: &str = "usage: motorhead [installed_game] [--demo] [--shot SCREEN out.png [--size WxH] [--attract] [--idle S] [--knockout] [--laps N] [--time-attack [--ghost run.ghl|run.mhr] [--save-ghost out.ghl --autopilot]] [--threaded-load [--cancel-load] [--cancel-upload]] [--league] [--league-div 0-3] [--locked none|TRACK,TRACK] [--league-name TEXT] [--season-end 1-7] [--stats FILE [--stats-page 0-3]] [--hiscores DIR] [--player-name NAME] [--team TEAM] [--sound-devices NAME;NAME;.. [--sound-device NAME]] [--leagues DIR] [--demos DIR] [--compare A,B [--car-a C] [--car-b C] [--lap-a N] [--lap-b N]] [--analysis-overlay working|drop|keep] [--analysis-drop FILE] [--ui-check] [--car N] [--track N] [--sim-seconds S] [--tune KEY=VALUE,...] [--engine-character \"carNN PITCH LOW HIGH LEVEL BODY AIR\"]... [--place X,Z[,HEADING[,FROM_Y]]] [--emblem P[@S]] [--club-seen] [--frame-hz HZ] [--mirror] [--cheat casper,gulliver,makeitrain,greatscott] [--free-look X,Y] [--orbit YAW,TILT] [--car-shading flat|gouraud|reflection|glenz] [--car-detail low|medium|high] [--remaster [--msaa 1|2|4|8] [--aa-render off|msaa|ssaa[:2x|4x|8x|16x]] [--aa-post off|fxaa|smaa|taa[:2x|4x|8x|16x]] [--colour-grade] [--no-hdr] [--tonemap neutral|aces|agx] [--exposure P] [--bloom P] [--ssao P] [--halos classic|smooth] [--flares classic|smooth] [--hud classic|modern] [--rev-meter G,I,A,S,B,T,D,R] [--hud-scale P] [--hud-margin P] [--hud-map circuit|close[,rotate]] [--hud-width full|16:9] [--hud-hide cluster,clocks,lap,pos,map,proximity,numbers,frame,delta,countdown,messages,wrongway,tags,chat,splits,plates] [--hud-place ELEM,ANCHOR,X,Y,SCALE]... [--hud-edit ELEM [--hud-mouse SPEC]] [--hud-show live|sector|sector-slow|chat|chat-typing] [--name-plates off|flat|see-through] [--shadows classic|real] [--blur classic|velocity] [--skids off|on|detailed] [--car-models original|generated] [--car-reveal wait|T]] [--motion-blur] [--view-distance PERCENT] [--no-fill] [--no-intro] [--no-rt] [--log-level normal|detailed|trace] [--weather dry|light|rain [--lightning T]] [--units metric|imperial] [--trees on|off] [--water on|off] [--water-reflect sky|scene] [--glass off|reflective|ssr] [--rt-reflections on|off] [--rt-shadows on|off] [--rt-sun-shadows on|off] [--rt-lamp-shadows on|off] [--rt-fog-beams on|off] [--rt-ao on|off] [--rt-softness PCT] [--rt-refl-distance M] [--rt-ao-reach M] [--local-light on|off] [--texture-pack on|off] [--grass off|short|full|ultra] [--grass-range P] [--car-lod-distance P] [--fog-strength P] [--car-colours R,G,B/R,G,B/R,G,B] [--car-finish gloss|metallic|pearl[,F,F]]] [(--net-server HOST[:PORT] | --net-host PORT) (--net-create NAME [--net-track N] [--net-laps N] [--net-min-players N] [--net-weather dry|light|heavy|random] | --net-join NAME) [--net-password P] [--net-lag MS] [--net-loss PERCENT] [--net-cut AT_MS,LEN_MS] [--net-seat-file F] | --net-rejoin F [--net-seat-file F]] [--multi-state NAME] [--multi-server HOST[:PORT] [--multi-race [--persist]]] [--multi-rejoin yes|no] | --menu-walk SCREEN --keys ... [--max-frame-ms N] [--ui-check] [the shot's graphics flags]";
+/// An `on|off` value of the flag `flag`.
+fn on_off(flag: &str, v: &str) -> Result<bool, String> {
+    match v.to_ascii_lowercase().as_str() {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err(format!("unknown {flag} {v} (on|off)")),
+    }
+}
+
+const USAGE: &str = "usage: motorhead [installed_game] [--demo] [--shot SCREEN out.png [--size WxH] [--perf] [--perf-style original|modern] [--perf-frames 60|144|stutter|low] [--perf-controls on|off] [--perf-scope on|off] [--perf-back on|off] [--attract] [--idle S] [--knockout] [--laps N] [--time-attack [--ghost run.ghl|run.mhr] [--save-ghost out.ghl --autopilot]] [--threaded-load [--cancel-load] [--cancel-upload]] [--league] [--league-div 0-3] [--locked none|TRACK,TRACK] [--league-name TEXT] [--season-end 1-7] [--stats FILE [--stats-page 0-3]] [--hiscores DIR] [--player-name NAME] [--team TEAM] [--sound-devices NAME;NAME;.. [--sound-device NAME]] [--leagues DIR] [--demos DIR] [--compare A,B [--car-a C] [--car-b C] [--lap-a N] [--lap-b N]] [--analysis-overlay working|drop|keep] [--analysis-drop FILE] [--ui-check] [--car N] [--track N] [--sim-seconds S] [--tune KEY=VALUE,...] [--engine-character \"carNN PITCH LOW HIGH LEVEL BODY AIR\"]... [--place X,Z[,HEADING[,FROM_Y]]] [--emblem P[@S]] [--club-seen] [--frame-hz HZ] [--mirror] [--cheat casper,gulliver,makeitrain,greatscott] [--free-look X,Y] [--orbit YAW,TILT] [--car-shading flat|gouraud|reflection|glenz] [--car-detail low|medium|high] [--remaster [--msaa 1|2|4|8] [--aa-render off|msaa|ssaa[:2x|4x|8x|16x]] [--aa-post off|fxaa|smaa|taa[:2x|4x|8x|16x]] [--colour-grade] [--no-hdr] [--tonemap neutral|aces|agx] [--exposure P] [--bloom P] [--ssao P] [--halos classic|smooth] [--flares classic|smooth] [--hud classic|modern] [--rev-meter G,I,A,S,B,T,D,R] [--hud-scale P] [--hud-margin P] [--hud-map circuit|close[,rotate]] [--hud-width full|16:9] [--hud-hide cluster,clocks,lap,pos,map,proximity,numbers,frame,delta,countdown,messages,wrongway,tags,chat,splits,plates] [--hud-place ELEM,ANCHOR,X,Y,SCALE]... [--hud-edit ELEM [--hud-mouse SPEC]] [--hud-show live|sector|sector-slow|chat|chat-typing] [--name-plates off|flat|see-through] [--shadows classic|real] [--blur classic|velocity] [--skids off|on|detailed] [--car-models original|generated] [--car-reveal wait|T]] [--motion-blur] [--view-distance PERCENT] [--no-fill] [--no-intro] [--no-rt] [--log-level normal|detailed|trace] [--weather dry|light|rain [--lightning T[,cloud]]] [--units metric|imperial] [--trees on|off] [--water on|off] [--car-water simple|full] [--rain-detail simple|full] [--water-reflect sky|scene] [--glass off|reflective|ssr] [--rt-reflections on|off] [--rt-shadows on|off] [--rt-sun-shadows on|off] [--rt-lamp-shadows on|off] [--rt-fog-beams on|off] [--rt-ao on|off] [--rt-glare on|off] [--rt-car-glare on|off] [--rt-emissive on|off] [--rt-softness PCT] [--rt-refl-distance M] [--rt-ao-reach M] [--local-light on|off] [--texture-pack on|off] [--grass off|short|full|ultra] [--grass-range P] [--car-lod-distance P] [--fog-strength P] [--god-rays P] [--sun-beams P] [--car-colours R,G,B/R,G,B/R,G,B] [--car-finish gloss|metallic|pearl[,F,F]]] [(--net-server HOST[:PORT] | --net-host PORT) (--net-create NAME [--net-track N] [--net-laps N] [--net-min-players N] [--net-weather dry|light|heavy|random] | --net-join NAME) [--net-password P] [--net-lag MS] [--net-loss PERCENT] [--net-cut AT_MS,LEN_MS] [--net-seat-file F] | --net-rejoin F [--net-seat-file F]] [--multi-state NAME] [--multi-server HOST[:PORT] [--multi-race [--persist]]] [--multi-rejoin yes|no] | --menu-walk SCREEN --keys ... [--max-frame-ms N] [--ui-check] [the shot's graphics flags] | --film SCREEN out.mp4 [--keys ...] [--replay F.mhr] [--film-seconds S] [--film-music on|off] [--film-codec h264|hevc|nvenc|png|edit] [--settings FILE] [the shot's flags] | --card-art DIR";
 
 struct Args {
     root: PathBuf,
@@ -91,6 +102,10 @@ struct Args {
     ghost: Option<PathBuf>,
     save_ghost: Option<PathBuf>,
     autopilot: bool,
+    /// `--perf`: the FPS counter (#545) shown, fed 1/60 s per frame
+    perf: bool,
+    /// `--perf-frames`: made-up frames for the FPS counter (#545)
+    perf_frames: Option<motorview::frame_stats::Profile>,
     /// DEBUG (#719): `--emblem P[@S]`, the shot's player finished in place P (1..3) S seconds ago (`pretend_finish`)
     emblem: Option<(usize, f32)>,
     /// DEBUG: start the race through the loading screen and its worker thread (#335), as the window does
@@ -127,8 +142,9 @@ struct Args {
     ai_style: Option<motor_sim::AiStyle>,
     /// #201 `--weather dry|light|rain`: every offline race's weather, instead of the Random weather roll
     weather: Option<motor_sim::Weather>,
-    /// #201 phase 7 `--lightning T`: one extra lightning strike at race time T, straight ahead (a wet race; sound too)
-    lightning: Option<f32>,
+    /// #201 phase 7 `--lightning T[,cloud]`: one extra lightning strike at race time T, straight ahead (a wet race; sound too;
+    /// #810: `cloud` = sheet lightning)
+    lightning: Option<motorview::lightning::Force>,
     /// MotionBlur on (the race shot renders its last frames to build the history)
     motion_blur: bool,
     car_shading: Option<CarShading>,
@@ -179,6 +195,12 @@ struct Args {
     rt_fog_beams: Option<bool>,
     /// `--rt-ao on|off` (#742): REMASTER ray-traced ambient occlusion (with Ambient occlusion on)
     rt_ao: Option<bool>,
+    /// `--rt-glare on|off` (#798 phase 2): REMASTER the sun mirrored by the building glass (with Glass reflections on)
+    rt_glare: Option<bool>,
+    /// `--rt-car-glare on|off` (#800 phase 2): REMASTER the sun mirrored by the generated cars' windows
+    rt_car_glare: Option<bool>,
+    /// `--rt-emissive on|off` (#842 phase 2): REMASTER the signs and lit windows light their surroundings
+    rt_emissive: Option<bool>,
     /// `--rt-softness P`, `--rt-refl-distance M`, `--rt-ao-reach M` (#760 phase 2): REMASTER ray tracing values (%, m, cm
     /// once parsed)
     rt_softness: Option<u32>,
@@ -208,6 +230,10 @@ struct Args {
     car_lod_distance: Option<u32>,
     /// `--fog-strength`: REMASTER fog strength, percent
     fog_strength: Option<u32>,
+    /// `--god-rays`: REMASTER Dynamic sky god rays, percent of the track's (#836)
+    god_rays: Option<u32>,
+    /// `--sun-beams`: REMASTER sun beams under cover, percent of the track's dust (#839)
+    sun_beams: Option<u32>,
     /// `--water-reflect`: REMASTER water reflections, true = the scene (SSR), false = the sky only
     water_ssr: Option<bool>,
     /// REMASTER glass curtain walls (#626): `--glass off|reflective|ssr` (`on` = ssr)
@@ -216,6 +242,10 @@ struct Args {
     texture_pack: Option<bool>,
     /// `--water`: REMASTER water surfaces on/off (off: the original water textures)
     water: Option<bool>,
+    /// `--car-water simple|full` (#770 phase 5)
+    car_water: Option<bool>,
+    /// `--rain-detail simple|full` (#774 phase 4)
+    rain_full: Option<bool>,
     /// `--trees`: DEBUG REMASTER tree models on (#389; the default is off: the original tree cards)
     trees: Option<bool>,
     shadow_quality: Option<ShadowQuality>,
@@ -224,6 +254,18 @@ struct Args {
     bench: usize,
     /// `--menu-walk SCREEN`: the menus on the window's path, in real time (#571), instead of a shot
     walk: bool,
+    /// `--film SCREEN OUT` (#614): the shot's start, then `--keys` filmed at 60 fps with the game's sound, into a video
+    film: bool,
+    /// `--film-music on|off`: the CD music (and Menyloop.wav) in the film; off by default (the original's soundtrack)
+    film_music: bool,
+    /// `--film-codec h264|hevc|nvenc|png|edit` (Cine's encoders; png = a PNG sequence and audio.wav, edit = key frames every 0.5 s)
+    film_codec: motorview::cine_render::Codec,
+    /// `--film-seconds S`: the film stops after S seconds (else at the end of the keys, a replay at its end)
+    film_seconds: Option<f32>,
+    /// `--settings FILE` (#614): a shot or film starts from that settings.cfg instead of the defaults (the flags still win)
+    settings_file: Option<PathBuf>,
+    /// `--sim-seconds` was given: a film starts that far in (else at once)
+    sim_given: bool,
     /// `--max-frame-ms N`: the walk fails when a key's handler or a frame after the first takes longer
     max_frame_ms: Option<f64>,
     /// --bench-move: step the race between the bench frames (camera and car motion for the blur)
@@ -286,6 +328,8 @@ struct Args {
     font_specimen: Option<PathBuf>,
     /// REMASTER: write the glass rev meter at three fills (9.21 phase 4) instead of a shot
     rev_meter_sheet: Option<PathBuf>,
+    /// #784: write the Discord poster's art pack (car renders, track maps, art.txt) into this folder instead of a shot
+    card_art: Option<PathBuf>,
     /// REMASTER: the rev meter's tune (--rev-meter, 8 percentages as in RevMeterTune)
     rev_meter: Option<motorview::revmeter::RevMeterTune>,
     /// keys pressed before the screenshot (left,right,up,down,enter,esc)
@@ -334,7 +378,7 @@ struct Args {
 
 fn parse_args() -> Result<Args, String> {
     let mut it = std::env::args().skip(1);
-    let mut a = Args { root: PathBuf::new(), shot: None, size: (1280, 800), car: 1, track: 1, sim_seconds: 20.0, place: None, club_seen: false, frame_hz: 60.0, demo: false, attract: false, track_given: false, idle: None, replay: None, playback: None, save_replay: None, ghost_demo: None, save_demo: None, ghost: None, save_ghost: None, autopilot: false, emblem: None, threaded_load: false, cancel_load: false, cancel_upload: false, time_attack: false, sector_sample: None, chat_sample: None, knockout: false, laps: None, league: false, league_div: None, locked: None, league_name: None, season_end: None, stats: None, stats_page: 0, mirror: false, difficulty: None, ai_style: None, weather: None, lightning: None, motion_blur: false, car_shading: None, car_detail: None, remaster: false, msaa: None, render_aa: None, post_aa: None, grade: false, no_hdr: false, tonemap: None, smooth_halos: None, fog_style: None, fog_tune: None, sky: None, sky_time: None, sky_exposure: None, sky_yaw: None, night: None, time: None, day_minutes: None, no_sky_sun: false, no_sky_ambient: false, sky_ambient_tint: None, smooth_flares: None, retro_signs: None, rt_reflections: None, rt_shadows: None, rt_sun_shadows: None, rt_lamp_shadows: None, rt_fog_beams: None, rt_ao: None, rt_softness: None, rt_refl_distance: None, rt_ao_reach: None, car_shadows: None, velocity_blur: None, skids: None, ssao: None, generated_cars: None, no_fill: false, no_intro: false, prefetch: false, light_shadows: None, grass: None, grass_range: None, car_lod_distance: None, fog_strength: None, water_ssr: None, glass: None, local_light: None, texture_pack: None, water: None, trees: None, shadow_quality: None, cloud_quality: None, bench: 0, bench_move: false, bench_live: false, walk: false, max_frame_ms: None, modern_hud: None, name_plates: None, units: None, modern_menu: None, menu_stretch: None, hud: Default::default(), hud_edit: None, hud_mouse: None, exposure: None, bloom: None, view_distance: None, car_colours: None, car_finish: None, free_look: None, orbit: None, record_audio: None, acoustics: None, engine_sound: Default::default(), tune: Vec::new(), engine_character: Vec::new(), menu_time: 0.5, leave_time: None, pause_hold: None, load_progress: None, car_reveal: None, mode_dissolve: None, confirm_exit: false, save_requester: None, cheats: None, keep_display: false, glyphs: None, font_specimen: None, rev_meter_sheet: None, rev_meter: None, keys: Vec::new(), type_text: None, hiscores: None, leagues: None, demos: None, compare: None, compare_car: [None, None], compare_lap: [None, None], analysis_overlay: None, analysis_drop: None, player_name: None, team: None, sound_devices: None, sound_device: None, car_given: false, multi_state: None, multi_server: Vec::new(), multi_race: false, multi_results_esc: None, multi_rejoin: None, persist: false, net: Default::default(), log_level: None, crash_notice: None, no_rt: false };
+    let mut a = Args { root: PathBuf::new(), shot: None, size: (1280, 800), car: 1, track: 1, sim_seconds: 20.0, place: None, club_seen: false, frame_hz: 60.0, demo: false, attract: false, track_given: false, idle: None, replay: None, playback: None, save_replay: None, ghost_demo: None, save_demo: None, ghost: None, save_ghost: None, autopilot: false, perf: false, perf_frames: None, emblem: None, threaded_load: false, cancel_load: false, cancel_upload: false, time_attack: false, sector_sample: None, chat_sample: None, knockout: false, laps: None, league: false, league_div: None, locked: None, league_name: None, season_end: None, stats: None, stats_page: 0, mirror: false, difficulty: None, ai_style: None, weather: None, lightning: None, motion_blur: false, car_shading: None, car_detail: None, remaster: false, msaa: None, render_aa: None, post_aa: None, grade: false, no_hdr: false, tonemap: None, smooth_halos: None, fog_style: None, fog_tune: None, sky: None, sky_time: None, sky_exposure: None, sky_yaw: None, night: None, time: None, day_minutes: None, no_sky_sun: false, no_sky_ambient: false, sky_ambient_tint: None, smooth_flares: None, retro_signs: None, rt_reflections: None, rt_shadows: None, rt_sun_shadows: None, rt_lamp_shadows: None, rt_fog_beams: None, rt_ao: None, rt_glare: None, rt_car_glare: None, rt_emissive: None, rt_softness: None, rt_refl_distance: None, rt_ao_reach: None, car_shadows: None, velocity_blur: None, skids: None, ssao: None, generated_cars: None, no_fill: false, no_intro: false, prefetch: false, light_shadows: None, grass: None, grass_range: None, car_lod_distance: None, fog_strength: None, god_rays: None, sun_beams: None, water_ssr: None, glass: None, local_light: None, texture_pack: None, water: None, trees: None, car_water: None, rain_full: None, shadow_quality: None, cloud_quality: None, bench: 0, bench_move: false, bench_live: false, walk: false, film: false, film_music: false, film_codec: motorview::cine_render::Codec::H264, film_seconds: None, settings_file: None, sim_given: false, max_frame_ms: None, modern_hud: None, name_plates: None, units: None, modern_menu: None, menu_stretch: None, hud: Default::default(), hud_edit: None, hud_mouse: None, exposure: None, bloom: None, view_distance: None, car_colours: None, car_finish: None, free_look: None, orbit: None, record_audio: None, acoustics: None, engine_sound: Default::default(), tune: Vec::new(), engine_character: Vec::new(), menu_time: 0.5, leave_time: None, pause_hold: None, load_progress: None, car_reveal: None, mode_dissolve: None, confirm_exit: false, save_requester: None, cheats: None, keep_display: false, glyphs: None, font_specimen: None, rev_meter_sheet: None, card_art: None, rev_meter: None, keys: Vec::new(), type_text: None, hiscores: None, leagues: None, demos: None, compare: None, compare_car: [None, None], compare_lap: [None, None], analysis_overlay: None, analysis_drop: None, player_name: None, team: None, sound_devices: None, sound_device: None, car_given: false, multi_state: None, multi_server: Vec::new(), multi_race: false, multi_results_esc: None, multi_rejoin: None, persist: false, net: Default::default(), log_level: None, crash_notice: None, no_rt: false };
     let mut root = None;
     while let Some(x) = it.next() {
         let mut val = |n: &str| it.next().ok_or(format!("{n} needs a value"));
@@ -348,6 +392,19 @@ fn parse_args() -> Result<Args, String> {
                 let s = val("--menu-walk")?;
                 a.shot = Some((Screen::parse(&s).ok_or(format!("unknown screen {s}"))?, PathBuf::from("/dev/null")));
                 a.walk = true;
+            }
+            "--film" => {
+                let s = val("--film")?;
+                let screen = Screen::parse(&s).ok_or(format!("unknown screen {s}"))?;
+                a.shot = Some((screen, val("--film")?.into()));
+                a.film = true;
+            }
+            "--settings" => a.settings_file = Some(val("--settings")?.into()),
+            "--film-seconds" => a.film_seconds = Some(val("--film-seconds")?.parse().map_err(|_| "--film-seconds S")?),
+            "--film-music" => a.film_music = on_off("--film-music", &val("--film-music")?)?,
+            "--film-codec" => {
+                let v = val("--film-codec")?;
+                a.film_codec = motorview::cine_render::Codec::parse(&v).ok_or_else(|| format!("--film-codec: h264, hevc, nvenc, png or edit, not {v}"))?;
             }
             "--max-frame-ms" => a.max_frame_ms = Some(val("--max-frame-ms")?.parse().map_err(|_| "--max-frame-ms N")?),
             "--size" => {
@@ -365,7 +422,10 @@ fn parse_args() -> Result<Args, String> {
                 a.place = Some([v[0], v[1], v.get(2).copied().unwrap_or(0.0), v.get(3).copied().unwrap_or(100.0)]);
             }
             "--club-seen" => a.club_seen = true,
-            "--sim-seconds" => a.sim_seconds = val("--sim-seconds")?.parse().map_err(|_| "bad --sim-seconds")?,
+            "--sim-seconds" => {
+                a.sim_seconds = val("--sim-seconds")?.parse().map_err(|_| "bad --sim-seconds")?;
+                a.sim_given = true;
+            }
             "--frame-hz" => a.frame_hz = val("--frame-hz")?.parse::<f32>().ok().filter(|&h| (1.0..=1000.0).contains(&h)).ok_or("bad --frame-hz")?,
             "--demo" => a.demo = true,
             "--attract" => a.attract = true,
@@ -378,6 +438,24 @@ fn parse_args() -> Result<Args, String> {
             "--ghost" => a.ghost = Some(val("--ghost")?.into()),
             "--save-ghost" => a.save_ghost = Some(val("--save-ghost")?.into()),
             "--autopilot" => a.autopilot = true,
+            // #545: the FPS counter as with its key held, at a fixed 60 fps
+            "--perf" => a.perf = true,
+            // REMASTER (#545): the FPS counter piece of a shot: its style, the Modern card's parts, made-up frames
+            "--perf-style" => {
+                let v = val("--perf-style")?;
+                a.hud.perf_style = match v.as_str() {
+                    "original" => hud_layout::PerfStyle::Original,
+                    "modern" => hud_layout::PerfStyle::Modern,
+                    _ => return Err(format!("unknown --perf-style {v} (original|modern)")),
+                };
+            }
+            "--perf-controls" => a.hud.perf_controls = on_off("--perf-controls", &val("--perf-controls")?)?,
+            "--perf-scope" => a.hud.perf_scope = on_off("--perf-scope", &val("--perf-scope")?)?,
+            "--perf-back" => a.hud.perf_back = on_off("--perf-back", &val("--perf-back")?)?,
+            "--perf-frames" => {
+                let v = val("--perf-frames")?;
+                a.perf_frames = Some(motorview::frame_stats::Profile::parse(&v).ok_or(format!("unknown --perf-frames {v} (60|144|stutter|low)"))?);
+            }
             "--emblem" => {
                 let v = val("--emblem")?;
                 let (p, t) = v.split_once('@').unwrap_or((v.as_str(), "4"));
@@ -409,7 +487,7 @@ fn parse_args() -> Result<Args, String> {
                 });
             }
             "--ai-style" => a.ai_style = Some(motor_sim::AiStyle::parse(&val("--ai-style")?).ok_or("--ai-style classic|rivals")?),
-            "--lightning" => a.lightning = Some(val("--lightning")?.parse::<f32>().map_err(|_| "bad --lightning")?.max(0.0)),
+            "--lightning" => a.lightning = Some(motorview::lightning::Force::parse(&val("--lightning")?).ok_or("bad --lightning (T or T,cloud)")?),
             "--weather" => a.weather = Some(motor_sim::Weather::parse(&val("--weather")?).ok_or("--weather dry|light|rain")?),
             "--motion-blur" => a.motion_blur = true,
             "--car-detail" => {
@@ -487,8 +565,8 @@ fn parse_args() -> Result<Args, String> {
                     _ => return Err(format!("unknown flare style {v}")),
                 });
             }
-            // REMASTER ray tracing switches (#625, #742, #760)
-            "--rt-reflections" | "--rt-shadows" | "--rt-sun-shadows" | "--rt-lamp-shadows" | "--rt-fog-beams" | "--rt-ao" => {
+            // REMASTER ray tracing switches (#625, #742, #760, #798)
+            "--rt-reflections" | "--rt-shadows" | "--rt-sun-shadows" | "--rt-lamp-shadows" | "--rt-fog-beams" | "--rt-ao" | "--rt-glare" | "--rt-car-glare" | "--rt-emissive" => {
                 let v = val(x.as_str())?;
                 let on = Some(match v.to_ascii_lowercase().as_str() {
                     "on" => true,
@@ -501,6 +579,9 @@ fn parse_args() -> Result<Args, String> {
                     "--rt-sun-shadows" => a.rt_sun_shadows = on,
                     "--rt-lamp-shadows" => a.rt_lamp_shadows = on,
                     "--rt-fog-beams" => a.rt_fog_beams = on,
+                    "--rt-glare" => a.rt_glare = on,
+                    "--rt-car-glare" => a.rt_car_glare = on,
+                    "--rt-emissive" => a.rt_emissive = on,
                     _ => a.rt_ao = on,
                 }
             }
@@ -593,6 +674,14 @@ fn parse_args() -> Result<Args, String> {
                 let (lo, hi) = RemasterView::CAR_LOD_DISTANCE;
                 a.car_lod_distance = Some(val("--car-lod-distance")?.parse::<u32>().map_err(|e| e.to_string())?.clamp(lo, hi));
             }
+            "--god-rays" => {
+                let (lo, hi) = RemasterView::GOD_RAYS;
+                a.god_rays = Some(val("--god-rays")?.parse::<u32>().map_err(|e| e.to_string())?.clamp(lo, hi));
+            }
+            "--sun-beams" => {
+                let (lo, hi) = RemasterView::SUN_BEAMS;
+                a.sun_beams = Some(val("--sun-beams")?.parse::<u32>().map_err(|e| e.to_string())?.clamp(lo, hi));
+            }
             "--fog-strength" => {
                 let (lo, hi) = RemasterView::FOG_STRENGTH;
                 a.fog_strength = Some(val("--fog-strength")?.parse::<u32>().map_err(|e| e.to_string())?.clamp(lo, hi));
@@ -603,6 +692,22 @@ fn parse_args() -> Result<Args, String> {
                     "on" => true,
                     "off" => false,
                     _ => return Err(format!("unknown trees {v} (on|off)")),
+                });
+            }
+            "--car-water" => {
+                let v = val("--car-water")?;
+                a.car_water = Some(match v.to_ascii_lowercase().as_str() {
+                    "full" => true,
+                    "simple" => false,
+                    _ => return Err(format!("unknown car water {v} (simple|full)")),
+                });
+            }
+            "--rain-detail" => {
+                let v = val("--rain-detail")?;
+                a.rain_full = Some(match v.to_ascii_lowercase().as_str() {
+                    "full" => true,
+                    "simple" => false,
+                    _ => return Err(format!("unknown rain detail {v} (simple|full)")),
                 });
             }
             "--water" => {
@@ -651,6 +756,7 @@ fn parse_args() -> Result<Args, String> {
             }
             "--font-specimen" => a.font_specimen = Some(val("--font-specimen")?.into()),
             "--rev-meter-sheet" => a.rev_meter_sheet = Some(val("--rev-meter-sheet")?.into()),
+            "--card-art" => a.card_art = Some(val("--card-art")?.into()),
             "--rev-meter" => {
                 let v: Vec<u32> = val("--rev-meter")?.split(',').map(|x| x.trim().parse::<u32>().map_err(|e| e.to_string())).collect::<Result<_, _>>()?;
                 let v = <[u32; motorview::revmeter::RevMeterTune::FIELDS]>::try_from(v.as_slice()).map_err(|_| "--rev-meter wants 8 values: glow,inner,alpha,spec,bloom,thickness,depth,roundness".to_string())?;
@@ -985,6 +1091,10 @@ fn parse_args() -> Result<Args, String> {
             _ => return Err(format!("unexpected argument {x}\n{USAGE}")),
         }
     }
+    // a film of a race (a replay) starts at its first frame unless `--sim-seconds` skips into it
+    if a.film && !a.sim_given {
+        a.sim_seconds = 0.0;
+    }
     a.root = root.or_else(motor_data::fs::default_install_root).ok_or_else(|| format!("{}\n{USAGE}", motor_data::fs::NOT_FOUND))?;
     Ok(a)
 }
@@ -1095,6 +1205,15 @@ fn dissolve_alpha(p: f32) -> f64 {
 
 /// Multiplayer (#7): connect (and host) as the `--net-*` flags say; `--car` (else the settings' car), the settings'
 /// track and laps are what `--net-create` offers unless `--net-track` / `--net-laps` say otherwise.
+/// #786 a headless load wait's frame, drawn and dropped: a load that rehearses (a network race; with `--prefetch`
+/// every REMASTER load, #788) goes on only after drawing the race (`Game::load_frame_wanted`), which the window does
+/// every frame.
+fn load_frame(game: &Game, gpu: &Gpu, (w, h): (u32, u32)) {
+    if game.load_frame_wanted() {
+        drop(gpu.offscreen_submit(w, h, |g, enc, target, depth| game.render(g, enc, target, depth, (w, h))));
+    }
+}
+
 fn start_net(game: &mut Game, a: &Args) -> Result<(), String> {
     let s = &game.settings;
     let car = if a.car_given { a.car as u32 } else { game.cars[s.car].id };
@@ -1106,15 +1225,23 @@ fn start_net(game: &mut Game, a: &Args) -> Result<(), String> {
         net::init_player_key(hiscore::key_path(true));
     }
     game.net = Some(net::NetGame::start(&a.net, &a.root, car as u8, track as u8, laps as u8, &s.player_name, s.player_colour, game.horn_name())?);
+    // #835: the flags' player readies by itself: its profile goes first
+    game.net_send_profile(car as u8);
     Ok(())
 }
 
 fn shot(a: &Args, screen: Screen, path: &Path) -> Result<(), String> {
     let mut game = Game::new(a.root.clone());
+    // #614: the look of a saved settings.cfg (the trailer's films); everything below and the flags still win
+    if let Some(f) = &a.settings_file {
+        game.apply_settings_text(&std::fs::read_to_string(f).map_err(|e| format!("--settings {}: {e}", f.display()))?);
+    }
     game.prefetch = a.prefetch || a.walk;
     // the walk is the window's path: the screens open at once, the menu scene and the drive come from their workers (#543, #571)
     game.garage_wait = !a.walk;
     game.view_size = a.size;
+    game.perf.shot = a.perf;
+    game.perf.demo = a.perf_frames;
     // a results shot has no human unless `--autopilot` drives the human car (the YOU row)
     game.demo = a.demo || (matches!(screen, Screen::Results) && !a.autopilot);
     game.settings.cam.mirror = a.mirror;
@@ -1218,9 +1345,9 @@ fn shot(a: &Args, screen: Screen, path: &Path) -> Result<(), String> {
     r.retro_signs = a.retro_signs.unwrap_or(r.retro_signs);
     // #760: naming an effect On turns the master on; with the master off in the saved settings the effects not named stay
     // off, so exactly the named ones trace (as the flags did before the master)
-    if [a.rt_reflections, a.rt_shadows, a.rt_sun_shadows, a.rt_lamp_shadows, a.rt_fog_beams, a.rt_ao].contains(&Some(true)) {
+    if [a.rt_reflections, a.rt_shadows, a.rt_sun_shadows, a.rt_lamp_shadows, a.rt_fog_beams, a.rt_ao, a.rt_glare, a.rt_car_glare, a.rt_emissive].contains(&Some(true)) {
         if !r.rt {
-            (r.rt_reflections, r.rt_sun_shadows, r.rt_lamp_shadows, r.rt_fog_beams, r.rt_ao) = (false, false, false, false, false);
+            (r.rt_reflections, r.rt_sun_shadows, r.rt_lamp_shadows, r.rt_fog_beams, r.rt_ao, r.rt_glare, r.rt_car_glare, r.rt_emissive) = (false, false, false, false, false, false, false, false);
         }
         r.rt = true;
     }
@@ -1233,6 +1360,9 @@ fn shot(a: &Args, screen: Screen, path: &Path) -> Result<(), String> {
     r.rt_lamp_shadows = a.rt_lamp_shadows.unwrap_or(r.rt_lamp_shadows);
     r.rt_fog_beams = a.rt_fog_beams.unwrap_or(r.rt_fog_beams);
     r.rt_ao = a.rt_ao.unwrap_or(r.rt_ao);
+    r.rt_glare = a.rt_glare.unwrap_or(r.rt_glare);
+    r.rt_car_glare = a.rt_car_glare.unwrap_or(r.rt_car_glare);
+    r.rt_emissive = a.rt_emissive.unwrap_or(r.rt_emissive);
     r.rt_softness = a.rt_softness.unwrap_or(r.rt_softness);
     r.rt_refl_distance = a.rt_refl_distance.unwrap_or(r.rt_refl_distance);
     r.rt_ao_reach = a.rt_ao_reach.unwrap_or(r.rt_ao_reach);
@@ -1244,7 +1374,11 @@ fn shot(a: &Args, screen: Screen, path: &Path) -> Result<(), String> {
     r.grass_range = a.grass_range.unwrap_or(r.grass_range);
     r.car_lod_distance = a.car_lod_distance.unwrap_or(r.car_lod_distance);
     r.fog_strength = a.fog_strength.unwrap_or(r.fog_strength);
+    r.god_rays = a.god_rays.unwrap_or(r.god_rays);
+    r.sun_beams = a.sun_beams.unwrap_or(r.sun_beams);
     r.water = a.water.unwrap_or(r.water);
+    r.car_water = a.car_water.unwrap_or(r.car_water);
+    r.rain_full = a.rain_full.unwrap_or(r.rain_full);
     r.tree_models = a.trees.unwrap_or(r.tree_models);
     r.water_ssr = a.water_ssr.unwrap_or(r.water_ssr);
     r.glass = a.glass.unwrap_or(r.glass);
@@ -1370,9 +1504,10 @@ fn shot(a: &Args, screen: Screen, path: &Path) -> Result<(), String> {
                         k.press(&mut game);
                     }
                     let t0 = Instant::now();
-                    while game.screen != Screen::Race {
+                    while game.screen != Screen::Race || game.load_frame_wanted() {
                         game.update(dt, &HashSet::new());
                         game.prepare(&mut gpu);
+                        load_frame(&game, &gpu, a.size);
                         std::thread::sleep(Duration::from_millis(2));
                         if game.net.is_none() || t0.elapsed() > Duration::from_secs(NET_SHOT_WAIT_S) {
                             return Err(format!("the network race did not load (screen {:?})", game.screen));
@@ -1400,9 +1535,10 @@ fn shot(a: &Args, screen: Screen, path: &Path) -> Result<(), String> {
                         return Ok(());
                     }
                     game.key(KeyCode::Enter);
-                    while game.screen != Screen::Race {
+                    while game.screen != Screen::Race || game.load_frame_wanted() {
                         game.update(dt, &HashSet::new());
                         game.prepare(&mut gpu);
+                        load_frame(&game, &gpu, a.size);
                         std::thread::sleep(Duration::from_millis(2));
                         if game.net.is_none() || t0.elapsed() > Duration::from_secs(NET_SHOT_WAIT_S) {
                             return Err(format!("the network race did not load (screen {:?})", game.screen));
@@ -1412,9 +1548,10 @@ fn shot(a: &Args, screen: Screen, path: &Path) -> Result<(), String> {
                 None if a.net.wanted() => {
                     start_net(&mut game, a)?;
                     let t0 = Instant::now();
-                    while game.screen != Screen::Race {
+                    while game.screen != Screen::Race || game.load_frame_wanted() {
                         game.update(dt, &HashSet::new());
                         game.prepare(&mut gpu);
+                        load_frame(&game, &gpu, a.size);
                         std::thread::sleep(Duration::from_millis(2));
                         if game.net.is_none() || t0.elapsed() > Duration::from_secs(NET_SHOT_WAIT_S) {
                             return Err(format!("the network race did not load (screen {:?})", game.screen));
@@ -1450,6 +1587,7 @@ fn shot(a: &Args, screen: Screen, path: &Path) -> Result<(), String> {
                     while game.screen == Screen::Loading {
                         game.update(dt, &HashSet::new());
                         game.prepare(&mut gpu);
+                        load_frame(&game, &gpu, a.size);
                         std::thread::sleep(Duration::from_millis(2));
                     }
                     if game.race.is_none() {
@@ -1663,6 +1801,7 @@ fn shot(a: &Args, screen: Screen, path: &Path) -> Result<(), String> {
                 while game.screen == Screen::Loading {
                     game.update(dt, &HashSet::new());
                     game.prepare(&mut gpu);
+                    load_frame(&game, &gpu, a.size);
                     std::thread::sleep(Duration::from_millis(2));
                 }
                 if game.screen == Screen::Race {
@@ -1680,6 +1819,9 @@ fn shot(a: &Args, screen: Screen, path: &Path) -> Result<(), String> {
     }
     if a.walk {
         return menu_walk(&mut game, &mut gpu, a);
+    }
+    if a.film {
+        return film(&mut game, &mut gpu, a, path);
     }
     if a.prefetch {
         game.update(1.0 / 60.0, &Default::default()); // starts the menu scene's build, as the window's first frame does
@@ -1925,6 +2067,163 @@ fn menu_walk(game: &mut Game, gpu: &mut Gpu, a: &Args) -> Result<(), String> {
     }
 }
 
+/// `--film` frames per second (the window's 60 fps pace, the game's 1/60 s step).
+const FILM_FPS: u32 = 60;
+/// `--film`'s sound: 44.1 kHz stereo, `FILM_RATE / FILM_FPS` samples a frame (735, exact).
+const FILM_RATE: usize = 44100;
+
+/// `--film SCREEN OUT` (#614): the game's own frames (menus, HUD) and its sound, written to a video. The shot's start
+/// (its flags, the screen, a `--replay`, `--sim-seconds` into it), then the `--keys`: `wait:S` films S seconds, a key is
+/// pressed between two frames as the window presses it (held for one frame, so the race's camera keys work too), `f9`
+/// flips Classic / Remaster with the snapshot dissolve. A replay films on to its end after the keys (`--film-seconds`
+/// cuts it short). Fixed 1/60 s steps, the workers waited for as in a shot, the render clock pinned to the film's time,
+/// the sound mixed offline (the music waits for its decoder): a second run writes the same file. Not for a film that
+/// loads a race from the menus (the load runs on its worker, in real time).
+struct Film {
+    size: (u32, u32),
+    /// the render clock of the first frame (`--sim-seconds`)
+    t0: f32,
+    /// `--film-seconds` in frames
+    max: usize,
+    /// frames drawn
+    n: usize,
+    /// the keys down for the next frame's update (a pressed key, one frame)
+    held: HashSet<KeyCode>,
+    /// the F9 dissolve: the old mode's picture and the frame it was taken before
+    dissolve: Option<(motorview::render::Snapshot, usize)>,
+    /// the frame drawn and not yet read back, and its number (one in flight: the GPU draws while the game steps)
+    pending: Option<(motorview::render::Readback, usize)>,
+    sink: Option<motorview::cine_render::Sink>,
+    sound: audio::GameAudio,
+    mixer: Arc<std::sync::Mutex<motor_audio::Mixer>>,
+    pcm: Vec<i16>,
+    buf: Vec<f32>,
+}
+
+impl Film {
+    /// One frame: the window's order (update, sound, prepare, render), the sound's share of it mixed. False when the
+    /// film is over: `--film-seconds` reached, or a watched replay ended in this step (nothing drawn: an .mhr went back
+    /// to the menu, a demo paused at its end).
+    fn frame(&mut self, game: &mut Game, gpu: &mut Gpu) -> Result<bool, String> {
+        const DT: f32 = 1.0 / FILM_FPS as f32;
+        if self.n >= self.max {
+            return Ok(false);
+        }
+        let watching = game.race.as_ref().is_some_and(|r| r.watch_running());
+        game.update(DT, &self.held);
+        self.held.clear();
+        if watching && !game.race.as_ref().is_some_and(|r| r.watch_running()) {
+            return Ok(false);
+        }
+        self.sound.sync(game, DT);
+        // the film's mix is the sound output (the Sound page shows no "No output device")
+        game.sound_silent = false;
+        self.mixer.lock().map_err(|e| e.to_string())?.render(&mut self.buf, 2);
+        self.pcm.extend(self.buf.iter().map(|&s| motor_audio::wav::to_pcm16(s)));
+        self.n += 1;
+        // the water, the wind and the clouds at the film's time, not the wall clock
+        gpu.pin_clock(Some(self.t0 + self.n as f32 * DT));
+        game.prepare(gpu);
+        let size = self.size;
+        ui_check(game, size);
+        // design choice (09-remaster 9.1 rule 2): the window's F9 dissolve, timed in frames
+        let fade = self.dissolve.as_ref().and_then(|(snap, at)| {
+            let p = (self.n - at) as f32 / (DISSOLVE_SECS * FILM_FPS as f32);
+            (p < 1.0).then(|| (snap, dissolve_alpha(p)))
+        });
+        let rb = gpu.offscreen_submit(size.0, size.1, |g, enc, target, depth| {
+            game.render(g, enc, target, depth, size);
+            if let Some((snap, alpha)) = fade {
+                g.draw_dissolve(enc, target, snap, alpha);
+            }
+        });
+        if fade.is_none() {
+            self.dissolve = None;
+        }
+        if let Some(p) = self.pending.replace((rb, self.n - 1)) {
+            self.write(gpu, p)?;
+        }
+        if self.n.is_multiple_of(10 * FILM_FPS as usize) {
+            println!("film: {} s, {:?}", self.n / FILM_FPS as usize, game.screen);
+        }
+        Ok(true)
+    }
+
+    /// A drawn frame read back into the video.
+    fn write(&mut self, gpu: &Gpu, (rb, n): (motorview::render::Readback, usize)) -> Result<(), String> {
+        let px = gpu.read(rb);
+        self.sink.as_mut().ok_or("film: the video is closed")?.write(n, self.size, &px)
+    }
+
+    /// One `--keys` entry, as the window takes it.
+    fn press(&mut self, k: &ShotKey, game: &mut Game, gpu: &mut Gpu) -> Result<bool, String> {
+        match k {
+            ShotKey::Wait(s) => {
+                for _ in 0..(s * FILM_FPS as f32).round() as usize {
+                    if !self.frame(game, gpu)? {
+                        return Ok(false);
+                    }
+                }
+            }
+            // the window's F9 with Dissolve (`App::capture_dissolve`): the old mode's frame first
+            ShotKey::Mode => {
+                if game.is_render_mode_key(KeyCode::F9) {
+                    let (w, h) = self.size;
+                    game.prepare(gpu);
+                    let snap = gpu.snapshot_target(w, h);
+                    let depth = gpu.depth_view(w, h);
+                    let mut enc = gpu.device.create_command_encoder(&Default::default());
+                    game.render(gpu, &mut enc, &snap.view, &depth, (w, h));
+                    gpu.queue.submit([enc.finish()]);
+                    self.dissolve = Some((snap, self.n));
+                    game.toggle_render_mode();
+                }
+            }
+            // down for the next update too (the race's controls: cameras), as a key press in the window is
+            ShotKey::Key(c) => {
+                self.held.insert(*c);
+                k.press(game);
+            }
+            k => k.press(game),
+        }
+        Ok(true)
+    }
+}
+
+fn film(game: &mut Game, gpu: &mut Gpu, a: &Args, out: &Path) -> Result<(), String> {
+    // the clouds move with the film's clock (a shot holds them at --sim-seconds)
+    game.settings.view.remaster.sky_time = a.sky_time;
+    game.filming = true;
+    let audio = motor_audio::Audio::silent();
+    let mixer = audio.mixer.clone();
+    // #490: the music waits for its decoder thread, so the file is the same every run
+    audio.with(|m| m.offline = true);
+    let mut sound = audio::GameAudio::new(&a.root, audio, None);
+    sound.no_music = !a.film_music;
+    let sink = motorview::cine_render::Sink::open(out, a.size, FILM_FPS, a.film_codec, true)?;
+    let mut f = Film { size: a.size, t0: a.sim_seconds, max: a.film_seconds.map_or(usize::MAX, |s| (s * FILM_FPS as f32).round() as usize), n: 0, held: HashSet::new(), dissolve: None, pending: None, sink: Some(sink), sound, mixer, pcm: Vec::new(), buf: vec![0.0; 2 * FILM_RATE / FILM_FPS as usize] };
+    // the first frame shows the start screen, before any key
+    let mut on = f.frame(game, gpu)?;
+    for k in &a.keys {
+        if !on {
+            println!("film: over before the last keys (the replay's end or --film-seconds)");
+            break;
+        }
+        on = f.press(k, game, gpu)?;
+    }
+    // a replay plays to its end
+    while on && game.race.as_ref().is_some_and(|r| r.watch_running()) {
+        on = f.frame(game, gpu)?;
+    }
+    if let Some(p) = f.pending.take() {
+        f.write(gpu, p)?;
+    }
+    let secs = f.n as f32 / FILM_FPS as f32;
+    f.sink.take().ok_or("film: the video is closed")?.finish(Some(&f.pcm))?;
+    println!("wrote {}: {} frames ({secs:.2} s) at {}x{}, {} fps, ends on {:?}", out.display(), f.n, a.size.0, a.size.1, FILM_FPS, game.screen);
+    Ok(())
+}
+
 /// REMASTER: the modern HUD fonts (9.21) at a few sizes, styles and the fallback, drawn
 /// through the sharp HUD batch on the 480-tall HUD canvas.
 fn font_specimen(a: &Args, path: &Path) -> Result<(), String> {
@@ -1972,6 +2271,21 @@ fn font_specimen(a: &Args, path: &Path) -> Result<(), String> {
     png::write(path, w, h, &px).map_err(|e| e.to_string())?;
     println!("wrote {}", path.display());
     Ok(())
+}
+
+/// #784 the Discord poster's art pack: a headless game in REMASTER graphics with the modern menu and the default
+/// settings (as `--shot`), its garage scene drawn per car (`Game::write_card_art`, menu_modern/card_art.rs).
+fn card_art(a: &Args, dir: &Path) -> Result<(), String> {
+    let mut game = Game::new(a.root.clone());
+    game.garage_wait = true;
+    game.settings.view.mode = RenderMode::Remaster;
+    game.settings.view.remaster.modern_menu = true;
+    let inst = instance();
+    let adapter = pollster::block_on(inst.request_adapter(&Default::default())).map_err(|e| format!("no GPU adapter: {e}"))?;
+    let (dev, queue) = pollster::block_on(device(&adapter, false))?;
+    let mut gpu = Gpu::new(&adapter, dev, queue, wgpu::TextureFormat::Rgba8Unorm);
+    gpu.load_ui(&game.assets.atlas);
+    game.write_card_art(&mut gpu, dir)
 }
 
 /// REMASTER: the glass rev meter at fill 0.18 / 0.55 / 1.0 over the Blender preview's
@@ -2163,6 +2477,16 @@ impl App {
             return;
         }
         let Some(w) = self.window.clone() else { return };
+        // only vsync changed: reconfigure the surface, leave the window (fullscreen mode, size, place) alone
+        if self.applied.is_some_and(|a| Display { vsync: d.vsync, ..a } == d) {
+            if let (Some(s), Some(c), Some(g)) = (&self.surface, &mut self.config, &self.gpu) {
+                c.present_mode = present_mode(d.vsync);
+                s.configure(&g.device, c);
+            }
+            log::info!(target: "render", "display: vsync {}", if d.vsync { "on" } else { "off" });
+            self.applied = Some(d);
+            return;
+        }
         let mon = self.monitors.get(self.game.monitor()).cloned().or_else(|| w.current_monitor());
         let size = winit::dpi::PhysicalSize::new(d.size.0, d.size.1);
         let moved = self.applied.is_some_and(|a| a.monitor != d.monitor);
@@ -2326,7 +2650,15 @@ impl ApplicationHandler for App {
         log::info!(target: "render", "gpu: {} ({:?}, vendor {:#06x} device {:#06x}), {:?}, driver {} {}", info.name, info.device_type, info.vendor, info.device, info.backend, info.driver, info.driver_info);
         // (Wayland does not say which screen the window is on: no refresh rate then)
         let refresh = window.current_monitor().and_then(|m| m.refresh_rate_millihertz()).map_or(String::new(), |r| format!(", screen {:.2} Hz", r as f64 / 1000.0));
-        log::info!(target: "render", "surface: {}x{} {:?}, {:?}, window scale {}{refresh}", cfg.width, cfg.height, cfg.format, cfg.present_mode, window.scale_factor());
+        let offered = surface.get_capabilities(&adapter).present_modes;
+        log::info!(target: "render", "surface: {}x{} {:?}, {:?} (driver offers {:?}), window scale {}{refresh}", cfg.width, cfg.height, cfg.format, cfg.present_mode, offered, window.scale_factor());
+        // #790: a cap that does not divide the refresh rate shows frames for 2 or 3 refreshes in turn: fast scenery doubles
+        let limit = self.game.settings.fps_limit;
+        if let Some(hz) = window.current_monitor().and_then(|m| m.refresh_rate_millihertz()).map(|r| r as f64 / 1000.0) {
+            if limit != 0 && limit != front::FRAME_SCREEN && ((hz / limit as f64) - (hz / limit as f64).round()).abs() > 0.02 {
+                log::warn!(target: "render", "frame limit {limit} does not divide the screen's {hz:.0} Hz: uneven frame times; the Screen frame limit follows the screen");
+            }
+        }
         // wgpu's own error handler logs a validation error and panics: the panic hook writes the error and the backtrace
         self.game.render_device = info.name;
         let mut gpu = Gpu::new(&adapter, dev, queue, cfg.format);
@@ -2471,6 +2803,8 @@ impl ApplicationHandler for App {
                 }
                 self.poll_file_dialog();
                 self.game.update(dt, &self.keys);
+                // the FPS counter (#545) takes the frame's real length, not the clamped step
+                self.game.perf_frame(raw);
                 if self.dialog.is_none() && self.game.ana_take_browse() {
                     self.open_file_dialog();
                 }
@@ -2508,7 +2842,15 @@ impl ApplicationHandler for App {
     /// frame limit (presentation runs without vsync so 120/240 aren't capped at the monitor).
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         let Some(w) = &self.window else { return };
-        let limit = self.game.settings.fps_limit;
+        let mut limit = self.game.settings.fps_limit;
+        // the screen's own rate (#790): with vsync the present paces the game, without it a sleep limit at the refresh rate
+        if limit == front::FRAME_SCREEN {
+            limit = if self.game.settings.display.vsync {
+                0
+            } else {
+                w.current_monitor().and_then(|m| m.refresh_rate_millihertz()).map_or(60, |r| (r as f64 / 1000.0).round().max(30.0) as u32)
+            };
+        }
         if limit == 0 {
             el.set_control_flow(ControlFlow::Poll);
             w.request_redraw();
@@ -2558,9 +2900,11 @@ fn save_screenshot(format: wgpu::TextureFormat, w: u32, h: u32, px: &mut [u8]) {
 
 /// Vsync on: wait for the screen (the frame limit still caps below its rate); off: the frame
 /// limit alone paces the game, so 120/240 aren't capped at the monitor.
+/// Vsync on is strict `Fifo`, not `AutoVsync`: wgpu resolves `AutoVsync` to FifoRelaxed (adaptive vsync)
+/// where the driver offers it (NVIDIA on Vulkan), and that tears whenever a frame is late.
 fn present_mode(vsync: bool) -> wgpu::PresentMode {
     if vsync {
-        wgpu::PresentMode::AutoVsync
+        wgpu::PresentMode::Fifo
     } else {
         wgpu::PresentMode::AutoNoVsync
     }
@@ -2652,10 +2996,15 @@ fn record_audio(a: &Args, path: &Path) -> Result<(), String> {
         mixer.lock().map_err(|e| e.to_string())?.render(&mut buf, 2);
         pcm.extend(buf.iter().map(|&s| motor_audio::wav::to_pcm16(s)));
     }
+    let water = sound.water_stats();
     sound.stop_race();
     if !rolling.is_empty() {
         let list = rolling.iter().map(|&r| format!("{:.1}", r as f32 * dt)).collect::<Vec<_>>().join(", ");
         println!("train voices: {}, rolling {list} s", rolling.len());
+    }
+    // #776: the water sounds of the car heard and of the others (REMASTER, a wet race)
+    if let Some(w) = water.filter(|w| w.splashes + w.plunges + w.other_splashes + w.other_plunges > 0 || w.swish_s + w.wash_s + w.other_loop_s > 0.0) {
+        println!("water sounds: player {} splashes ({} plunges), swish {:.1} s, wash {:.1} s, deepest {:.1} mm; other cars {} splashes ({} plunges, {} held back), loops {:.1} car-s", w.splashes + w.plunges, w.plunges, w.swish_s, w.wash_s, w.deepest * 1000.0, w.other_splashes + w.other_plunges, w.other_plunges, w.other_held, w.other_loop_s);
     }
     if let Some((from, to)) = span {
         println!("rain loop under cover: {:.1} s (from {from:.1} s to {to:.1} s)", covered as f32 * dt);
@@ -2735,6 +3084,12 @@ fn main() {
     }
     if let Some(path) = &args.font_specimen {
         if let Err(e) = font_specimen(&args, path) {
+            die(1, &e);
+        }
+        return;
+    }
+    if let Some(dir) = &args.card_art {
+        if let Err(e) = card_art(&args, dir) {
             die(1, &e);
         }
         return;

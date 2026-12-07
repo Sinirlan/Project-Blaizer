@@ -21,6 +21,11 @@ pub const BLUR_STYLES: [&str; 2] = ["Classic", "Velocity"];
 pub const SKID_STYLES: [&str; 2] = ["Classic", "Detailed"];
 /// REMASTER car models (`RemasterView::generated_cars`, 09-remaster 9.20)
 pub const CAR_MODELS: [&str; 2] = ["Original", "Generated"];
+/// REMASTER car water (`RemasterView::car_water`, #770 phase 5): still beads only, or with the running drops
+pub const CAR_WATER: [&str; 2] = ["Simple", "Full"];
+/// REMASTER rain (`RemasterView::rain_full`, #774 phase 4): the near drops only, or with the distant rain, the wet air and
+/// the splashes
+pub const RAIN_DETAIL: [&str; 2] = ["Simple", "Full"];
 
 /// `Off` / `Nx` back to a level; bare numbers too (0 = off).
 pub fn parse_level(v: &str) -> Option<u32> {
@@ -94,6 +99,8 @@ pub fn apply<'a>(view: &mut View, k: &str, v: &'a str, rest: &mut SplitWhitespac
         "remasterpixelfog" => r.pixel_fog = on.unwrap_or(r.pixel_fog),
         "remastersigns" => r.retro_signs = on.unwrap_or(r.retro_signs),
         "remastercameradrops" => r.camera_drops = on.unwrap_or(r.camera_drops),
+        "remastercarwater" => r.car_water = pick(v, &CAR_WATER).map_or(r.car_water, |i| i == 1),
+        "remasterrain" => r.rain_full = pick(v, &RAIN_DETAIL).map_or(r.rain_full, |i| i == 1),
         "remasterworldfill" => r.world_fill = on.unwrap_or(r.world_fill),
         "remasterwater" => r.water = on.unwrap_or(r.water),
         "remasterwaterreflections" => r.water_ssr = on.unwrap_or(r.water_ssr),
@@ -104,6 +111,9 @@ pub fn apply<'a>(view: &mut View, k: &str, v: &'a str, rest: &mut SplitWhitespac
         "remasterrtlampshadows" => r.rt_lamp_shadows = on.unwrap_or(r.rt_lamp_shadows),
         "remasterrtfogbeams" => r.rt_fog_beams = on.unwrap_or(r.rt_fog_beams),
         "remasterrtao" => r.rt_ao = on.unwrap_or(r.rt_ao),
+        "remasterrtglare" => r.rt_glare = on.unwrap_or(r.rt_glare),
+        "remasterrtcarglare" => r.rt_car_glare = on.unwrap_or(r.rt_car_glare),
+        "remasterrtemissive" => r.rt_emissive = on.unwrap_or(r.rt_emissive),
         "remasterrtsoftness" => {
             let (lo, hi) = RemasterView::RT_SOFTNESS;
             r.rt_softness = n.map_or(r.rt_softness, |x| x.clamp(lo as i64, hi as i64) as u32);
@@ -132,6 +142,14 @@ pub fn apply<'a>(view: &mut View, k: &str, v: &'a str, rest: &mut SplitWhitespac
         "remasterfogstrength" => {
             let (lo, hi) = RemasterView::FOG_STRENGTH;
             r.fog_strength = n.map_or(r.fog_strength, |x| x.clamp(lo as i64, hi as i64) as u32);
+        }
+        "remastergodrays" => {
+            let (lo, hi) = RemasterView::GOD_RAYS;
+            r.god_rays = n.map_or(r.god_rays, |x| x.clamp(lo as i64, hi as i64) as u32);
+        }
+        "remastersunbeams" => {
+            let (lo, hi) = RemasterView::SUN_BEAMS;
+            r.sun_beams = n.map_or(r.sun_beams, |x| x.clamp(lo as i64, hi as i64) as u32);
         }
         "remasterclearcoat" => r.clear_coat = on.unwrap_or(r.clear_coat),
         "remastercolourgrade" => r.grade = u(100).unwrap_or(r.grade),
@@ -170,15 +188,19 @@ pub fn apply<'a>(view: &mut View, k: &str, v: &'a str, rest: &mut SplitWhitespac
     true
 }
 
-/// REMASTER ray tracing (#760): the game's fresh settings turn the master and all five effects on (`RemasterView::default`
+/// REMASTER ray tracing (#760): the game's fresh settings turn the master and all its effects on (`RemasterView::default`
 /// keeps them off, so headless shots, motorview without settings and tests stay untraced).
 pub fn rt_fresh(r: &mut RemasterView) {
-    (r.rt, r.rt_reflections, r.rt_sun_shadows, r.rt_lamp_shadows, r.rt_fog_beams, r.rt_ao) = (true, true, true, true, true, true);
+    (r.rt, r.rt_reflections, r.rt_sun_shadows, r.rt_lamp_shadows, r.rt_fog_beams, r.rt_ao, r.rt_glare) = (true, true, true, true, true, true, true);
+    (r.rt_car_glare, r.rt_emissive) = (true, true);
 }
 
 /// REMASTER ray tracing (#760): older settings files. Called after the file's lines are applied.
 /// - Phase 2: a file without `RemasterRtLampShadows` / `RemasterRtFogBeams` had one shadow switch, `RemasterRtShadows`, for
 ///   the sun, the lamps and the fog beams: each missing key takes its value.
+/// - #798 phase 2: a file without `RemasterRtGlare` takes the reflections' value (the glass glare is the sun mirrored).
+/// - #800 phase 2: a file without `RemasterRtCarGlare` takes the glass glare's value (as just settled).
+/// - #842 phase 5: a file without `RemasterRtEmissive` takes the lamp shadows' value (both are night lights).
 /// - Phase 1: a file written before the master switch (no `RemasterRt` line) holds the effects only, nearly always at 0.
 ///   Any effect on: the master is on and they stay as saved. All off: the master is off and the effects come up on, so one
 ///   flip of the master gives everything and the picture does not change on update.
@@ -190,12 +212,21 @@ pub fn migrate_rt(r: &mut RemasterView, text: &str) {
     if !has("remasterrtfogbeams") {
         r.rt_fog_beams = r.rt_sun_shadows;
     }
+    if !has("remasterrtglare") {
+        r.rt_glare = r.rt_reflections;
+    }
+    if !has("remasterrtcarglare") {
+        r.rt_car_glare = r.rt_glare;
+    }
+    if !has("remasterrtemissive") {
+        r.rt_emissive = r.rt_lamp_shadows;
+    }
     if has("remasterrt") {
         return;
     }
     r.rt = r.rt_reflections || r.rt_sun_shadows || r.rt_ao;
     if !r.rt {
-        (r.rt_reflections, r.rt_sun_shadows, r.rt_lamp_shadows, r.rt_fog_beams, r.rt_ao) = (true, true, true, true, true);
+        (r.rt_reflections, r.rt_sun_shadows, r.rt_lamp_shadows, r.rt_fog_beams, r.rt_ao, r.rt_glare, r.rt_car_glare, r.rt_emissive) = (true, true, true, true, true, true, true, true);
     }
 }
 
@@ -358,6 +389,63 @@ mod tests {
     }
 
     #[test]
+    fn car_water_is_simple_or_full() {
+        let water = |line: &str| {
+            let mut v = view();
+            parse(&mut v, PathBuf::new(), line);
+            v.remaster.car_water
+        };
+        assert!(water(""), "Full is the default");
+        assert!(!water("RemasterCarWater Simple\n"));
+        assert!(water("RemasterCarWater full\n"));
+        assert!(!water("RemasterCarWater Full\nRemasterCarWater simple\n"));
+        assert!(water("RemasterCarWater maybe\n"), "an unknown word keeps the value");
+    }
+
+    #[test]
+    fn rain_is_simple_or_full() {
+        let rain = |line: &str| {
+            let mut v = view();
+            parse(&mut v, PathBuf::new(), line);
+            v.remaster.rain_full
+        };
+        assert!(rain(""), "Full is the default");
+        assert!(!rain("RemasterRain Simple\n"));
+        assert!(rain("RemasterRain full\n"));
+        assert!(rain("RemasterRain maybe\n"), "an unknown word keeps the value");
+    }
+
+    /// #836: the god rays' percent, 100 for a file without the key, clamped to 0-200
+    #[test]
+    fn god_rays_percent() {
+        let rays = |line: &str| {
+            let mut v = view();
+            parse(&mut v, PathBuf::new(), line);
+            v.remaster.god_rays
+        };
+        assert_eq!(rays(""), 100, "an old file gets 100 %");
+        assert_eq!(rays("RemasterGodRays 0\n"), 0);
+        assert_eq!(rays("RemasterGodRays 150\n"), 150);
+        assert_eq!(rays("RemasterGodRays 900\n"), 200);
+        assert_eq!(rays("RemasterGodRays lots\n"), 100, "a non-number keeps the value");
+    }
+
+    /// #839: the sun beams' percent, 100 for a file without the key, clamped to 0-200
+    #[test]
+    fn sun_beams_percent() {
+        let beams = |line: &str| {
+            let mut v = view();
+            parse(&mut v, PathBuf::new(), line);
+            v.remaster.sun_beams
+        };
+        assert_eq!(beams(""), 100, "an old file gets 100 %");
+        assert_eq!(beams("RemasterSunBeams 0\n"), 0);
+        assert_eq!(beams("RemasterSunBeams 150\n"), 150);
+        assert_eq!(beams("RemasterSunBeams 900\n"), 200);
+        assert_eq!(beams("RemasterSunBeams lots\n"), 100, "a non-number keeps the value");
+    }
+
+    #[test]
     fn sky_source_and_the_old_hdri_key() {
         let sky = |text: &str| {
             let mut v = view();
@@ -433,6 +521,30 @@ mod tests {
         assert_eq!(rt("RemasterRt 1\nRemasterRtReflections 0\nRemasterRtShadows 1\nRemasterRtAo 0\n"), (true, false, true, true, true, false));
         // a phase 2 file keeps each switch as saved
         assert_eq!(rt("RemasterRt 1\nRemasterRtReflections 0\nRemasterRtShadows 1\nRemasterRtLampShadows 0\nRemasterRtFogBeams 1\nRemasterRtAo 0\n"), (true, false, true, false, true, false));
+        // #798 phase 2: the glass glare as saved, else as the reflections
+        let glare = |text: &str| {
+            let mut v = view();
+            parse(&mut v, PathBuf::new(), text);
+            v.remaster.rt_glare
+        };
+        assert!(glare("RemasterRt 1\nRemasterRtReflections 1\n") && !glare("RemasterRt 1\nRemasterRtReflections 0\n"));
+        assert!(!glare("RemasterRt 1\nRemasterRtReflections 1\nRemasterRtGlare 0\n") && glare("RemasterRt 1\nRemasterRtReflections 0\nRemasterRtGlare 1\n"));
+        // #800 phase 2: the car window glare as saved, else as the glass glare
+        let car = |text: &str| {
+            let mut v = view();
+            parse(&mut v, PathBuf::new(), text);
+            v.remaster.rt_car_glare
+        };
+        assert!(car("RemasterRt 1\nRemasterRtGlare 1\n") && !car("RemasterRt 1\nRemasterRtReflections 1\nRemasterRtGlare 0\n"));
+        assert!(!car("RemasterRt 1\nRemasterRtGlare 1\nRemasterRtCarGlare 0\n") && car("RemasterRt 1\nRemasterRtGlare 0\nRemasterRtCarGlare 1\n"));
+        // #842 phase 5: the sign and window light as saved, else as the lamp shadows
+        let emissive = |text: &str| {
+            let mut v = view();
+            parse(&mut v, PathBuf::new(), text);
+            v.remaster.rt_emissive
+        };
+        assert!(emissive("RemasterRt 1\nRemasterRtShadows 1\n") && !emissive("RemasterRt 1\nRemasterRtShadows 0\n"));
+        assert!(!emissive("RemasterRt 1\nRemasterRtShadows 1\nRemasterRtEmissive 0\n") && emissive("RemasterRt 1\nRemasterRtShadows 0\nRemasterRtEmissive 1\n"));
         // the values, clamped to their ranges
         let mut v = view();
         parse(&mut v, PathBuf::new(), "RemasterRtSoftness 250\nRemasterRtReflDistance 650\nRemasterRtAoReach 20\n");
@@ -442,7 +554,7 @@ mod tests {
         assert_eq!((r.rt_softness, r.rt_refl_distance, r.rt_ao_reach), (100, 400, 150), "the values the shaders had before the sliders");
         assert!(!r.traced_sun_shadows() && !r.traced_lamp_shadows() && !r.traced_fog_beams() && !r.traced_reflections() && !r.traced_ao());
         rt_fresh(&mut r);
-        assert!(r.traced_sun_shadows() && r.traced_lamp_shadows() && r.traced_fog_beams() && r.traced_reflections() && r.traced_ao());
+        assert!(r.traced_sun_shadows() && r.traced_lamp_shadows() && r.traced_fog_beams() && r.traced_reflections() && r.traced_ao() && r.traced_glare());
         r.rt = false;
         assert!(!r.traced_sun_shadows() && !r.traced_lamp_shadows() && !r.traced_fog_beams() && !r.traced_reflections() && !r.traced_ao());
         assert!(r.rt_sun_shadows && r.rt_lamp_shadows && r.rt_fog_beams && r.rt_reflections && r.rt_ao, "the master leaves the effects as they are");

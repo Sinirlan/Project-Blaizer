@@ -24,10 +24,13 @@ pub fn log_to_terminal() {
 pub mod cumulus;
 pub mod debug;
 pub mod drive;
+pub mod emitters;
 pub mod world_edit;
 pub mod fill_gizmo;
 pub mod fog;
+pub mod frame_stats;
 pub mod fx;
+pub mod carwater;
 pub mod grime;
 pub mod holo_emblem;
 pub mod lightning;
@@ -35,6 +38,7 @@ pub mod lightsplit;
 pub mod ghost;
 pub mod chat_cmd;
 pub mod loading;
+pub mod flat_ui;
 pub mod glass_ui;
 pub mod gui;
 pub mod icons;
@@ -50,10 +54,12 @@ pub mod png;
 pub mod previews;
 pub mod probes;
 pub mod race_audio;
+pub mod rain_motion;
 pub mod procgen;
 pub mod prop_models;
 pub mod render;
 pub mod revmeter;
+pub mod roadwater;
 pub mod rt;
 pub mod scene;
 pub mod shaders;
@@ -73,6 +79,7 @@ pub mod ui_sdf;
 pub mod ui_vector;
 pub mod view_settings;
 pub mod view_sound;
+pub mod viewer;
 pub mod wire;
 pub mod volfog;
 pub mod weather;
@@ -87,8 +94,9 @@ pub fn adapter_has_rt(adapter: &wgpu::Adapter) -> bool {
 }
 
 /// The most sampled textures one fragment stage of a renderer pipeline holds: the Remaster water layout (render.rs
-/// `water layout`: groups 0-2 = 14, plus 7 of its own = 21; the dynamic sky layout needs 18). The default wgpu limit is 16.
-pub const SAMPLED_TEXTURES_NEEDED: u32 = 21;
+/// `water layout`: groups 0-2 = 15 (#770 phase 4: the cars' running drops in group 1), plus 7 of its own = 22; the dynamic sky
+/// layout needs 19). The default wgpu limit is 16.
+pub const SAMPLED_TEXTURES_NEEDED: u32 = 22;
 
 /// Why this adapter cannot run the renderer, or `None`. OpenGL is not a supported backend (#738): its adapters offer 16
 /// sampled textures per stage, and the water layout, built in `Gpu::new` for every mode, needs `SAMPLED_TEXTURES_NEEDED`.

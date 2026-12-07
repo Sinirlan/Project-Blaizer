@@ -169,7 +169,7 @@ pub(super) fn wrap_text(b: &Batch, f: HudFont, st: &FontStyle, text: &str, max_w
 }
 
 /// `.card.panel`: the glass card a little darker under long text (the standings' fill).
-pub(super) fn glass_panel(m: &mut Mesh, d: Glass, rect: (f32, f32, f32, f32)) {
+pub(crate) fn glass_panel(m: &mut Mesh, d: Glass, rect: (f32, f32, f32, f32)) {
     m.fill(&vec::rounded_rect(rect.0, rect.1, rect.2, rect.3, d.d(12.0)), [6.0 / 255.0, 14.0 / 255.0, 28.0 / 255.0, 0.38], d.px);
     glass_card(m, d, rect, d.d(12.0), (0.11, 0.03), 0.36, (10.0, 26.0, 0.45), 0.35, None);
 }
@@ -984,7 +984,7 @@ impl Game {
     /// The info card: the tab's icon, the row's name and its place in the list, the help text and
     /// the row's value.
     #[allow(clippy::too_many_arguments)]
-    fn pause_info_card(&self, b: &mut Batch, d: Glass, items: &[PauseItem], sel: usize, tab: &str, icon: char, hud: Option<(&[usize], [bool; 15])>, why: Option<&str>, note: Option<String>, pulse: f32) {
+    fn pause_info_card(&self, b: &mut Batch, d: Glass, items: &[PauseItem], sel: usize, tab: &str, icon: char, hud: Option<(&[usize], [bool; 16])>, why: Option<&str>, note: Option<String>, pulse: f32) {
         let (ix, iy, iw, ih) = INFO_CARD;
         let (x, y) = (d.x(ix), d.y(iy));
         let mut m = Mesh::default();
@@ -1110,17 +1110,17 @@ impl Game {
     }
 
     /// Which pieces of the race screen the HUD shows with these settings, in `THUMB` order.
-    fn hud_pieces_shown(&self) -> [bool; 15] {
+    fn hud_pieces_shown(&self) -> [bool; 16] {
         let s = &self.settings;
         let h = s.hud.shown(s.info_detail);
         let on = |e| self.race.as_ref().is_none_or(|r| crate::hud::elem_shown(self, r, e)) && s.view.modern_hud();
-        [h.cluster, h.clocks[0], h.clocks[1], h.clocks[2], h.lap, h.pos, map_row(s) > 0, h.proximity && s.view.modern_hud(), s.name_plates > 0, s.checkpoint_info > 0 && s.checkpoint_delay > 0 || s.hud.live_gaps && s.checkpoint_info > 0 && s.view.modern_hud(), s.hud.lap_delay > 0 && s.view.modern_hud(), on(HudElem::Countdown), on(HudElem::WrongWay), on(HudElem::ModeTags), on(HudElem::Chat)]
+        [h.cluster, h.clocks[0], h.clocks[1], h.clocks[2], h.lap, h.pos, map_row(s) > 0, h.proximity && s.view.modern_hud(), s.name_plates > 0, s.checkpoint_info > 0 && s.checkpoint_delay > 0 || s.hud.live_gaps && s.checkpoint_info > 0 && s.view.modern_hud(), s.hud.lap_delay > 0 && s.view.modern_hud(), on(HudElem::Countdown), on(HudElem::WrongWay), on(HudElem::ModeTags), on(HudElem::Chat), on(HudElem::Perf)]
     }
 
     /// `hudPreviewHTML`: a thumbnail of the race screen in the window's shape, at most `w` canvas px wide at (x, y), with
     /// a box per HUD piece where the player's layout puts it (#542 phase 3): orange when `lit` names it (the selected
     /// row changes it), solid when shown, dashed when hidden.
-    fn pause_hud_preview(&self, b: &mut Batch, d: Glass, (x, y, w): (f32, f32, f32), lit: &[usize], shown: [bool; 15]) {
+    fn pause_hud_preview(&self, b: &mut Batch, d: Glass, (x, y, w): (f32, f32, f32), lit: &[usize], shown: [bool; 16]) {
         let (slot_h, u) = (w * 9.0 / 16.0, w / 1280.0);
         // the window's shape (#703: `layout_boxes` puts a 16:9 HUD box in its middle)
         let cw = Canvas::hud(self.view_size).w;
@@ -1246,7 +1246,7 @@ fn cap_font(d: Glass, h: f32) -> f32 {
 /// of that box as fractions x, y, width, height, and the label. The stack's rows are parts of the stack's box [APPROX:
 /// the fractions of the phase 3 table's old 236 x 248 area; the rows close up in the real HUD when one is hidden, the
 /// thumbnail keeps their places]. The arrows and the names are 3D / world labels: their boxes are where they usually are.
-const THUMB: [(HudElem, [f32; 4], &str); 15] = [
+const THUMB: [(HudElem, [f32; 4], &str); 16] = [
     (HudElem::Cluster, [0.0, 0.0, 1.0, 1.0], "SPEED"),
     (HudElem::Stack, [0.0, 0.0, 1.0, 38.0 / 248.0], "TOTAL"),
     (HudElem::Stack, [0.0, 42.0 / 248.0, 1.0, 38.0 / 248.0], "LAP TIME"),
@@ -1262,6 +1262,7 @@ const THUMB: [(HudElem, [f32; 4], &str); 15] = [
     (HudElem::WrongWay, [0.0, 0.0, 1.0, 1.0], "WRONG WAY"),
     (HudElem::ModeTags, [0.0, 0.0, 1.0, 1.0], "TAGS"),
     (HudElem::Chat, [0.0, 0.0, 1.0, 1.0], "CHAT"),
+    (HudElem::Perf, [0.0, 0.0, 1.0, 1.0], "FPS"),
 ];
 
 /// The 11 px caption style (`.cap`).

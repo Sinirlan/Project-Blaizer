@@ -15,7 +15,14 @@
 //! Phase 3: the clouds in the light. Every main frame `cs_shadow` marches what the clouds let through of the sun over
 //! an 8 km window of ground round the camera (`SHADE` square, the scene's group 0 binding 14, `Cumulus::shade_rows`);
 //! cars, props, the world, the water, the fog's sun glow and the volumetric fog look it up (shader.wgsl `cloud_sun`).
+//! The map's g channel is the sun disc's own visibility (full extinction, #798 phase 2c; `cloud_disc`): the glass glare and the
+//! panes' sun glint fade with it as a cloud passes the sun.
 //! A thin cirrus layer lies on a plane above the cumulus, marched into the map with them (`cumulus.wgsl` `cirrus`).
+//!
+//! God rays (#836 phase 3): radial streaks round the sun, made from a finished layer. While they are on, a layer is
+//! marched into a scratch layer (`raw`); when it is complete, `cs_rays` smears its openness outward from the sun into a
+//! polar **ray map** (`RAYS_W` angles round the sun x `RAYS_H` from it), `cs_ray_fan` keeps only what differs from angle
+//! to angle (the streaks), and `cs_ray_apply` writes the layer with them. Off, the march writes the layer itself.
 
 use std::cell::RefCell;
 
@@ -73,6 +80,10 @@ const CIRRUS_WRAP: f64 = 12800.0 * 4.0;
 const SHADE_HEIGHT_STEP: f32 = 10.0;
 /// The shadow lookup's slope along the sun is held under this (a sun on the horizon) [APPROX].
 const SHADE_SLOPE: f32 = 20.0;
+/// God rays (#836 phase 3): the ray map's size, angles round the sun x angles from the sun (`cumulus.wgsl` RAY_W, RAY_H),
+/// and the fan's workgroups are one a ring.
+const RAYS_W: u32 = 1024;
+const RAYS_H: u32 = 256;
 
 motor_tune::tunable! {
     /// Clouds: coarse march steps across the cloud layer along a ray; where there is cloud each is cut into four fine
@@ -204,6 +215,37 @@ motor_tune::tunable! {
     /// range: 0..1
     /// area: Graphics/Sky
     pub CIRRUS_SHADOW: f32 = 0.3;
+    /// God rays (#836 phase 3): how near the sun a gap in the clouds must be to throw a bright streak (an open sky's
+    /// weight falls to 1/e this far from the sun) [design choice; the god rays' values tuned from shots on Atlantika:
+    /// 15 lost the beams of clouds away from the sun, length and sector 40 made broad wedges, light 40 / dark 40 black
+    /// wedges behind the clouds].
+    /// range: 2..90
+    /// unit: degrees
+    /// area: Graphics/Sky
+    pub SHAFT_GLOW: f32 = 30.0;
+    /// God rays: how far a streak runs on past the cloud edge that throws it (to 1/e).
+    /// range: 2..90
+    /// unit: degrees
+    /// area: Graphics/Sky
+    pub SHAFT_LENGTH: f32 = 20.0;
+    /// God rays: the sector of angles round the sun a streak is measured against (what is the same over it cancels:
+    /// narrower keeps thinner beams, wider lets broad wedges through).
+    /// range: 2..180
+    /// unit: degrees
+    /// area: Graphics/Sky
+    pub SHAFT_SECTOR: f32 = 20.0;
+    /// God rays: the bright streaks' light, times the clear sky's brightness behind them.
+    /// range: 0..100
+    /// area: Graphics/Sky
+    pub SHAFT_LIGHT: f32 = 40.0;
+    /// God rays: how much the dark streaks behind the clouds darken the sky.
+    /// range: 0..40
+    /// area: Graphics/Sky
+    pub SHAFT_DARK: f32 = 8.0;
+    /// God rays: their share over a cloud (1 as over the open sky).
+    /// range: 0..1
+    /// area: Graphics/Sky
+    pub SHAFT_CLOUD: f32 = 0.4;
 }
 
 /// What the weather asks of the clouds. Today it is the track's recipe; the rain story (#201) will drive it.
@@ -250,6 +292,11 @@ pub struct Params {
     layers: [[f32; 4]; 9],
     /// rgb: a city's glow on the cloud bases (the recipe's `city_glow`, #439 phase 4)
     glow: [f32; 4],
+    /// god rays (#836), `CuU::shaft` and `shaft_march`: x the player's percent / 100 (`god_rays`; 0 = off), y the
+    /// recipe's GodRays (0 = off), z the gaps' glow round the sun, w a streak's length (rad); then the light, the
+    /// darkening, the fan's sector (rad), the share over a cloud
+    shaft: [f32; 4],
+    shaft_march: [f32; 4],
     /// the Cloud quality (#439 phase 4): the shadow map's march steps and the slices of the cloud map marched a frame
     shadow_steps: f32,
     slices: u32,
@@ -307,10 +354,20 @@ impl Params {
             cirrus_dir: [dir.x, dir.y, CIRRUS_OPACITY.get().clamp(0.0, 1.0), CIRRUS_SUN.get().clamp(0.0, 1.0)],
             layers,
             glow: [r.city_glow[0].max(0.0), r.city_glow[1].max(0.0), r.city_glow[2].max(0.0), 0.0],
+            shaft: [1.0, r.god_rays.max(0.0), SHAFT_GLOW.get().clamp(0.1, 180.0).to_radians(), SHAFT_LENGTH.get().clamp(0.1, 180.0).to_radians()],
+            shaft_march: [SHAFT_LIGHT.get().max(0.0), SHAFT_DARK.get().max(0.0), SHAFT_SECTOR.get().clamp(1.0, 358.0).to_radians(), SHAFT_CLOUD.get().clamp(0.0, 1.0)],
             shadow_steps: scaled(SHADOW_STEPS.get()).clamp(1.0, 256.0),
             slices: q.slices().clamp(1, SLICES),
             running: false,
         }
+    }
+
+    /// The same with the god rays at the player's `percent` (#836 phase 2, `RemasterView::god_rays`): a gain on what they
+    /// change in the sky, 100 = as the track has them, 0 = none.
+    pub fn god_rays(self, percent: u32) -> Self {
+        let mut shaft = self.shaft;
+        shaft[0] = percent as f32 / 100.0;
+        Params { shaft, ..self }
     }
 
     /// The same, for a running day (`running`).
@@ -331,6 +388,11 @@ impl Params {
     fn evolution(&self, time: f32) -> f32 {
         let speed = glam::Vec2::from(self.wind).length() as f64;
         (speed * time as f64 * EVOLUTION).rem_euclid(SHAPE_TILE) as f32
+    }
+
+    /// God rays are drawn (#836): a gain, a strength and a sun above the horizon.
+    fn shafts_on(&self) -> bool {
+        self.shaft[0] > 0.0 && self.shaft[1] > 0.0 && self.sun_dir[1] > 0.0
     }
 
     /// The cirrus' carry along the wind at `time` (s), wrapped at its tile.
@@ -365,6 +427,9 @@ struct CuU {
     filt: [f32; 4],
     profile: [f32; 4],
     glow: [f32; 4],
+    /// god rays (#836): `Params::shaft`, x 0 when they are off
+    shaft: [f32; 4],
+    shaft_march: [f32; 4],
 }
 
 impl CuU {
@@ -394,6 +459,8 @@ impl CuU {
             filt: p.layers[7],
             profile: p.layers[8],
             glow: p.glow,
+            shaft: if p.shafts_on() { p.shaft } else { [0.0; 4] },
+            shaft_march: p.shaft_march,
         }
     }
 }
@@ -463,7 +530,7 @@ pub struct Cumulus {
     march_bind: wgpu::BindGroup,
     /// group 1 of the march: slice 0..`SLICES`, then the whole layer
     slices: Vec<wgpu::BindGroup>,
-    /// group 2 of the march: the layer written
+    /// group 2 of the march: the layer written, then the scratch layer `raw` (god rays, index `LAYERS`)
     outs: Vec<wgpu::BindGroup>,
     compose: wgpu::ComputePipeline,
     /// per layer read
@@ -473,6 +540,10 @@ pub struct Cumulus {
     shadow: wgpu::ComputePipeline,
     /// groups 0, 1 and 2 of `cs_shadow`
     shadow_binds: [wgpu::BindGroup; 3],
+    /// god rays (#836 phase 3): `cs_rays`, `cs_ray_fan` and `cs_ray_apply` with their group 0, and the apply's group 2
+    /// per layer written
+    rays: [(wgpu::ComputePipeline, wgpu::BindGroup); 3],
+    ray_outs: Vec<wgpu::BindGroup>,
     state: RefCell<State>,
 }
 
@@ -572,7 +643,23 @@ impl Cumulus {
         };
         let mut slices: Vec<wgpu::BindGroup> = (0..SLICES).map(|k| slice([SLICE_ORDER[k as usize] % STRIDE, SLICE_ORDER[k as usize] / STRIDE, STRIDE, 0])).collect();
         slices.push(slice([0, 0, 1, 0]));
-        let outs = (0..LAYERS).map(|k| bind(&march, 2, &[(0, R::TextureView(&layer(k)))])).collect();
+        // god rays (#836 phase 3): the scratch layer a layer is marched into while they are on, the ray map's smear (a
+        // buffer: read by `textureLoad`-like index only) and its streaks (sampled, so a filterable format)
+        let raw = tex("sky cloud map raw", (MAP, MAP, 1), d2, FORMAT).create_view(&Default::default());
+        let mut outs: Vec<wgpu::BindGroup> = (0..LAYERS).map(|k| bind(&march, 2, &[(0, R::TextureView(&layer(k)))])).collect();
+        outs.push(bind(&march, 2, &[(0, R::TextureView(&raw))]));
+        let smear = device.create_buffer(&wgpu::BufferDescriptor { label: Some("sky cloud ray smear"), size: (RAYS_W * RAYS_H * 8) as u64, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false });
+        let streaks = tex("sky cloud rays", (RAYS_W, RAYS_H, 1), d2, FORMAT).create_view(&Default::default());
+        let rays = {
+            let p_rays = pipe("cs_rays");
+            let b_rays = bind(&p_rays, 0, &[(2, u.clone()), (8, R::Sampler(&clamp)), (9, R::TextureView(&raw)), (12, smear.as_entire_binding())]);
+            let p_fan = pipe("cs_ray_fan");
+            let b_fan = bind(&p_fan, 0, &[(2, u.clone()), (12, smear.as_entire_binding()), (13, R::TextureView(&streaks))]);
+            let p_apply = pipe("cs_ray_apply");
+            let b_apply = bind(&p_apply, 0, &[(2, u.clone()), (6, R::Sampler(&rep)), (7, R::TextureView(&clear)), (9, R::TextureView(&raw)), (14, R::TextureView(&streaks))]);
+            [(p_rays, b_rays), (p_fan, b_fan), (p_apply, b_apply)]
+        };
+        let ray_outs = (0..LAYERS).map(|k| bind(&rays[2].0, 2, &[(0, R::TextureView(&layer(k)))])).collect();
         let compose = pipe("cs_compose");
         let compose_binds = (0..LAYERS).map(|k| bind(&compose, 0, &[(2, u.clone()), (7, R::TextureView(&clear)), (8, R::Sampler(&clamp)), (9, R::TextureView(&layer(k))), (10, R::TextureView(&target))])).collect();
         let dome = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -589,7 +676,7 @@ impl Cumulus {
         ];
         log::debug!(target: "render", "dynamic sky clouds: set up in {:.1} ms", t0.elapsed().as_secs_f32() * 1000.0);
         let state = State { shown: None, back: Snap { origin: Vec3::ZERO, time: 0.0, layer: 1 }, slice: 0, params: None, last: (Vec3::ZERO, 0.0), force: false, shade: None };
-        Cumulus { uniform, march, march_bind, slices, outs, compose, compose_binds, dome, shade_uniform, shadow, shadow_binds, state: RefCell::new(state) }
+        Cumulus { uniform, march, march_bind, slices, outs, compose, compose_binds, dome, shade_uniform, shadow, shadow_binds, rays, ray_outs, state: RefCell::new(state) }
     }
 
     /// Group 3 of the Dynamic sky's pipeline: the map's layers and their sampler.
@@ -628,7 +715,8 @@ impl Cumulus {
             log::debug!(target: "render", "dynamic sky clouds: a whole layer ({why}, main {main}; camera moved {:.1} m, clock {:+.3} s)", cam.distance(st.last.0), time - st.last.1);
             let snap = Snap { origin: cam, time, layer: 0 };
             queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&CuU::new(p, cam, time)));
-            self.march_pass(&mut enc, SLICES as usize, 0);
+            self.march_pass(&mut enc, SLICES as usize, 0, p.shafts_on());
+            self.rays_pass(&mut enc, 0, p);
             (st.shown, st.back, st.slice) = (Some([snap; 2]), Snap { layer: 1, ..snap }, 0);
             composed = Some(0);
         } else {
@@ -636,12 +724,14 @@ impl Cumulus {
                 (st.back.origin, st.back.time) = (cam, time);
             }
             queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&CuU::new(p, st.back.origin, st.back.time)));
-            // the Cloud quality's slices a frame (no more than the layer has left)
+            // the Cloud quality's slices a frame (no more than the layer has left); with god rays into the scratch layer
+            // (a change of them is a change of `p`: a whole layer, so a layer is never half in each)
             for _ in 0..p.slices.min(SLICES - st.slice) {
-                self.march_pass(&mut enc, st.slice as usize, st.back.layer);
+                self.march_pass(&mut enc, st.slice as usize, st.back.layer, p.shafts_on());
                 st.slice += 1;
             }
             if st.slice == SLICES {
+                self.rays_pass(&mut enc, st.back.layer, p);
                 let [older, newer] = st.shown.expect("a layer is shown");
                 // the layer neither shown as the newer one nor just marched
                 let free = (0..LAYERS).find(|&k| k != newer.layer && k != st.back.layer).unwrap_or(older.layer);
@@ -679,13 +769,32 @@ impl Cumulus {
         (st.params, st.last, st.force) = (Some(*p), (cam, time), false);
     }
 
-    /// `which`: a slice, or `SLICES` for every texel.
-    fn march_pass(&self, enc: &mut wgpu::CommandEncoder, which: usize, layer: usize) {
+    /// God rays (#836 phase 3): the scratch layer, finished, into the layer `layer` with its streaks, when they are on.
+    fn rays_pass(&self, enc: &mut wgpu::CommandEncoder, layer: usize, p: &Params) {
+        if !p.shafts_on() {
+            return;
+        }
+        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("sky cloud god rays"), timestamp_writes: None });
+        let [(rays, b_rays), (fan, b_fan), (apply, b_apply)] = &self.rays;
+        pass.set_pipeline(rays);
+        pass.set_bind_group(0, b_rays, &[]);
+        pass.dispatch_workgroups(RAYS_W.div_ceil(64), 1, 1);
+        pass.set_pipeline(fan);
+        pass.set_bind_group(0, b_fan, &[]);
+        pass.dispatch_workgroups(RAYS_H, 1, 1);
+        pass.set_pipeline(apply);
+        pass.set_bind_group(0, b_apply, &[]);
+        pass.set_bind_group(2, &self.ray_outs[layer], &[]);
+        pass.dispatch_workgroups(MAP.div_ceil(WORKGROUP), MAP.div_ceil(WORKGROUP), 1);
+    }
+
+    /// `which`: a slice, or `SLICES` for every texel; into the layer `layer`, or with `raw` into the scratch layer.
+    fn march_pass(&self, enc: &mut wgpu::CommandEncoder, which: usize, layer: usize, raw: bool) {
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("sky cloud march"), timestamp_writes: None });
         pass.set_pipeline(&self.march);
         pass.set_bind_group(0, &self.march_bind, &[]);
         pass.set_bind_group(1, &self.slices[which], &[]);
-        pass.set_bind_group(2, &self.outs[layer], &[]);
+        pass.set_bind_group(2, &self.outs[if raw { LAYERS } else { layer }], &[]);
         let side = if which == SLICES as usize { MAP } else { MAP / STRIDE };
         pass.dispatch_workgroups(side.div_ceil(WORKGROUP), side.div_ceil(WORKGROUP), 1);
     }
@@ -865,6 +974,26 @@ mod tests {
         let mean = v.iter().map(|&b| b as f32).sum::<f32>() / 64.0;
         assert!((m[72] as f32 - mean).abs() <= 1.0, "{} {mean}", m[72]);
         assert_eq!(mip_chain(SHAPE_BIN, SHAPE).len(), (0..=SHAPE.ilog2()).map(|k| ((SHAPE >> k) as usize).pow(3)).sum::<usize>());
+    }
+
+    /// #836: no strength or a sun under the horizon switches the god rays off (no ray passes, the march writes the layer
+    /// itself: byte-identical); the player's percent is the gain, the recipe's GodRays the strength, angles in radians
+    #[test]
+    fn god_rays_switch() {
+        let b = Baked { horizon: [0.0; 3], sh: [[0.0; 3]; 9], sun: [1.0; 3] };
+        let w = SkyWeather { coverage: 0.5, darkness: 0.0, density: 1.0, base_height: 1500.0, wind: [3.0, 4.0] };
+        let p = |g: f32, sun: [f32; 3]| Params::new(&Recipe { god_rays: g, ..Recipe::BASE }, &w, sun, &b, CloudQuality::Medium);
+        let up = Vec3::new(0.3, 0.6, -0.2).normalize().to_array();
+        assert!(p(1.0, up).shafts_on() && !p(0.0, up).shafts_on() && !p(1.0, [0.3, -0.1, 0.0]).shafts_on());
+        assert_eq!(CuU::new(&p(0.0, up), Vec3::ZERO, 0.0).shaft, [0.0; 4]);
+        assert!(!p(1.0, up).god_rays(0).shafts_on());
+        assert_eq!(p(1.0, up).god_rays(100), p(1.0, up));
+        let u = CuU::new(&p(0.5, up).god_rays(150), Vec3::ZERO, 0.0);
+        assert_eq!(&u.shaft[..2], &[1.5, 0.5]);
+        assert!((u.shaft[3] - SHAFT_LENGTH.get().to_radians()).abs() < 1e-6 && u.shaft_march[2] > 0.0 && u.shaft_march[2] < std::f32::consts::TAU);
+        // the fan's workgroup array and the buffer agree with the shader's sizes
+        let src = include_str!("cumulus.wgsl");
+        assert!(src.contains(&format!("const RAY_W: u32 = {RAYS_W}u;")) && src.contains(&format!("const RAY_H: u32 = {RAYS_H}u;")));
     }
 
     #[test]

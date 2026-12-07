@@ -39,6 +39,8 @@ pub struct GameAudio {
     honks: Vec<u32>,
     /// the id of the output the sound is on (#260): what the player picked on the Sound screen, None = the system default
     device: Option<String>,
+    /// `--film` (#614): the music (the CD tracks, Menyloop.wav, a movie's sound) at volume 0, the effects play on
+    pub no_music: bool,
 }
 
 /// The CD track numbers present in Music/, ascending.
@@ -101,13 +103,18 @@ impl GameAudio {
             log::info!(target: "audio", "music: {} CD tracks in Music/", cd.len());
         }
         let race = RaceAudio::new(root, audio.share());
-        GameAudio { audio, bank: Bank::new(root), menu: menu_events(root), music: None, race, cd, cd_playing: None, movie_sound: false, sfx: 0.8, mus: 0.7, amb: 0.8, horn_try: None, honks: Vec::new(), device }
+        GameAudio { audio, bank: Bank::new(root), menu: menu_events(root), music: None, race, cd, cd_playing: None, movie_sound: false, sfx: 0.8, mus: 0.7, amb: 0.8, horn_try: None, honks: Vec::new(), device, no_music: false }
     }
 
 
     /// Rain (#648): how open to the sky the race's listener is (`RaceAudio::rain_open`), for `--record-audio`'s report
     pub fn rain_open(&self) -> Option<f32> {
         self.race.rain_open()
+    }
+
+    /// REMASTER (#776): what the water sounds did in this race, for `--record-audio`'s report.
+    pub fn water_stats(&self) -> Option<motorview::race_audio::WaterStats> {
+        self.race.water_stats()
     }
 
     /// REMASTER Acoustics (#752): the space the race's listener is in and the probe's mean cost (µs a frame), for
@@ -171,6 +178,9 @@ impl GameAudio {
         game.sound_silent = !self.audio.has_device();
         let pct = |v: u32| v.min(100) as f32 / 100.0;
         (self.sfx, self.mus, self.amb) = (pct(game.settings.vol_sfx), pct(game.settings.vol_music), pct(game.settings.vol_ambient));
+        if self.no_music {
+            self.mus = 0.0;
+        }
         (self.race.sfx, self.race.amb) = (self.sfx, self.amb);
         for s in std::mem::take(&mut game.sfx) {
             match s {

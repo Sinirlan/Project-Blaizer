@@ -23,6 +23,29 @@ fn a_sample_survives_the_wire_within_the_block_quantisation() {
     }
 }
 
+/// #835: the profile goes to the server once per change: when it is set, and a controller that changed while driving
+/// with the next ready; the same profile again sends nothing.
+#[test]
+fn the_profile_is_sent_once_per_change() {
+    let net = MemNet::new();
+    let plan = NetPlan { server: MemNet::addr(0), create: false, session: String::new(), password: String::new(), track: 1, laps: 1, min_players: 2, car: 1, weather: WeatherPick::Dry, link: LinkOptions::default(), manual: true, rejoin: None, seat_file: None, daily: false };
+    let link: Box<dyn Link> = Box::new(net.link(MemNet::addr(1)));
+    let mut p = NetPlayer::new(Client::with_link(link, MemNet::addr(0), Identity::new("P1", [1, 2, 3])), plan);
+    let profile = Profile { team: "ABC".into(), manual: true, controller: Controller::Keyboard, paint: [[1, 2, 3]; 3] };
+    p.set_controller(Controller::Pad);
+    assert!(p.sent_profile.is_none(), "no profile yet: nothing to change");
+    p.set_profile(profile.clone());
+    assert_eq!(p.sent_profile, Some(profile.clone()));
+    // the device changes while driving: kept, not sent until the ready or the finish
+    p.set_controller(Controller::Pad);
+    assert_eq!(p.sent_profile, Some(profile.clone()));
+    p.set_ready(true);
+    assert_eq!(p.sent_profile.as_ref().map(|s| s.controller), Some(Controller::Pad));
+    let sent = p.sent_profile.clone();
+    p.set_ready(false);
+    assert_eq!(p.sent_profile, sent);
+}
+
 #[test]
 fn the_respawn_counter_counts_changes_of_its_byte() {
     let mut r = Respawns::default();

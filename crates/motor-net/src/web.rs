@@ -22,6 +22,10 @@
 //! - `GET /api/races/FILE`: public, the recording itself (`application/octet-stream`, `Content-Disposition:
 //!   attachment`). Only a name of the archive's own form (`archive::valid_name`), never a path; at most
 //!   `MAX_DOWNLOADS` at a time, each with `SEND_DEADLINE`.
+//! - `GET /api/records` and `/api/records/meta` (#816): public, the leaderboard (`records`), for another site to
+//!   pull; the contract is `docs/records-api.md`. `RecordsQuery` takes only the words, digits and commas it knows
+//!   (400 otherwise). These replies alone may be kept (`RECORDS_CACHE`) and carry an `ETag`: `If-None-Match` of it
+//!   is answered 304. 404 with `Records Off`.
 //!
 //! Off unless the program is told a port; the program binds it to localhost unless told an address.
 //!
@@ -78,8 +82,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::archive;
 use crate::config::{self, Edit, LogLevel, Settings};
 use crate::limit::{web_key, AddrLimits, Bucket, Known, Limits, NameLimits, Rate};
-use crate::proto::{Phase, TableRow};
-use crate::server::{Admin, Counters, DailyInfo, LiveConfig, LogLine, PlayerInfo, Remote, Snapshot};
+use crate::proto::{Phase, TableRow, CAR_MAX, TRACK_MAX};
+use crate::records::{Board, Kind, CAR_NAMES, TOP_MAX, TRACK_NAMES};
+use crate::server::{Admin, Counters, DailyInfo, LiveConfig, LogLine, PlayerFiles, PlayerInfo, Remote, Snapshot};
 use crate::users::{self, lock, name_problem, password_problem, start_expired, Account, Cost, Hasher, Role, Users};
 use crate::webauth::{self, may_edit, same, Caller, Sessions, UserCmd, KEY_PREFIX};
 
@@ -141,12 +146,21 @@ const SEND_PIECE: usize = 16 * 1024;
 const SEND_DEADLINE: Duration = Duration::from_secs(120);
 /// Log lines `/api/admin` gives, the newest.
 const LOG_SHOWN: usize = 200;
+/// How long a reply of `/api/records` may be kept (every other reply is `no-store`).
+const RECORDS_CACHE: &str = "public, max-age=60";
+/// The `api` of `/api/records`' JSON (`docs/records-api.md`): raised only when a field goes or changes its meaning.
+const RECORDS_API: u32 = 1;
 
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
 const APP_JS: &str = include_str!("../web/app.js");
 const STYLE_CSS: &str = include_str!("../web/style.css");
+// the tab icon (rack, re-notes/23-netcode.md "Web interface"): `/favicon.ico` 16 to 64 px, `/icon.png` 180 px; the dev unit's are blue
+const FAVICON: &[u8] = include_bytes!("../web/favicon.ico");
+const FAVICON_DEV: &[u8] = include_bytes!("../web/favicon-dev.ico");
+const ICON: &[u8] = include_bytes!("../web/icon.png");
+const ICON_DEV: &[u8] = include_bytes!("../web/icon-dev.png");
 
 /// What the program tells the web interface.
 #[derive(Debug, Clone)]
@@ -168,6 +182,8 @@ pub struct WebConfig {
     /// the names the page may be opened under besides IP addresses and `localhost` (`WebHosts`, #568), lower case,
     /// no trailing dot; a request for any other name is 421
     pub hosts: Vec<String>,
+    /// a development server (`WebDev`): the page's icon is the blue dev one
+    pub dev: bool,
     /// the settings file the owner token may change from the page (#634, `/api/settings`); `None` = no such page
     pub settings: Option<SettingsFile>,
 }
@@ -238,6 +254,8 @@ pub(crate) struct Web {
     known_sign_ins: Mutex<Bucket>,
     /// the `FAILURES` bucket and the lines it kept out since the last one it let through
     failures: Mutex<(Bucket, u64)>,
+    /// when the web interface started, ms since 1970: in the leaderboard's `ETag` (#816)
+    started_ms: u128,
     active: AtomicUsize,
     /// the requests under way of each `web_key` (`PER_ADDR_CONNS`), the proxy's address left out
     conns: Mutex<HashMap<IpAddr, usize>>,
@@ -313,6 +331,7 @@ impl Web {
             sign_ins: Mutex::new(Bucket::full(SIGN_INS, now)),
             known_sign_ins: Mutex::new(Bucket::full(KNOWN_SIGN_INS, now)),
             failures: Mutex::new((Bucket::full(FAILURES, now), 0)),
+            started_ms: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis()),
             active: AtomicUsize::new(0),
             conns: Mutex::default(),
             downloads: AtomicUsize::new(0),
@@ -434,9 +453,18 @@ impl Web {
             ("GET", "/" | "/index.html") => Reply::new(200, "text/html; charset=utf-8", INDEX_HTML.into()),
             ("GET", "/app.js") => Reply::new(200, "text/javascript; charset=utf-8", APP_JS.into()),
             ("GET", "/style.css") => Reply::new(200, "text/css; charset=utf-8", STYLE_CSS.into()),
+            ("GET", "/favicon.ico") => Reply::new(200, "image/x-icon", (if self.cfg.dev { FAVICON_DEV } else { FAVICON }).to_vec()),
+            ("GET", "/icon.png") => Reply::new(200, "image/png", (if self.cfg.dev { ICON_DEV } else { ICON }).to_vec()),
             ("GET", "/api/status") => Reply::json(200, public_status_json(&self.remote.snapshot(), self.accounts.is_some())),
             ("GET", "/api/races") => Reply::json(200, races_json(&self.cfg.record_dir.as_deref().map(archive::list).unwrap_or_default())),
             ("GET", p) if p.starts_with("/api/races/") => self.download(&p["/api/races/".len()..]),
+            // #816: the leaderboard, there only with `Records On`
+            (_, "/api/records" | "/api/records/meta") if self.remote.records().is_none() => Reply::text(404, reason(404)),
+            ("GET", "/api/records") => match RecordsQuery::parse(&req.query) {
+                Ok(query) => self.leaderboard(req, |board, top| records_json(board, &query, top)),
+                Err(why) => Reply::json(400, answer_json(false, why)),
+            },
+            ("GET", "/api/records/meta") => self.leaderboard(req, records_meta_json),
             // signing in and out and the accounts are there with an accounts file
             (_, "/api/login" | "/api/logout" | "/api/users" | "/api/password") if self.accounts.is_none() => Reply::text(404, reason(404)),
             ("POST", "/api/login") => self.login(req, ip, now),
@@ -469,7 +497,7 @@ impl Web {
                 Ok(caller) => self.owner_only(&caller, ip, now).unwrap_or_else(|| self.settings_edit(req, ip)),
                 Err(reply) => reply,
             },
-            (_, "/" | "/index.html" | "/app.js" | "/style.css" | "/api/status" | "/api/admin" | "/api/races" | "/api/login" | "/api/logout" | "/api/users" | "/api/password" | "/api/settings") => {
+            (_, "/" | "/index.html" | "/app.js" | "/style.css" | "/favicon.ico" | "/icon.png" | "/api/status" | "/api/admin" | "/api/races" | "/api/login" | "/api/logout" | "/api/users" | "/api/password" | "/api/settings" | "/api/records" | "/api/records/meta") => {
                 Reply::text(405, reason(405))
             }
             (_, p) if p.starts_with("/api/races/") => Reply::text(405, reason(405)),
@@ -485,6 +513,22 @@ impl Web {
             Ok(body) => Reply::new(200, "application/octet-stream", body).with_header(format!("Content-Disposition: attachment; filename=\"{}\"", archive::download_name(file))),
             Err(_) => Reply::text(404, reason(404)),
         }
+    }
+
+    /// A reply of the leaderboard (#816): `json` of the board and `RecordsTop`, or 304 when the caller has it
+    /// already. The `ETag` names this start of the web interface, the board's version (which starts again with the
+    /// server) and `RecordsTop` (which cuts the tables).
+    fn leaderboard(&self, req: &Request, json: impl FnOnce(&Board, usize) -> String) -> Reply {
+        let top = self.remote.records_top();
+        let Some(board) = self.remote.records() else { return Reply::text(404, reason(404)) };
+        let board = board.read().unwrap_or_else(|e| e.into_inner());
+        let tag = format!("\"{:x}-{}-{top}\"", self.started_ms, board.version());
+        let reply = if req.if_none_match.as_deref().is_some_and(|given| names_tag(given, &tag)) {
+            Reply::new(304, "application/json", Vec::new())
+        } else {
+            Reply::json(200, json(&board, top))
+        };
+        reply.cached(RECORDS_CACHE).with_header(format!("ETag: {tag}"))
     }
 
     /// Whether anybody could be let in at all: an owner token is set, or there is an account.
@@ -565,6 +609,9 @@ impl Web {
     /// `POST /api/admin`: one command, if the caller's role may send it.
     fn command(&self, caller: &Caller, req: &Request, ip: IpAddr, now: u64) -> Reply {
         let Ok(line) = std::str::from_utf8(&req.body) else { return Reply::json(400, answer_json(false, "the command is not UTF-8")) };
+        if let Some(word) = webauth::Word::of(line) {
+            return self.console_word(word, caller, ip, now);
+        }
         let cmd = match Admin::parse(line) {
             Ok(cmd) => cmd,
             Err(e) => return Reply::json(400, answer_json(false, &e)),
@@ -590,6 +637,25 @@ impl Web {
         match self.remote.admin(cmd) {
             Ok(done) => Reply::json(200, answer_json(true, &done)),
             Err(e) => Reply::json(400, answer_json(false, &e)),
+        }
+    }
+
+    /// #817: the console's own words, `status` and `help`: what the program's console prints, as the answer. They only
+    /// read, like `GET /api/admin`, so no log line; the rate limit is the commands'.
+    fn console_word(&self, word: webauth::Word, caller: &Caller, ip: IpAddr, now: u64) -> Reply {
+        if !caller.may(webauth::WORD_ROLE) {
+            self.note(ip, now, format!("web: {ip} may not use the console as {}", caller.label()));
+            return Reply::json(403, refused_json(&format!("the role {} may not do that", caller.role_word()), false));
+        }
+        if let Caller::Account { name, .. } = caller {
+            if !lock(&self.commands).take(now, name, COMMANDS) {
+                return too_many_commands();
+            }
+        }
+        match word {
+            webauth::Word::Status => Reply::json(200, answer_json(true, &self.remote.snapshot().to_string())),
+            webauth::Word::Help => Reply::json(200, answer_json(true, &webauth::help_text(caller))),
+            webauth::Word::Quit => Reply::json(400, answer_json(false, "quit works only on the server's own console")),
         }
     }
 
@@ -1175,6 +1241,10 @@ struct Request {
     method: String,
     /// without the query
     path: String,
+    /// what is after the `?`, as it came; empty without one
+    query: String,
+    /// `If-None-Match`, as it came
+    if_none_match: Option<String>,
     auth: Option<String>,
     /// the `Host` header: the name the client opened the page under (RFC 9112 3.2: there is exactly one)
     host: String,
@@ -1214,7 +1284,7 @@ fn read_request(r: &mut impl Read, deadline: Instant) -> Result<Request, u16> {
     if first.next().is_some() || method.is_empty() || !method.bytes().all(|b| b.is_ascii_uppercase()) || !target.starts_with('/') || !version.starts_with("HTTP/1.") {
         return Err(400);
     }
-    let (mut auth, mut forwarded, mut host, mut length) = (None, None, None, 0usize);
+    let (mut auth, mut forwarded, mut host, mut if_none_match, mut length) = (None, None, None, None, 0usize);
     for line in lines {
         let (name, value) = line.split_once(':').ok_or(400u16)?;
         // a header's name has no space in or around it (RFC 9112, 5.1). One that has is refused, never read as the
@@ -1226,6 +1296,7 @@ fn read_request(r: &mut impl Read, deadline: Instant) -> Result<Request, u16> {
         match name.to_ascii_lowercase().as_str() {
             "authorization" => auth = Some(value.to_owned()),
             "x-forwarded-for" => forwarded = Some(value.to_owned()),
+            "if-none-match" => if_none_match = Some(value.to_owned()),
             // a second one is as bad as none: two parties would each read their own
             "host" if host.replace(value.to_owned()).is_some() => return Err(400),
             "content-length" => length = value.parse().map_err(|_| 400u16)?,
@@ -1251,13 +1322,15 @@ fn read_request(r: &mut impl Read, deadline: Instant) -> Result<Request, u16> {
         }
     }
     body.truncate(length);
-    let path = target.split(['?', '#']).next().unwrap_or("/").to_owned();
-    Ok(Request { method: method.to_owned(), path, auth, host, forwarded, body })
+    let target = target.split('#').next().unwrap_or("/");
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    Ok(Request { method: method.to_owned(), path: path.to_owned(), query: query.to_owned(), if_none_match, auth, host, forwarded, body })
 }
 
 fn reason(code: u16) -> &'static str {
     match code {
         200 => "OK",
+        304 => "Not Modified",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
@@ -1280,13 +1353,15 @@ struct Reply {
     status: u16,
     ctype: &'static str,
     body: Vec<u8>,
+    /// `Cache-Control`
+    cache: &'static str,
     /// whole header lines, without the line end
     extra: Vec<String>,
 }
 
 impl Reply {
     fn new(status: u16, ctype: &'static str, body: Vec<u8>) -> Reply {
-        Reply { status, ctype, body, extra: Vec::new() }
+        Reply { status, ctype, body, cache: "no-store", extra: Vec::new() }
     }
 
     fn text(status: u16, text: &str) -> Reply {
@@ -1297,19 +1372,23 @@ impl Reply {
         Reply::new(status, "application/json", body.into_bytes())
     }
 
+    fn cached(mut self, cache: &'static str) -> Reply {
+        self.cache = cache;
+        self
+    }
+
     fn with_header(mut self, header: String) -> Reply {
         self.extra.push(header);
         self
     }
 
     fn bytes(&self) -> Vec<u8> {
-        let mut head = format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: {CSP}\r\n",
-            self.status,
-            reason(self.status),
-            self.ctype,
-            self.body.len()
-        );
+        let mut head = format!("HTTP/1.1 {} {}\r\n", self.status, reason(self.status));
+        // a 304 has no body, and says nothing about the one it stands for (RFC 9110 8.6, 15.4.5)
+        if self.status != 304 {
+            let _ = write!(head, "Content-Type: {}\r\nContent-Length: {}\r\n", self.ctype, self.body.len());
+        }
+        let _ = write!(head, "Connection: close\r\nCache-Control: {}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: {CSP}\r\n", self.cache);
         for h in &self.extra {
             head.push_str(h);
             head.push_str("\r\n");
@@ -1368,7 +1447,7 @@ fn port_ok(port: &str) -> bool {
 }
 
 /// A JSON string, with `<`, `>`, `&` and the JavaScript line breaks escaped too: a name can never become markup.
-fn q(s: &str) -> String {
+pub(crate) fn q(s: &str) -> String {
     let mut o = String::with_capacity(s.len() + 2);
     o.push('"');
     for c in s.chars() {
@@ -1486,7 +1565,7 @@ fn daily_json(d: &DailyInfo) -> String {
     };
     let drivers: Vec<String> = d.on_track.iter().map(|r| format!(r#"{{"seat":{},"name":{},"laps_done":{},"laps":{},"best_ms":{}}}"#, r.seat, q(&r.name), r.laps_done, r.laps, opt(r.best_ms))).collect();
     format!(
-        r#"{{"week":{},"track":{},"car":{},"weather":{},"attempts":{},"ends_in_ms":{},"blind":{},"members":{},"max_members":{},"queued":{},"players":{},"on_track":[{}],"week_drivers":{},"week_top":[{}],"today_drivers":{},"today_top":[{}]}}"#,
+        r#"{{"week":{},"track":{},"car":{},"weather":{},"attempts":{},"ends_in_ms":{},"blind":{},"members":{},"max_members":{},"queued":{},"players":{},"pinned":{},"on_track":[{}],"week_drivers":{},"week_top":[{}],"today_drivers":{},"today_top":[{}]}}"#,
         q(&d.week),
         d.track,
         d.car,
@@ -1498,6 +1577,7 @@ fn daily_json(d: &DailyInfo) -> String {
         d.max_members,
         d.queued,
         d.players,
+        d.pinned.as_ref().map_or_else(|| "null".to_owned(), |(name, at)| format!(r#"{{"name":{},"at_ms":{at}}}"#, q(name))),
         drivers.join(","),
         d.week_drivers,
         rows(&d.week_top),
@@ -1510,7 +1590,7 @@ fn daily_json(d: &DailyInfo) -> String {
 fn player_json(p: &PlayerInfo, with_address: bool) -> String {
     let addr = if with_address { format!(r#""addr":{},"#, q(&p.addr.to_string())) } else { String::new() };
     format!(
-        r#"{{"id":{},"name":{},{addr}"ping_ms":{},"session":{},"idle_ms":{},"away":{},"connected_ms":{},"resends":{}}}"#,
+        r#"{{"id":{},"name":{},{addr}"ping_ms":{},"session":{},"idle_ms":{},"away":{},"connected_ms":{},"resends":{},"files":{}}}"#,
         p.id,
         q(&p.name),
         p.ping_ms,
@@ -1518,8 +1598,20 @@ fn player_json(p: &PlayerInfo, with_address: bool) -> String {
         p.idle_ms,
         p.away,
         p.connected_ms,
-        p.resends
+        p.resends,
+        files_json(p.files)
     )
+}
+
+/// #838: a connection's files against the pin: `null` (nothing to say), or `"none"`, `"unpinned"`, `"same"` and `{"tracks":N,"cars":M}`.
+fn files_json(f: PlayerFiles) -> String {
+    match f {
+        PlayerFiles::Unknown => "null".to_owned(),
+        PlayerFiles::NoReport => r#""none""#.to_owned(),
+        PlayerFiles::NotPinned => r#""unpinned""#.to_owned(),
+        PlayerFiles::Same => r#""same""#.to_owned(),
+        PlayerFiles::Differs { tracks, cars } => format!(r#"{{"tracks":{tracks},"cars":{cars}}}"#),
+    }
 }
 
 fn counters_json(c: &Counters) -> String {
@@ -1593,6 +1685,100 @@ pub fn races_json(list: &[archive::Entry]) -> String {
     format!("[{}]", rows.join(","))
 }
 
+/// What `/api/records` is asked for (#816).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RecordsQuery {
+    kind: Kind,
+    /// `None` = every track
+    track: Option<u8>,
+    /// empty = every car
+    cars: Vec<u8>,
+    /// `None` = as many as `RecordsTop`
+    top: Option<usize>,
+}
+
+impl RecordsQuery {
+    /// `kind=lap|race&laps=N&track=N&car=1,13&top=N`: all optional (`kind` is `lap`), but `laps` goes with
+    /// `kind=race` and only with it. Nothing but those words, digits and commas (also as `%2C`, which PHP's
+    /// `http_build_query` writes) is taken. The error is the 400's text and repeats nothing of the request.
+    fn parse(query: &str) -> Result<RecordsQuery, &'static str> {
+        /// A whole number of `1..=max`, digits only.
+        fn number(s: &str, max: usize) -> Option<usize> {
+            s.bytes().all(|b| b.is_ascii_digit()).then(|| s.parse().ok()).flatten().filter(|n| (1..=max).contains(n))
+        }
+        fn once<T>(slot: &mut Option<T>, value: T) -> Result<(), &'static str> {
+            slot.replace(value).map_or(Ok(()), |_| Err("a parameter is given twice"))
+        }
+        let (mut race, mut laps, mut track, mut cars, mut top) = (None, None, None, None, None);
+        for pair in query.split('&').filter(|p| !p.is_empty()) {
+            const UNKNOWN: &str = "unknown parameter; the parameters are kind, laps, track, car and top";
+            let (key, value) = pair.split_once('=').ok_or(UNKNOWN)?;
+            match key {
+                "kind" => once(&mut race, match value {
+                    "lap" => false,
+                    "race" => true,
+                    _ => return Err("kind: lap or race"),
+                })?,
+                "laps" => once(&mut laps, number(value, 255).ok_or("laps: a number from 1 to 255")? as u8)?,
+                "track" => once(&mut track, number(value, usize::from(TRACK_MAX)).ok_or("track: a number from 1 to 8")? as u8)?,
+                "car" => {
+                    let list = value.replace("%2C", ",").replace("%2c", ",");
+                    let mut list: Vec<u8> = list.split(',').map(|c| number(c, usize::from(CAR_MAX)).map(|c| c as u8)).collect::<Option<_>>().ok_or("car: numbers from 1 to 14, with commas between")?;
+                    list.sort_unstable();
+                    list.dedup();
+                    once(&mut cars, list)?;
+                }
+                "top" => once(&mut top, number(value, TOP_MAX).ok_or("top: a number from 1 to 100")?)?,
+                _ => return Err(UNKNOWN),
+            }
+        }
+        let kind = match (race.unwrap_or(false), laps) {
+            (true, Some(laps)) => Kind::Race(laps),
+            (true, None) => return Err("kind=race needs laps"),
+            (false, None) => Kind::Lap,
+            (false, Some(_)) => return Err("laps goes with kind=race only"),
+        };
+        Ok(RecordsQuery { kind, track, cars: cars.unwrap_or_default(), top })
+    }
+}
+
+/// Whether an `If-None-Match` names the entity tag `tag` (with its quotes): one of a list, weak or not (a proxy that
+/// compresses makes it weak), or `*` (RFC 9110 13.1.2).
+fn names_tag(given: &str, tag: &str) -> bool {
+    given.split(',').map(str::trim).any(|t| t == "*" || t.strip_prefix("W/").unwrap_or(t) == tag)
+}
+
+/// `/api/records`: a table for the track asked, or for every track, each the fastest first; `top` = `RecordsTop`.
+fn records_json(board: &Board, query: &RecordsQuery, top: usize) -> String {
+    let n = query.top.map_or(top, |n| n.min(top));
+    let (first, last) = query.track.map_or((1, TRACK_MAX), |t| (t, t));
+    let tables: Vec<String> = (first..=last)
+        .map(|track| {
+            let rows: Vec<String> = board
+                .top(query.kind, track, &query.cars, n)
+                .iter()
+                .enumerate()
+                .map(|(i, r)| format!(r#"{{"rank":{},"name":{},"car":{},"ms":{},"laps":{},"wet":{},"source":"{}","at":{}}}"#, i + 1, q(&r.name), r.car, r.ms, r.laps, r.wet, r.src.word(), r.at_ms / 1000))
+                .collect();
+            format!(r#"{{"track":{track},"rows":[{}]}}"#, rows.join(","))
+        })
+        .collect();
+    format!(r#"{{"api":{RECORDS_API},"updated":{},"tables":[{}]}}"#, board.newest_ms() / 1000, tables.join(","))
+}
+
+/// `/api/records/meta`: the tracks and cars by number and name, the lap counts that have a race, and `RecordsTop`.
+fn records_meta_json(board: &Board, top: usize) -> String {
+    let named = |key: &str, names: &[&str]| names.iter().enumerate().map(|(i, n)| format!(r#"{{"{key}":{},"name":{}}}"#, i + 1, q(n))).collect::<Vec<_>>().join(",");
+    let laps: Vec<String> = board.lap_counts().iter().map(u8::to_string).collect();
+    format!(
+        r#"{{"api":{RECORDS_API},"updated":{},"top":{top},"tracks":[{}],"cars":[{}],"laps":[{}]}}"#,
+        board.newest_ms() / 1000,
+        named("track", &TRACK_NAMES),
+        named("car", &CAR_NAMES),
+        laps.join(",")
+    )
+}
+
 fn answer_json(ok: bool, text: &str) -> String {
     format!(r#"{{"ok":{ok},"text":{}}}"#, q(text))
 }
@@ -1658,6 +1844,77 @@ mod tests {
         let mut bad = b"GET / HTTP/1.1\r\nX: ".to_vec();
         bad.extend_from_slice(&[0xff, 0xfe, b'\r', b'\n', b'\r', b'\n']);
         assert_eq!(read_request(&mut Cursor::new(bad), Instant::now() + DEADLINE), Err(400));
+    }
+
+    #[test]
+    fn the_query_and_if_none_match_are_kept_apart() {
+        let r = req("GET /api/records?track=8&car=1%2C13#x HTTP/1.1\r\nif-none-match: \"a\"\r\n\r\n").unwrap();
+        assert_eq!((r.path.as_str(), r.query.as_str(), r.if_none_match.as_deref()), ("/api/records", "track=8&car=1%2C13", Some("\"a\"")));
+        let r = req("GET /api/records HTTP/1.1\r\n\r\n").unwrap();
+        assert_eq!((r.query.as_str(), r.if_none_match), ("", None));
+    }
+
+    #[test]
+    fn a_leaderboard_query_takes_only_what_it_knows() {
+        let all = RecordsQuery { kind: Kind::Lap, track: None, cars: Vec::new(), top: None };
+        assert_eq!(RecordsQuery::parse(""), Ok(all.clone()));
+        assert_eq!(RecordsQuery::parse("kind=lap&"), Ok(all));
+        let want = RecordsQuery { kind: Kind::Race(25), track: Some(8), cars: vec![1, 13], top: Some(100) };
+        for ok in ["kind=race&laps=25&track=8&car=13,1,13&top=100", "top=100&car=1%2C13&track=8&laps=25&kind=race", "kind=race&laps=25&track=8&car=1%2c13&top=100"] {
+            assert_eq!(RecordsQuery::parse(ok), Ok(want.clone()), "{ok}");
+        }
+        for bad in [
+            "kind=best", "kind=race", "laps=3", "kind=lap&laps=3", "kind=race&laps=0", "kind=race&laps=256", "kind=race&laps=x", "kind=race&laps=+3", "kind=race&laps=", "track=0", "track=9", "track=1,2", "car=", "car=15", "car=1,", "car=1;2", "car=1%202", "top=0", "top=101", "top=-1",
+            "track=1&track=1", "cars=1", "Track=1", "track", "x=<script>",
+        ] {
+            let e = RecordsQuery::parse(bad).expect_err(bad);
+            assert!(!e.contains('<'), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_tag_is_named_in_a_list_weak_or_not() {
+        for yes in ["\"a-1\"", "W/\"a-1\"", "\"b\", \"a-1\"", "*"] {
+            assert!(names_tag(yes, "\"a-1\""), "{yes}");
+        }
+        for no in ["", "a-1", "\"a-2\"", "\"a-1", "w/\"a-1\""] {
+            assert!(!names_tag(no, "\"a-1\""), "{no}");
+        }
+    }
+
+    #[test]
+    fn the_leaderboard_is_escaped_json_cut_at_records_top() {
+        let (board, bad) = Board::parse(
+            "2026-11-18T10:00:00Z room 8 13 5 180000 35000 dry n:a <b>\n2026-11-18T11:00:00Z weekly 8 1 0 0 34000 wet n:b B\n2026-11-17T09:00:00Z room 2 4 3 120000 39000 dry n:a <b>",
+        );
+        assert_eq!(bad, 0);
+        let ask = |query: &str, top| records_json(&board, &RecordsQuery::parse(query).unwrap(), top);
+        let at = |s: &str| crate::daily::store::parse_stamp(s).unwrap() / 1000;
+        let (ten, eleven) = (at("2026-11-18T10:00:00Z"), at("2026-11-18T11:00:00Z"));
+        assert_eq!(
+            ask("track=8", 10),
+            format!(r#"{{"api":1,"updated":{eleven},"tables":[{{"track":8,"rows":[{{"rank":1,"name":"B","car":1,"ms":34000,"laps":0,"wet":true,"source":"weekly","at":{eleven}}},{{"rank":2,"name":"\u003cb\u003e","car":13,"ms":35000,"laps":5,"wet":false,"source":"room","at":{ten}}}]}}]}}"#)
+        );
+        // `top` asks for fewer, never for more than `RecordsTop`
+        for (query, top, rows) in [("track=8&top=1", 10, 1), ("track=8&top=100", 1, 1), ("track=8", 1, 1), ("track=8&top=100", 10, 2)] {
+            assert_eq!(ask(query, top).matches("\"rank\"").count(), rows, "{query} {top}");
+        }
+        // every track has its table, empty or not
+        let every = ask("kind=race&laps=3", 10);
+        assert_eq!(every.matches("\"track\"").count(), usize::from(TRACK_MAX), "{every}");
+        assert!(every.contains(r#"{"track":1,"rows":[]},{"track":2,"rows":[{"rank":1,"name":"\u003cb\u003e","car":4,"ms":120000,"laps":3,"#), "{every}");
+        assert!(ask("track=8&car=4,5", 10).ends_with(r#""tables":[{"track":8,"rows":[]}]}"#));
+        let meta = records_meta_json(&board, 25);
+        assert!(meta.starts_with(&format!(r#"{{"api":1,"updated":{eleven},"top":25,"tracks":[{{"track":1,"name":"RedRock"}},"#)), "{meta}");
+        assert!(meta.contains(r#"{"track":8,"name":"Goldbridge"}],"cars":[{"car":1,"name":"Kobra X3"},"#) && meta.ends_with(r#"{"car":14,"name":"SuperBee"}],"laps":[3,5]}"#), "{meta}");
+        assert_eq!(records_meta_json(&Board::default(), 10).split_once(r#""updated":"#).map(|(_, r)| &r[..2]), Some("0,"));
+    }
+
+    #[test]
+    fn a_304_has_no_body_and_no_length() {
+        let r = String::from_utf8(Reply::new(304, "application/json", Vec::new()).cached(RECORDS_CACHE).with_header("ETag: \"x\"".into()).bytes()).unwrap();
+        assert!(r.starts_with("HTTP/1.1 304 Not Modified\r\nConnection: close\r\nCache-Control: public, max-age=60\r\n") && r.ends_with("ETag: \"x\"\r\n\r\n"), "{r}");
+        assert!(!r.contains("Content-Length") && !r.contains("Content-Type:") && !r.contains("no-store"), "{r}");
     }
 
     #[test]
@@ -1772,7 +2029,7 @@ mod tests {
     }
 
     fn snapshot() -> Snapshot {
-        let player = PlayerInfo { id: 7, name: "Ann".into(), addr: "203.0.113.9:40000".parse().unwrap(), ping_ms: 30, session: None, idle_ms: 5, away: false, connected_ms: 1000, resends: 2 };
+        let player = PlayerInfo { id: 7, name: "Ann".into(), addr: "203.0.113.9:40000".parse().unwrap(), ping_ms: 30, session: None, idle_ms: 5, away: false, connected_ms: 1000, resends: 2, files: PlayerFiles::Differs { tracks: 3, cars: 1 } };
         Snapshot { name: "S".into(), players: vec![player], banned: vec!["198.51.100.4".parse().unwrap()], ..Snapshot::default() }
     }
 
@@ -1787,7 +2044,7 @@ mod tests {
         let v = viewer_json(&s, &log, &viewer);
         assert!(v.contains(r#""log":[{"ms":4,"warn":false,"text":"session 1: race 1 results: Ann"}]"#), "{v}");
         assert!(v.starts_with(r#"{"status":{"name":"S","#) && v.ends_with(r#","me":{"name":"vera","role":"viewer","change":false}}"#), "{v}");
-        assert!(v.contains(r#""players":[{"id":7,"name":"Ann","ping_ms":30,"session":null,"idle_ms":5,"away":false,"connected_ms":1000,"resends":2}]"#), "{v}");
+        assert!(v.contains(r#""players":[{"id":7,"name":"Ann","ping_ms":30,"session":null,"idle_ms":5,"away":false,"connected_ms":1000,"resends":2,"files":{"tracks":3,"cars":1}}]"#), "{v}");
         assert!(v.contains(r#""counters":{"datagrams_in":0,"#), "{v}");
         for never in ["203.0.113.9", "198.51.100.4", "192.0.2.1", "\"addr\"", "\"banned\""] {
             assert!(!v.contains(never), "{never} in {v}");
@@ -1855,6 +2112,10 @@ mod tests {
         };
         assert_eq!(between("// TRACKS-BEGIN", "// TRACKS-END"), usize::from(crate::proto::TRACK_MAX), "tracks in app.js");
         assert_eq!(between("// CARS-BEGIN", "// CARS-END"), usize::from(crate::proto::CAR_MAX), "cars in app.js");
+        // #816: and the leaderboard's meta gives the same names
+        for name in TRACK_NAMES.iter().chain(&CAR_NAMES) {
+            assert!(APP_JS.contains(&format!("\"{name}\"")), "{name} is not in app.js");
+        }
         // #578: the tier names of the weekly tables
         let i = APP_JS.find("const TIERS = [").expect("TIERS") + 15;
         let tiers = &APP_JS[i..i + APP_JS[i..].find(']').unwrap()];

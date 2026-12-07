@@ -163,12 +163,14 @@ impl Game {
         let now = self.room_view().map(|v| Snap { id: v.room.id, players: v.room.players.iter().map(|p| (p.id, p.name.clone(), p.flags)).collect(), owner: v.room.owner, track: v.room.track, laps: v.room.laps, weather: v.room.weather, extra_cars: v.room.extra_cars, car: v.mine().map_or(0, |p| p.car) });
         let Some(now) = now else { return };
         let me = self.room_view().map_or(0, |v| v.me);
-        // #705: the server swapped a car the room does not allow (a join, the owner's switch): the pick follows it
+        // #705: the server swapped a car the room does not allow (a join, the owner's switch): the pick follows it;
+        // #787: also for a car a game in the room lacks
         let mut swapped = None;
-        if !now.extra_cars && !self.room_car_open() && self.car_barred(self.settings.car) && now.car != 0 {
+        if !self.room_car_open() && self.car_barred(self.settings.car) && now.car != 0 {
             if let Some(i) = self.cars.iter().position(|c| c.id == u32::from(now.car)) {
                 self.settings.car = i;
-                swapped = Some(format!("EXTRA CARS ARE OFF IN THIS ROOM: YOU DRIVE THE {}", self.cars[i].name.to_uppercase()));
+                let why = if now.extra_cars { "THAT CAR IS NOT IN EVERYBODY'S GAME" } else { "EXTRA CARS ARE OFF IN THIS ROOM" };
+                swapped = Some(format!("{why}: YOU DRIVE THE {}", self.cars[i].name.to_uppercase()));
             }
         }
         let prev = self.multi.room.snap.take();
@@ -402,9 +404,9 @@ impl Game {
         (self.screen == Screen::Multi || self.room_car_open()) && self.car_barred(i)
     }
 
-    /// Car `i` is one the room the player is in does not allow (#705).
+    /// Car `i` is one the room the player is in can't take (#705: extra cars off; #787: a game in the room lacks it).
     fn car_barred(&self, i: usize) -> bool {
-        self.room_view().is_some_and(|v| !v.room.extra_cars) && self.cars.get(i).is_some_and(|c| motor_net::proto::is_extra_car(c.id as u8))
+        self.room_view().is_some_and(|v| self.cars.get(i).is_some_and(|c| !v.room.can_pick(c.id as u8)))
     }
 
     /// Move the cursor of the left column by one; the end sound at the ends.
@@ -426,8 +428,13 @@ impl Game {
             if let Some(p) = d.room.players.iter_mut().find(|p| p.id == me) {
                 p.ready = on;
             }
-        } else if let Some(n) = &mut self.net {
-            n.player.set_ready(on);
+        } else if self.net.is_some() {
+            // #835: the profile with the car it is readying in
+            let car = self.room_view().and_then(|v| v.mine().map(|p| p.car)).unwrap_or(1);
+            self.net_send_profile(car);
+            if let Some(n) = &mut self.net {
+                n.player.set_ready(on);
+            }
         }
     }
 
@@ -473,6 +480,17 @@ impl Game {
         self.settings.car = to;
         self.room_send_car();
         self.ev_override = Some(if right { ev::CURSOR_DOWN } else { ev::CURSOR_UP });
+    }
+
+    /// #787: the server kept the car it had (a refused `SetCar`): the pick, and with it the hologram, goes back to it.
+    pub(super) fn room_car_refused(&mut self) {
+        if self.room_car_open() {
+            return;
+        }
+        let Some(id) = self.room_view().and_then(|v| v.mine().map(|p| p.car)) else { return };
+        if let Some(i) = self.cars.iter().position(|c| c.id == u32::from(id)) {
+            self.settings.car = i;
+        }
     }
 
     fn room_send_car(&mut self) {
@@ -715,7 +733,7 @@ impl Game {
 }
 
 impl Game {
-    /// `--multi-state room`, `room-ready`, `room-owner`, `room-owner-wet`, `room-random`, `room-record`, `room-owner-record`, `room-no-record`, `room-extras-off`, `room-owner-extras-off`, `room-countdown`, `room-chat`, `room-race-on`, `room-wait` (a headless
+    /// `--multi-state room`, `room-ready`, `room-owner`, `room-owner-wet`, `room-random`, `room-record`, `room-owner-record`, `room-no-record`, `room-extras-off`, `room-owner-extras-off`, `room-extras-missing`, `room-countdown`, `room-chat`, `room-race-on`, `room-wait` (a headless
     /// shot): the room of the mockup with its sample players. Returns false when `state` is not one of them.
     pub(super) fn preview_room(&mut self, state: &str) -> bool {
         use motor_net::proto::RoomPlayer;
@@ -739,7 +757,7 @@ impl Game {
         let mut phase = Phase::Lobby;
         match state {
             "room-ready" => players[1].ready = true,
-            "room" | "room-owner" | "room-owner-wet" | "room-random" | "room-chat" | "room-kick" | "room-record" | "room-owner-record" | "room-no-record" | "room-extras-off" | "room-owner-extras-off" => {}
+            "room" | "room-owner" | "room-owner-wet" | "room-random" | "room-chat" | "room-kick" | "room-record" | "room-owner-record" | "room-no-record" | "room-extras-off" | "room-owner-extras-off" | "room-extras-missing" => {}
             // Danne's tuning differs, Abe's files and car too; Axl is not heard from
             "room-warn" => {
                 players[2].flags = RoomPlayer::TUNE;
@@ -768,7 +786,7 @@ impl Game {
             "room-random" => WeatherPick::Random,
             _ => WeatherPick::Dry,
         };
-        let room = Room { id: 1, name: name.to_owned(), track, laps, min_players: 2, owner: owner_id, phase, start_at: left.map(|_| 1), strict: false, extra_cars: !state.contains("extras-off"), weather, players, record: matches!(state, "room-record" | "room-owner-record").then(|| "Friday run".to_owned()) };
+        let room = Room { id: 1, name: name.to_owned(), track, laps, min_players: 2, owner: owner_id, phase, start_at: left.map(|_| 1), strict: false, extra_cars: !state.contains("extras-off"), cars: if state.contains("extras-off") || state == "room-extras-missing" { 0x03ff } else { motor_net::proto::ALL_CARS }, weather, players, record: matches!(state, "room-record" | "room-owner-record").then(|| "Friday run".to_owned()) };
         let me = if state == "room-wait" { 1 } else { 2 };
         let mut room = room;
         if state == "room-wait" {

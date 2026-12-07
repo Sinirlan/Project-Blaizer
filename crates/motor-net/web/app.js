@@ -156,6 +156,17 @@ function dailyTable(table, rows, total) {
   if (total > rows.length) trs.push(el("tr", "", "", td("", "r"), td("... " + (total - rows.length) + " more", "dim")));
   table.replaceChildren(head, ...trs);
 }
+// #838: which files an official time needs, and for an admin the Unpin button.
+function renderPin(d) {
+  const box = $("daily-pin");
+  if (asking(box)) return;
+  const when = d.pinned ? new Date(d.pinned.at_ms).toLocaleDateString() : "";
+  const line = el("span", d.pinned ? "" : "warn", d.pinned ? "Official files pinned from " + d.pinned.name + "'s game on " + when : "No files pinned: no time is official yet");
+  box.replaceChildren(line);
+  if (d.pinned && may("admin") && last && last.status) {
+    box.append(" ", confirmButton("Unpin", "Unpin? Times stop being official", () => send("daily unpin")));
+  }
+}
 function renderDaily(d) {
   $("daily").hidden = !d;
   if (!d) return;
@@ -172,6 +183,7 @@ function renderDaily(d) {
   live.hidden = !d.on_track.length && !d.queued;
   live.textContent = "On track now: " + (d.on_track.map((r) => r.name + " (" + r.laps_done + "/" + r.laps + (r.best_ms ? ", best " + lapTime(r.best_ms) : "") + ")").join(", ") || "nobody") +
     (d.queued ? " · " + d.queued + " waiting" : "");
+  renderPin(d);
   dailyTable($("daily-week-table"), d.week_top, d.week_drivers);
   dailyTable($("daily-today-table"), d.today_top, d.today_drivers);
 }
@@ -251,6 +263,24 @@ function confirmButton(label, ask, run) {
   return b;
 }
 
+// A poll (every 2 s) redraws the table a confirm button is in; leave it alone while one is asking, or the question
+// would be gone before the second click.
+const asking = (box) => !!box.querySelector(".confirm");
+
+// #838: the Files column: this game's track and car files against the weekly challenge's pin.
+function filesCell(f) {
+  const c = td("");
+  if (f === null || f === undefined) c.append(el("span", "dim", "-"));
+  else if (f === "none") c.append(el("span", "chip warn", "no files"));
+  else if (f === "unpinned") c.append(el("span", "dim", "nothing pinned"));
+  else if (f === "same") c.append(el("span", "chip racing", "same as pin"));
+  else {
+    const n = (k, w) => (f[k] ? f[k] + " " + w + (f[k] === 1 ? "" : "s") : "");
+    c.append(el("span", "chip warn", "differs: " + [n("tracks", "track"), n("cars", "car")].filter(Boolean).join(", ")));
+  }
+  return c;
+}
+
 function ipOf(addr) { // "1.2.3.4:5" or "[::1]:5" -> the address alone
   if (addr.startsWith("[")) return addr.slice(1, addr.indexOf("]"));
   const i = addr.lastIndexOf(":");
@@ -259,10 +289,14 @@ function ipOf(addr) { // "1.2.3.4:5" or "[::1]:5" -> the address alone
 
 // A viewer's answer has no addresses: no Address column and no buttons then.
 function renderPlayers(a, act) {
+  if (asking($("players"))) return;
+  const pinned = !!(a.status.daily && a.status.daily.pinned);
   const rooms = new Map(a.status.sessions.map((x) => [x.id, x.name]));
   const head = [th("Id"), th("Name")];
   if (act) head.push(th("Address"));
   head.push(th("Ping", "r"), th("Room"), th("Idle", "r"), th("Connected", "r"), th("Resends", "r"));
+  const showFiles = act && a.players.some((p) => p.files !== null && p.files !== undefined);
+  if (showFiles) head.push(th("Files"));
   if (act) head.push(th(""));
   const rows = [el("tr", "", "", ...head)];
   for (const p of a.players) {
@@ -273,8 +307,13 @@ function renderPlayers(a, act) {
     if (act) tr.append(td(p.addr || "-"));
     tr.append(td(p.ping_ms + " ms", "r"), td(p.session === null ? "-" : rooms.get(p.session) || "#" + p.session),
       td(ago(p.idle_ms), "r"), td(ago(p.connected_ms), "r"), td(p.resends, "r"));
+    if (showFiles) tr.append(filesCell(p.files));
     if (act) {
       const actions = td("", "actions");
+      // #838: pin this game's files, for an admin and a game that reported files that are not the pin already
+      if (may("admin") && p.files !== null && p.files !== undefined && p.files !== "none" && p.files !== "same") {
+        actions.append(confirmButton("Pin files", pinned ? "Replace the pin?" : "Pin " + p.name + "'s files?", () => send("daily pin " + p.id)));
+      }
       actions.append(confirmButton("Kick", "Kick?", () => send("kick " + p.id)));
       if (p.addr) {
         const ip = ipOf(p.addr);
@@ -452,6 +491,8 @@ function render() {
     $("mod-tools").hidden = !act;
     $("motd-form").hidden = !may("admin");
     $("log-box").hidden = false; // a viewer's log holds only the lines without addresses (#567)
+    $("log-title").textContent = act ? "Console" : "Log";
+    $("console-form").hidden = !act;
     renderLog(last);
     if (act) renderBans(last);
     renderCounters(last);
@@ -501,6 +542,7 @@ function signedOut(why, ok) {
   me = null;
   forced = false;
   users = null;
+  clearConsole();
   saveAuth();
   hideStartPassword();
   $("password-form").hidden = true;
@@ -588,24 +630,27 @@ async function pollUsers() {
   }
 }
 
-// One console command to /api/admin.
-async function send(line) {
+// One console command to /api/admin. Answers { ok, text }; `quiet` leaves the status bar alone (the console shows it).
+async function send(line, quiet) {
+  let a;
   try {
     const r = await fetch("api/admin", { method: "POST", cache: "no-store", headers: bearer(), body: line });
     if (r.status === 401) {
       signedOut(isKey() ? "the sign-in has ended: sign in again" : "token wrong, signed out");
-      return;
+      return { ok: false, text: "signed out" };
     }
-    const a = await answerOf(r);
+    a = await answerOf(r);
     if (r.status === 403 && a.change) {
       mustChange();
-      return;
+      return { ok: false, text: "choose your own password first" };
     }
-    setResult(line.split(" ")[0] + ": " + a.text, a.ok);
+    if (!quiet) setResult(line.split(" ")[0] + ": " + a.text, a.ok);
   } catch (e) {
-    setResult("no answer: " + e.message, false);
+    a = { ok: false, text: "no answer: " + e.message };
+    if (!quiet) setResult(a.text, false);
   }
   poll();
+  return a;
 }
 
 // One account change to /api/users; `add` and `reset` answer with a start password.
@@ -872,6 +917,57 @@ $("settings-close").addEventListener("click", () => $("settings").close());
 $("settings-cancel").addEventListener("click", () => $("settings").close());
 $("settings-save").addEventListener("click", saveSettings);
 $("settings-search").addEventListener("input", filterSettings);
+
+// ---- console (#817) ----
+// A command line under the log: any command of the server's console (`help` lists them) goes to /api/admin, and the
+// answer, `status` with its addresses too, is the transcript below. Up / Down recall the commands of this tab.
+const CONSOLE_KEEP = 40;
+let cmdHistory = []; // not `history`: that is the window's
+let cmdAt = 0; // the command shown; cmdHistory.length = the line being typed, kept in cmdDraft
+let cmdDraft = "";
+try {
+  cmdHistory = JSON.parse(sessionStorage.getItem("mh-console") || "[]").filter((l) => typeof l === "string").slice(-CONSOLE_KEEP);
+} catch (e) { /* storage blocked or not ours: no recall */ }
+cmdAt = cmdHistory.length;
+
+function consoleEcho(line, a) {
+  const out = $("console-out");
+  out.hidden = false;
+  out.append(el("span", "t", "> " + line + "\n"), el("span", a.ok ? "" : "w", a.text + "\n"));
+  while (out.childNodes.length > 2 * CONSOLE_KEEP) out.firstChild.remove();
+  out.scrollTop = out.scrollHeight;
+}
+
+// The transcript may hold addresses: it goes with the sign-in.
+function clearConsole() {
+  $("console-out").replaceChildren();
+  $("console-out").hidden = true;
+}
+
+$("console-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const input = $("console-input");
+  const line = input.value.trim();
+  if (!line) return;
+  input.value = "";
+  if (cmdHistory[cmdHistory.length - 1] !== line) cmdHistory.push(line);
+  cmdHistory = cmdHistory.slice(-CONSOLE_KEEP);
+  cmdAt = cmdHistory.length;
+  try { sessionStorage.setItem("mh-console", JSON.stringify(cmdHistory)); } catch (e) { /* not kept */ }
+  consoleEcho(line, await send(line, true));
+});
+$("console-input").addEventListener("keydown", (ev) => {
+  const input = ev.target;
+  if (ev.key === "Escape") {
+    input.value = "";
+    cmdAt = cmdHistory.length;
+  } else if ((ev.key === "ArrowUp" || ev.key === "ArrowDown") && cmdHistory.length) {
+    ev.preventDefault();
+    if (cmdAt === cmdHistory.length) cmdDraft = input.value;
+    cmdAt = Math.max(0, Math.min(cmdHistory.length, cmdAt + (ev.key === "ArrowUp" ? -1 : 1)));
+    input.value = cmdAt === cmdHistory.length ? cmdDraft : cmdHistory[cmdAt];
+  }
+});
 
 // ---- controls ----
 function form(id, input, make) {
