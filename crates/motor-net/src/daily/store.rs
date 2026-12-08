@@ -9,6 +9,7 @@
 //! weeks/2026-W47.txt    Track N / Car N / Weather dry|light|heavy (#638; missing = dry) / Attempts N /
 //!                       Rolled 2026-11-16T00:00:03Z, then the week's `Lap` and `Seen` lines (`book`)
 //! reputation.txt        Season / Done / Past / Rep lines (`reputation`)
+//! aliases.txt           Alias NEWHASH OLDHASH / Revoked HASH: names moved to a new player key (#865, `aliases`)
 //! reference.txt         Pinned TIME NAME / Track N HASH / Car N HASH: the files an official time needs (`Reference`)
 //! tapes/2026-W47-HASH.MHNT   a player's lap of the week, the ghosts' tape (phase 4, `ghost::LapTape`)
 //! ```
@@ -18,9 +19,11 @@
 //! key is random, so light parameters suffice: the hash only keeps a leaked file from being a list of keys.
 //!
 //! **Names.** The first key to use a name (compared without case, after `wire::clean`) holds it in the weekly room;
-//! another key gets `Reason::NameTaken` there (other rooms do not care). A player who comes with another name moves
-//! the claim to it if it is free [design choice]. A claim lapses `LAPSE_DAYS` after it was made or after the
-//! player's last weekly lap, whichever is later; an admin can `release` one at once (a player who lost the key).
+//! another key gets `Reason::NameTaken` there; with `ReserveNames On` (#865) the server refuses it at connect, in every
+//! room (`Register`, `reservable`). A player who comes with another name moves the claim to it if it is free [design
+//! choice]. A claim lapses `LAPSE_DAYS` after it was made, after the player's last visit to a reserving server
+//! (`Players::touch`) or after the last weekly lap, whichever is later; an admin can `release` one at once (a player
+//! who lost the key) or `name move` it to a new key (`Register::move_name`, `aliases`).
 //!
 //! **Attempts** (phase 2a). `bank` is what a player has left, as of the day `refill`. Every new UTC day adds the
 //! week's attempts a day, up to the cap (`DailyBank`); each ISO week starts again at one day's attempts, so nobody gets
@@ -39,9 +42,13 @@ use super::book::Book;
 use super::calendar::{Day, Week};
 use super::ghost::{Kept, LapTape};
 use super::reputation::{Reputation, REPUTATION_FILE};
+use crate::known;
 use crate::proto::{Fingerprint, PlayerKey, Reason, CAR_MAX, DEFAULT_TUNE, NAME_CHARS, NO_KEY, TRACK_MAX};
 use crate::weather::Weather;
 use crate::wire::clean;
+
+mod aliases;
+pub use aliases::{code_of, parse_code, Aliases, Code, CodeKind, Codes, ALIASES_FILE, CODES_KEPT};
 
 pub const SALT_FILE: &str = "salt";
 pub const PLAYERS_FILE: &str = "players.txt";
@@ -120,6 +127,168 @@ impl fmt::Debug for KeyHasher {
     }
 }
 
+/// #865: the player keys a server knows (the weekly challenge's, or `ReserveNames` with the weekly off): the hasher, the
+/// players with their name claims (`players.txt`), the moved names (`aliases.txt`) and the codes of refused keys.
+#[derive(Debug)]
+pub struct Register {
+    hasher: KeyHasher,
+    pub players: Players,
+    aliases: Aliases,
+    codes: Codes,
+    /// lines for the server's log since the last `take_log`
+    log: Vec<String>,
+}
+
+/// What `Register::move_name` did, for the server: the connections of either key end (`Kicked`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Moved {
+    /// the player that keeps its history: the name's holder, whose own key is revoked
+    pub old: KeyHash,
+    /// the new key's hash, which stands for `old` from now on
+    pub new: KeyHash,
+    /// the answer for the admin
+    pub line: String,
+}
+
+impl Register {
+    pub fn new(salt: [u8; SALT_BYTES], players: Players) -> Register {
+        Register { hasher: KeyHasher::new(salt), players, aliases: Aliases::default(), codes: Codes::default(), log: Vec::new() }
+    }
+
+    /// The register of what `open` read: its players and moved names are taken out of `loaded`.
+    pub fn take(loaded: &mut Loaded) -> Register {
+        let mut r = Register::new(loaded.salt, std::mem::take(&mut loaded.players));
+        r.aliases = std::mem::take(&mut loaded.aliases);
+        r
+    }
+
+    /// The hash of player key `key` as it came (`None` for no key), before a moved name is looked up: what a code is of.
+    pub fn raw_hash(&self, key: &PlayerKey) -> Option<KeyHash> {
+        self.hasher.hash(key)
+    }
+
+    /// The hash the server knows player key `key` by: the old player's for a key a name was moved to (`aliases.txt`);
+    /// `None` for no key or a revoked one.
+    pub fn hash_key(&self, key: &PlayerKey) -> Option<KeyHash> {
+        self.resolve(self.raw_hash(key)?)
+    }
+
+    /// Who a key with hash `raw` is (`Aliases::resolve`).
+    pub fn resolve(&self, raw: KeyHash) -> Option<KeyHash> {
+        self.aliases.resolve(raw)
+    }
+
+    /// Player `hash` comes as `name` on `today` (`Players::claim`). When the name's claim by another player had lapsed,
+    /// the key took it over: its code is kept for a `name move` and logged.
+    pub fn claim(&mut self, hash: KeyHash, name: &str, today: Day, attempts: u32) -> Result<bool, Reason> {
+        let lapsed = self.players.lapsed_holder(name, today, &hash);
+        let changed = self.players.claim(hash, name, today, attempts)?;
+        if let Some(from) = lapsed.filter(|_| self.players.holder(name, today).is_some_and(|p| p.hash == hash)) {
+            let code = Code { name: clean(name, NAME_CHARS), hash, kind: CodeKind::TookOver { from }, at_ms: today.start_ms() };
+            self.log.push(format!("names: {} was free (its claim lapsed) and a new player key took it, code {}: `name move {} {}` gives it the old player's history", code.name, code.code(), code.name, code.code()));
+            self.codes.note(code);
+        }
+        Ok(changed)
+    }
+
+    /// #865: player `hash` connects to a reserving server as `name` on `today`: it claims the name (or moves its claim
+    /// to it, `claim`; a new key starts with `attempts` in its bank) and the claim counts from today
+    /// (`Players::touch`). `Ok(true)` when `players.txt` needs writing; `NameTaken` when another key holds the name.
+    pub fn reserve(&mut self, hash: KeyHash, name: &str, today: Day, attempts: u32) -> Result<bool, Reason> {
+        let claimed = self.claim(hash, name, today, attempts)?;
+        Ok(self.players.touch(&hash, today) || claimed)
+    }
+
+    /// The key with hash `raw` was refused `name` at connect at `unix_ms`: its code, kept for a `name move`.
+    pub fn refused(&mut self, name: &str, raw: KeyHash, unix_ms: u64) -> String {
+        let c = Code { name: clean(name, NAME_CHARS), hash: raw, kind: CodeKind::Refused, at_ms: unix_ms };
+        let code = c.code();
+        self.codes.note(c);
+        code
+    }
+
+    /// The codes kept, oldest first.
+    pub fn codes(&self) -> impl Iterator<Item = &Code> {
+        self.codes.iter()
+    }
+
+    /// The lines for the server's log since the last call.
+    pub fn take_log(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.log)
+    }
+
+    /// The admin's `name move NAME CODE` on `today`: the key of the code (a refusal for `name`, or a takeover of it)
+    /// stands for the player who holds or held the name from now on, with all its history, and that player's own key
+    /// (and every key that stood for it before) is revoked. Refused for an unknown or ambiguous code, a key that is in
+    /// `aliases.txt` already, or one that holds another name of its own. The caller writes `players.txt` and
+    /// `aliases.txt` and ends both keys' connections.
+    pub fn move_name(&mut self, name: &str, code: &str, today: Day) -> Result<Moved, String> {
+        let code = parse_code(code).ok_or_else(|| format!("\"{code}\" is not a code (8 hex digits, as 3F9A-C21B)"))?;
+        let found = self.codes.find(name, &code);
+        let c = match found.as_slice() {
+            [] => return Err(format!("no code {code} for the name \"{name}\" (`name codes` lists them)")),
+            [c] => (*c).clone(),
+            _ => return Err(format!("the code {code} stands for more than one key: let the player connect again for a new one")),
+        };
+        let new = c.hash;
+        if self.aliases.knows(&new) {
+            return Err(format!("the key of code {code} has had a name moved to or from it already"));
+        }
+        let mine = self.players.get(&new).filter(|p| p.holds_name(today)).map(|p| p.name.clone());
+        let old = match c.kind {
+            CodeKind::TookOver { from } => from,
+            CodeKind::Refused => {
+                let aliased = |h: &KeyHash| self.aliases.is_alias(h);
+                match self.players.holder(name, today) {
+                    Some(p) => p.hash,
+                    // the claim lapsed or was released since: the player who had it last
+                    None => self.players.by_hash.values().filter(|p| p.hash != new && !aliased(&p.hash) && name_key(&p.name) == name_key(name)).max_by_key(|p| (p.claim, p.first)).map(|p| p.hash).ok_or_else(|| format!("nobody has had the name \"{name}\""))?,
+                }
+            }
+        };
+        let took_over = matches!(c.kind, CodeKind::TookOver { .. });
+        if let Some(n) = mine.filter(|n| !(took_over && name_key(n) == name_key(name))) {
+            return Err(format!("the key of code {code} holds the name \"{n}\": a player who has a name of its own is not moved"));
+        }
+        if old == new {
+            return Err(format!("the key of code {code} holds the name \"{name}\" already"));
+        }
+        if self.players.get(&old).is_none() {
+            return Err(format!("the player who had \"{name}\" is gone from players.txt"));
+        }
+        self.aliases.redirect(new, old);
+        if let Some(p) = self.players.by_hash.get_mut(&new) {
+            p.claim = None;
+        }
+        let Some(p) = self.players.by_hash.get_mut(&old) else { unreachable!("looked up above") };
+        p.claim = Some(today);
+        let line = format!("the name \"{}\" is moved to the key of code {code}, with its weekly standing, reputation, ghosts and times; the old key no longer counts on this server", p.name);
+        self.codes.forget(&new);
+        Ok(Moved { old, new, line })
+    }
+
+    /// `players.txt` as it is now.
+    pub fn write(&self) -> Write {
+        Write { file: PLAYERS_FILE.into(), text: self.players.render() }
+    }
+
+    /// `aliases.txt` as it is now.
+    pub fn write_aliases(&self) -> Write {
+        self.aliases.write()
+    }
+}
+
+/// #865: a name that `ReserveNames` claims: not the game's default `Player`, which every new install has.
+pub fn reservable(name: &str) -> bool {
+    name_key(name) != "player"
+}
+
+/// #865: a name of the characters the game's name field takes (printable ASCII and space), the only ones a reserving
+/// server lets in: no look-alike letters from other scripts.
+pub fn typable(name: &str) -> bool {
+    name.chars().all(|c| c.is_ascii_graphic() || c == ' ')
+}
+
 /// One player of the weekly room.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Player {
@@ -159,9 +328,9 @@ impl Player {
     }
 }
 
-/// A name as claims compare it.
+/// A name as claims compare it: without case, runs of spaces as one (#865).
 fn name_key(name: &str) -> String {
-    clean(name, NAME_CHARS).to_lowercase()
+    clean(name, NAME_CHARS).to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn day_or_none(d: Option<Day>) -> String {
@@ -191,6 +360,16 @@ impl Players {
     pub fn holder(&self, name: &str, today: Day) -> Option<&Player> {
         let want = name_key(name);
         self.by_hash.values().find(|p| p.holds_name(today) && name_key(&p.name) == want)
+    }
+
+    /// #865: the player other than `not` whose claim on `name` lapsed (it is not released), the newest claim first;
+    /// `None` when somebody holds the name now.
+    pub fn lapsed_holder(&self, name: &str, today: Day, not: &KeyHash) -> Option<KeyHash> {
+        let want = name_key(name);
+        if self.holder(name, today).is_some() {
+            return None;
+        }
+        self.by_hash.values().filter(|p| p.hash != *not && p.claim.is_some() && !p.holds_name(today) && name_key(&p.name) == want).max_by_key(|p| p.claim).map(|p| p.hash)
     }
 
     /// Player `hash` comes to the weekly room as `name` on `today`. A new key becomes a player with `attempts` in its
@@ -226,6 +405,18 @@ impl Players {
                 true
             }
             None => false,
+        }
+    }
+
+    /// #865: player `hash` came to a reserving server on `today` while holding its name: the claim counts from today, so
+    /// it lapses `LAPSE_DAYS` after the last visit. Whether anything changed (at most once a day).
+    pub fn touch(&mut self, hash: &KeyHash, today: Day) -> bool {
+        match self.by_hash.get_mut(hash) {
+            Some(p) if p.holds_name(today) && p.claim.is_some_and(|c| c < today) => {
+                p.claim = Some(today);
+                true
+            }
+            _ => false,
         }
     }
 
@@ -403,9 +594,9 @@ impl WeekRoll {
     }
 }
 
-/// The track and car files an official time needs (`Daily::pin`, the admin's `daily pin`): their hashes as one trusted
-/// player's game reported them (`proto::Fingerprint`). A file that was never pinned (0) is not checked, so before the
-/// first pin only the tuning decides.
+/// The track and car files an official time may have besides the allowed installs (`known`, #864): their hashes as one
+/// trusted player's game reported them (`Daily::pin`, the admin's `daily pin`, `proto::Fingerprint`). Under a pin, a
+/// file it never pinned (0) is not checked; without one, only the allowed installs' files are official.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Reference {
     pub tracks: [u32; TRACK_MAX as usize],
@@ -414,29 +605,38 @@ pub struct Reference {
     pub pinned: Option<(String, u64)>,
 }
 
-const REFERENCE_HEADER: &str = "# motorhead-server weekly challenge reference files: Pinned TIME NAME, Track N HASH, Car N HASH (8 hex digits).\n# A time counts as official only with these track and car files (and the default tuning); a file not listed is not checked.\n# The server writes this file at `daily pin` and `daily unpin`: edit it only while the server is stopped.\n";
+const REFERENCE_HEADER: &str = "# motorhead-server weekly challenge reference files: Pinned TIME NAME, Track N HASH, Car N HASH (8 hex digits).\n# A time counts as official with these track and car files or an allowed install's (assets/net/known-installs.txt), and the default tuning; under a pin a file not listed is not checked.\n# The server writes this file at `daily pin` and `daily unpin`: edit it only while the server is stopped.\n";
 
 impl Reference {
     /// The files of `fp` (a car the install did not have stays unpinned), pinned by `name` at `unix_ms`.
     pub fn of(fp: &Fingerprint, name: &str, unix_ms: u64) -> Reference {
+        let fp = known::canonical(fp);
         Reference { tracks: fp.tracks, cars: fp.cars, pinned: Some((clean(name, NAME_CHARS), unix_ms / 1000 * 1000)) }
     }
 
-    /// Whether a game with `fp` drives track `track` and car `car` with the pinned files.
+    /// One slot's file is fine: an allowed install's (`known`), or under a pin the pinned one or a slot it did not pin.
+    fn slot_ok(&self, pinned: u32, have: u32, known: bool) -> bool {
+        known || (self.pinned.is_some() && (pinned == 0 || pinned == have))
+    }
+
+    /// Whether a game with `fp` drives track `track` and car `car` with allowed or pinned files.
     pub fn allows(&self, fp: &Fingerprint, track: u8, car: u8) -> bool {
         let pin = Fingerprint { tune: 0, tracks: self.tracks, cars: self.cars };
-        let ok = |pinned: u32, have: u32| pinned == 0 || pinned == have;
-        ok(pin.track(track), fp.track(track)) && ok(pin.car(car), fp.car(car))
+        let k = known::Known::get();
+        self.slot_ok(pin.track(track), fp.track(track), k.track(track, fp.track(track))) && self.slot_ok(pin.car(car), fp.car(car), k.car(car, fp.car(car)))
     }
 
-    /// #838: how many pinned tracks and cars `fp` does not have as pinned (a different file, or none): what `allows` checks, over
-    /// all files. `(0, 0)` while nothing is pinned.
+    /// #838: how many tracks and cars of `fp` `allows` would refuse, over all slots: a pinned slot whose file differs or is
+    /// missing, and without a pin every slot whose file is no allowed install's (a car the game lacks is no difference then).
     pub fn differing(&self, fp: &Fingerprint) -> (usize, usize) {
-        let n = |pinned: &[u32], have: &[u32]| pinned.iter().zip(have).filter(|(p, h)| **p != 0 && p != h).count();
-        (n(&self.tracks, &fp.tracks), n(&self.cars, &fp.cars))
+        let k = known::Known::get();
+        let n = |pinned: &[u32], have: &[u32], known: &dyn Fn(u8, u32) -> bool| {
+            pinned.iter().zip(have).enumerate().filter(|(i, (p, h))| !self.slot_ok(**p, **h, known(*i as u8 + 1, **h)) && (self.pinned.is_some() || **h != 0)).count()
+        };
+        (n(&self.tracks, &fp.tracks, &|i, h| k.track(i, h)), n(&self.cars, &fp.cars, &|i, h| k.car(i, h)))
     }
 
-    /// Whether a lap driven with `fp` on `track` and `car` is official: the default tuning and the pinned files.
+    /// Whether a lap driven with `fp` on `track` and `car` is official: the default tuning and allowed or pinned files.
     pub fn official(&self, fp: &Fingerprint, track: u8, car: u8) -> bool {
         fp.tune == DEFAULT_TUNE && self.allows(fp, track, car)
     }
@@ -491,6 +691,9 @@ impl Reference {
                 return Err(at(format!("{key} {n} is there twice")));
             }
         }
+        // #864: a pin from an allowed install's game holds its slot's canonical hash, as the server's fingerprints do
+        let c = known::canonical(&Fingerprint { tune: 0, tracks: r.tracks, cars: r.cars });
+        (r.tracks, r.cars) = (c.tracks, c.cars);
         Ok(r)
     }
 }
@@ -587,6 +790,8 @@ pub struct Loaded {
     pub books: Vec<Book>,
     pub reputation: Reputation,
     pub reference: Reference,
+    /// #865: the names moved to new keys (`aliases.txt`)
+    pub aliases: Aliases,
     /// the best-lap tapes (`ghost`): whole for the weeks above, by their head for older weeks' records
     pub tapes: Vec<(Week, KeyHash, Kept)>,
     /// files in `tapes/` that are not a lap tape: left out (a tape is not worth stopping the server for)
@@ -656,8 +861,12 @@ pub fn open(dir: &Path) -> Result<Loaded, String> {
         Some((path, t)) => Reference::parse(&t).map_err(|e| format!("{}: {e}", path.display()))?,
         None => Reference::default(),
     };
+    let aliases = match file(ALIASES_FILE)? {
+        Some((path, t)) => Aliases::parse(&t).map_err(|e| format!("{}: {e}", path.display()))?,
+        None => Aliases::default(),
+    };
     let (tapes, skipped) = open_tapes(&dir.join(TAPES_DIR), &weeks)?;
-    Ok(Loaded { salt, players, weeks, books, reputation, reference, tapes, skipped, feed_seen: Vec::new() })
+    Ok(Loaded { salt, players, weeks, books, reputation, reference, aliases, tapes, skipped, feed_seen: Vec::new() })
 }
 
 /// The tapes `open` found, and the files it left out.

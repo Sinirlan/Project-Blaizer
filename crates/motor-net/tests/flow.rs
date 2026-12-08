@@ -1049,6 +1049,32 @@ fn differing_games_are_flagged_or_refused_at_the_door() {
     assert!(log.contains("opened session 2 \"strict\", strict: track 2, 3 laps"), "{log}");
 }
 
+/// #864: a 1998 game and a patch 3.0 game have other track and car 6 hashes, both allowed: a strict room of one takes
+/// the other, and an open room flags neither; a third hash for car 6 is still a different game.
+#[test]
+fn allowed_installs_play_strict_rooms_together() {
+    let k = motor_net::known::Known::get();
+    let (old, patched) = (k.install(DEFAULT_TUNE, 0), k.install(DEFAULT_TUNE, usize::MAX));
+    assert_ne!((old.tracks, old.cars[5]), (patched.tracks, patched.cars[5]), "the table holds both installs");
+    let mut w = World::new(ServerConfig { limits: many_joins(), ..cfg() });
+    let player = |w: &World, n: u16, name: &str, fp: Fingerprint| w.client(n, Identity { fp, ..who(name) }, LinkOptions::default());
+    let mut ann = player(&w, 1, "Ann", old);
+    ann.send(ClientMsg::CreateSession { name: "strict".into(), password: String::new(), track: 2, laps: 3, min_players: 2, car: 6, strict: true, extra_cars: true, weather: WeatherPick::Dry });
+    w.pump(&mut ann, 200);
+    let id = ann.room().unwrap().id;
+    let mut bob = player(&w, 2, "Bob", patched);
+    bob.send(ClientMsg::JoinSession { id, password: String::new(), car: 6 });
+    let refused: Vec<_> = said(&w.pump(&mut bob, 100)).into_iter().filter(|m| matches!(m, ServerMsg::Refuse(_))).collect();
+    assert!(refused.is_empty() && bob.room().is_some(), "{refused:?}");
+    w.pump(&mut ann, 20);
+    assert_eq!(ann.room().unwrap().players.iter().map(|p| p.flags).collect::<Vec<_>>(), [0, 0]);
+    let mut odd = patched;
+    odd.cars[5] = 0x1234_5678;
+    let mut cy = player(&w, 3, "Cy", odd);
+    cy.send(ClientMsg::JoinSession { id, password: String::new(), car: 6 });
+    assert!(said(&w.pump(&mut cy, 100)).contains(&ServerMsg::Refuse(Reason::DataDiffers)));
+}
+
 /// #705: a session created with the extra cars off keeps the patch 3.0 cars out, whatever the games send.
 #[test]
 fn a_session_without_the_extra_cars_swaps_and_refuses_them() {
@@ -1493,9 +1519,10 @@ fn weekly(attempts: u32, dir: Option<&std::path::Path>) -> ServerConfig {
     ServerConfig { daily, daily_files: dir.map(|d| store::open(d).unwrap()).unwrap_or_default(), ..cfg() }
 }
 
-/// A player with a key of its own, whose game has the default tuning (its times are official) and reports its files.
+/// A player with a key of its own, whose game has the default tuning and the 1998 install's files (its times are
+/// official, #864).
 fn keyed(name: &str, key: u8) -> Identity {
-    let fp = Fingerprint { tune: DEFAULT_TUNE, tracks: [7; TRACK_MAX as usize], cars: [9; CAR_MAX as usize] };
+    let fp = motor_net::known::Known::get().install(DEFAULT_TUNE, 0);
     Identity { key: [key; KEY_BYTES], fp, ..who(name) }
 }
 
@@ -1660,6 +1687,174 @@ fn attempts_last_over_two_visits_and_a_restart() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #865: a server with `ReserveNames On` and its keys and claims in `dir` (the weekly challenge off unless `weekly`).
+fn reserving(dir: &std::path::Path, weekly_on: bool) -> ServerConfig {
+    let daily = DailyCfg { on: weekly_on, dir: Some(dir.to_path_buf()), ..DailyCfg::default() };
+    ServerConfig { reserve_names: true, daily, daily_files: store::open(dir).unwrap(), ..cfg() }
+}
+
+/// #865: what a new game at node `n` with identity `id` is told in its first 300 ms (its client is dropped).
+fn door(w: &mut World, n: u16, id: Identity) -> Vec<Event> {
+    let mut c = w.client(n, id, LinkOptions::default());
+    w.pump(&mut c, 300)
+}
+
+fn let_in(events: &[Event]) -> bool {
+    matches!(events, [Event::Connected { .. }, ..])
+}
+
+/// #865: with ReserveNames a name belongs to the first key that uses it, in every room, with the weekly challenge off:
+/// another key or no key is refused at the door, `Player` is everybody's, a name the game cannot type is refused, the
+/// claim survives a restart and `daily release` frees it. Without the setting anybody is anybody, as before.
+#[test]
+fn reserved_names_belong_to_their_first_key() {
+    let dir = TempDir::new("reserve");
+    let save = |w: &mut World| {
+        for f in w.server.drain_daily() {
+            f.run(&dir.0).unwrap();
+        }
+    };
+    let mut w = World::new(reserving(&dir.0, false));
+    w.utc = at("2026-12-08") + 10 * 3_600_000;
+    assert!(let_in(&door(&mut w, 1, keyed("Ann", 1))));
+    // the same key again (a second game, or a restart while the old connection waits out its silence)
+    assert!(let_in(&door(&mut w, 2, keyed("Ann", 1))));
+    // another key, in another case and with spaces; no key at all
+    assert_eq!(door(&mut w, 3, keyed(" aNN ", 2)), [Event::Disconnected(Reason::NameTaken)]);
+    assert_eq!(door(&mut w, 4, who("Ann")), [Event::Disconnected(Reason::NameTaken)]);
+    // a free name without a key is let in and claims nothing; the default name is everybody's
+    assert!(let_in(&door(&mut w, 5, who("Zed"))));
+    assert!(let_in(&door(&mut w, 6, keyed("Zed", 3))), "the key that comes first with it has it");
+    assert!(let_in(&door(&mut w, 7, keyed("Player", 4))) && let_in(&door(&mut w, 8, keyed("player", 5))));
+    // letters the game's name field does not take
+    assert_eq!(door(&mut w, 9, keyed("Żaneta", 6)), [Event::Disconnected(Reason::BadName)]);
+    let log = w.log();
+    assert!(log.contains("refused: the name aNN belongs to another player key"), "{log}");
+    save(&mut w);
+    let players = store::open(&dir.0).unwrap().players;
+    assert_eq!(players.len(), 2, "Ann and Zed; nobody holds Player");
+    drop(w);
+    // the server restarts from its files: the claim holds; the admin frees it and the other key may take it
+    let mut w = World::new(reserving(&dir.0, false));
+    w.utc = at("2026-12-09");
+    assert_eq!(door(&mut w, 1, keyed("Ann", 2)), [Event::Disconnected(Reason::NameTaken)]);
+    assert!(let_in(&door(&mut w, 2, keyed("Ann", 1))));
+    assert_eq!(w.server.admin(w.now, Admin::DailyRelease("ann".into())), Ok("the name \"ann\" is free".into()));
+    assert!(w.server.admin(w.now, Admin::DailyRelease("ann".into())).is_err(), "nobody holds it now");
+    assert!(let_in(&door(&mut w, 3, keyed("Ann", 2))));
+    assert_eq!(door(&mut w, 4, keyed("Ann", 1)), [Event::Disconnected(Reason::NameTaken)], "it is the other key's now");
+    save(&mut w);
+    drop(w);
+    // with the weekly challenge on the same file is the weekly's: refused at the door, not only in the weekly room
+    let mut w = World::new(reserving(&dir.0, true));
+    w.utc = at("2026-12-09") + 3_600_000;
+    assert_eq!(door(&mut w, 1, keyed("Ann", 1)), [Event::Disconnected(Reason::NameTaken)]);
+    assert!(let_in(&door(&mut w, 2, keyed("Ann", 2))));
+    // a server without the setting lets anybody be anybody
+    let mut w = World::new(cfg());
+    assert!(let_in(&door(&mut w, 1, keyed("Ann", 1))) && let_in(&door(&mut w, 2, keyed("Ann", 2))) && let_in(&door(&mut w, 3, keyed("Żaneta", 3))));
+}
+
+/// #865 phase 2: what a new game at node `n` is told in its first 300 ms, and the code of a NAME TAKEN refusal.
+fn door_code(w: &mut World, n: u16, id: Identity) -> (Vec<Event>, Option<String>) {
+    let mut c = w.client(n, id, LinkOptions::default());
+    let events = w.pump(&mut c, 300);
+    (events, c.refusal_code().map(str::to_owned))
+}
+
+/// #865 phase 2: a player who lost `player.key` gets a code with NAME TAKEN; the admin lists it and moves the name to
+/// the new key, which then has the old one's weekly attempts and best lap, while the old key is out, also after a
+/// restart. A move is refused for an unknown code and for a key with a name of its own. A name whose claim lapsed and
+/// that another key took over is merged with the old player's history the same way.
+#[test]
+fn a_lost_key_gets_its_name_back_through_the_admin() {
+    let dir = TempDir::new("move");
+    let save = |w: &mut World| {
+        for f in w.server.drain_daily() {
+            f.run(&dir.0).unwrap();
+        }
+    };
+    let server = || ServerConfig { reserve_names: true, ..weekly(10, Some(&dir.0)) };
+    let wed = at("2026-11-18") + 10 * 3_600_000;
+    let mut w = World::new(server());
+    w.utc = wed;
+    // Ann drives 3 attempts and leaves during the 4th; Eve and Bob come too
+    let ann = w.add_as(keyed("Ann", 1), runner(3000, DailyPlan { quit_after_laps: Some(4), ..DailyPlan::default() }));
+    assert!(w.run_until(60_000, |w| w.racers[ann].done()), "{:?}", w.stages());
+    w.run(100);
+    let card = w.racers[ann].card.clone().unwrap();
+    assert_eq!((card.available, card.best_ms), (6, Some(3000)));
+    assert!(let_in(&door(&mut w, 50, keyed("Eve", 5))) && let_in(&door(&mut w, 51, keyed("Bob", 3))));
+    // Ann's new PC has a new key: refused, with a code, which the admin sees; a keyless game gets no code
+    let (events, code) = door_code(&mut w, 52, keyed("Ann", 9));
+    assert_eq!(events, [Event::Disconnected(Reason::NameTaken)]);
+    let code = code.expect("a code with NAME TAKEN");
+    assert_eq!((code.len(), &code[4..5]), (9, "-"), "{code}");
+    assert_eq!(door_code(&mut w, 53, who("Ann")).1, None);
+    assert!(w.log().contains(&format!("refused: the name Ann belongs to another player key (code {code})")), "{}", w.log());
+    let (_, eve_code) = door_code(&mut w, 54, keyed("Ann", 5));
+    let codes = w.server.admin(w.now, Admin::NameCodes).unwrap();
+    assert!(codes.contains(&format!("Ann  {code}  refused, ")), "{codes}");
+    // the wrong code, Eve's key (she has a name of her own), then Ann's
+    assert!(w.server.admin(w.now, Admin::NameMove("Ann".into(), "0000-0000".into())).unwrap_err().contains("no code"));
+    assert!(w.server.admin(w.now, Admin::NameMove("Ann".into(), eve_code.unwrap())).unwrap_err().contains("holds the name \"Eve\""));
+    let done = w.server.admin(w.now, Admin::NameMove("ann".into(), code.clone())).unwrap();
+    assert!(done.starts_with("the name \"Ann\" is moved to the key of code"), "{done}");
+    w.run(300);
+    assert!(w.log().contains(&format!("Ann ({}) is gone: {}", w.racers[ann].player.unwrap(), Reason::Kicked)), "the old key's connection ends: {}", w.log());
+    // the new key is Ann, with her attempts and best lap; the old one is out
+    let again = w.add_as(keyed("Ann", 9), runner(3000, DailyPlan { quit_after_laps: Some(0), ..DailyPlan::default() }));
+    assert!(w.run_until(5000, |w| w.racers[again].card.is_some()));
+    let card = w.racers[again].card.clone().unwrap();
+    assert_eq!((card.available, card.best_ms, card.rank), (6, Some(3000), Some(1)));
+    assert_eq!(door_code(&mut w, 55, keyed("Ann", 1)), (vec![Event::Disconnected(Reason::NameTaken)], None), "a revoked key has no key, so no code");
+    save(&mut w);
+    drop(w);
+    let files = store::open(&dir.0).unwrap();
+    assert!(!files.aliases.is_empty() && files.players.len() == 3, "{files:?}");
+    // a restart reads aliases.txt: still the new key's
+    let mut w = World::new(server());
+    w.utc = wed + 3_600_000;
+    assert_eq!(door(&mut w, 1, keyed("Ann", 1)), [Event::Disconnected(Reason::NameTaken)]);
+    assert!(let_in(&door(&mut w, 2, keyed("Ann", 9))));
+    drop(w);
+    // 91 days later Bob's claim has lapsed: key 4 takes the name over (logged with its code), the admin merges it
+    let mut w = World::new(server());
+    w.utc = wed + 91 * 86_400_000;
+    let four = w.add_as(keyed("Bob", 4), runner(3000, DailyPlan { quit_after_laps: Some(0), ..DailyPlan::default() }));
+    assert!(w.run_until(5000, |w| w.racers[four].player.is_some()));
+    let log = w.log();
+    let took = log.lines().find(|l| l.contains("names: Bob was free")).unwrap_or_else(|| panic!("{log}"));
+    let code4 = took.split("code ").nth(1).unwrap()[..9].to_owned();
+    assert!(w.server.admin(w.now, Admin::NameCodes).unwrap().contains(&format!("Bob  {code4}  took over a lapsed claim")));
+    assert!(w.server.admin(w.now, Admin::NameMove("Bob".into(), code4)).is_ok());
+    w.run(300);
+    assert!(w.log().contains(&format!("Bob ({}) is gone: {}", w.racers[four].player.unwrap(), Reason::Kicked)), "it comes back as the old Bob: {}", w.log());
+    assert!(let_in(&door(&mut w, 3, keyed("Bob", 4))));
+    assert_eq!(door(&mut w, 4, keyed("Bob", 3)), [Event::Disconnected(Reason::NameTaken)]);
+    save(&mut w);
+    let files = store::open(&dir.0).unwrap();
+    assert_eq!(files.players.holder("Bob", Day::from_unix_ms(w.utc)).map(|p| p.first), Some(Day::from_unix_ms(wed)), "the old Bob's row holds it");
+    // the same with the weekly challenge off: the server writes both files itself
+    let off = TempDir::new("move-off");
+    let mut w = World::new(reserving(&off.0, false));
+    w.utc = wed;
+    assert!(let_in(&door(&mut w, 1, keyed("Ann", 1))));
+    let code = door_code(&mut w, 2, keyed("Ann", 2)).1.unwrap();
+    assert!(w.server.admin(w.now, Admin::NameMove("Ann".into(), code)).is_ok());
+    for f in w.server.drain_daily() {
+        f.run(&off.0).unwrap();
+    }
+    drop(w);
+    let mut w = World::new(reserving(&off.0, false));
+    w.utc = wed;
+    assert!(let_in(&door(&mut w, 1, keyed("Ann", 2))));
+    assert_eq!(door(&mut w, 2, keyed("Ann", 1)), [Event::Disconnected(Reason::NameTaken)]);
+    // without names kept there are no codes
+    let mut w = World::new(cfg());
+    assert!(w.server.admin(w.now, Admin::NameCodes).is_err());
+}
+
 /// Nine drivers: the 9th waits for a seat and gets one when the first run ends. The admin's commands: the status, a
 /// strike, a reroll that is too late, a pin, a release; and the room cannot be closed.
 #[test]
@@ -1693,16 +1888,16 @@ fn the_ninth_driver_waits_and_the_admin_has_the_weekly_commands() {
     assert!(w.server.admin(w.now, Admin::DailyReroll).unwrap_err().starts_with("too late"));
     // P2's files are the reference from now on
     let p2 = w.racers[1].player.unwrap();
-    // #838: before the pin the Files column has nothing to compare with; after it every game with the same files matches
+    // #838, #864: the 1998 files are allowed before the pin, under it and after it
     let files = |w: &World| w.server.snapshot(w.now).players.iter().find(|p| p.id == p2).map(|p| p.files);
-    assert_eq!((files(&w), w.server.snapshot(w.now).daily.unwrap().pinned), (Some(PlayerFiles::NotPinned), None));
+    assert_eq!((files(&w), w.server.snapshot(w.now).daily.unwrap().pinned), (Some(PlayerFiles::Same), None));
     assert!(w.server.admin(w.now, Admin::DailyUnpin).unwrap_err().contains("no files are pinned"));
     assert!(w.server.admin(w.now, Admin::DailyPin(p2)).unwrap().contains(&format!("pinned from P2's game ({p2})")));
     assert_eq!(files(&w), Some(PlayerFiles::Same));
     assert_eq!(w.server.snapshot(w.now).daily.unwrap().pinned.map(|(name, _)| name), Some("P2".to_owned()));
-    // #838: unpinned again: back to nothing pinned, and a second unpin has nothing to do
+    // #838: unpinned again: back to the allowed installs only, and a second unpin has nothing to do
     assert!(w.server.admin(w.now, Admin::DailyUnpin).unwrap().contains("are gone"));
-    assert_eq!((files(&w), w.server.snapshot(w.now).daily.unwrap().pinned), (Some(PlayerFiles::NotPinned), None));
+    assert_eq!((files(&w), w.server.snapshot(w.now).daily.unwrap().pinned), (Some(PlayerFiles::Same), None));
     assert!(w.server.admin(w.now, Admin::DailyUnpin).is_err());
     assert!(w.server.admin(w.now, Admin::DailyPin(p2)).is_ok());
     assert!(w.server.admin(w.now, Admin::DailyPin(999)).unwrap_err().contains("no player 999"));

@@ -323,7 +323,7 @@ impl Reason {
             Reason::CarMissing => "not every player of the session has that car",
             Reason::NoRecording => "this server does not record races",
             Reason::NoSeat => "no seat is held in that race any more",
-            Reason::NameTaken => "another player has this name in the weekly challenge",
+            Reason::NameTaken => "another player holds this name",
             Reason::NoAttempts => "no attempts left today",
             Reason::DailyOff => "this server has no weekly challenge",
             Reason::CarNotAllowed => "this session does not allow the extra cars",

@@ -368,6 +368,8 @@ const KEYS: &[Key] = &[
     Key { name: "DailyMax", may_be_empty: false, edit: Edit::Restart, set: |s, v| { s.server.daily.max = whole(v, 1, 1024)? as usize; Ok(()) }, get: |s| s.server.daily.max.to_string() },
     Key { name: "DailyGrace", may_be_empty: false, edit: Edit::Restart, set: |s, v| { s.server.daily.grace_ms = whole(v, 0, 240)? * 60_000; Ok(()) }, get: |s| (s.server.daily.grace_ms / 60_000).to_string() },
     Key { name: "FeedFile", may_be_empty: true, edit: Edit::ReadOnly, set: |s, v| { s.server.daily.feed = path(s, v); Ok(()) }, get: |s| path_text(&s.server.daily.feed) },
+    // #865: the connect check needs the register `Server::new` builds at the start
+    Key { name: "ReserveNames", may_be_empty: false, edit: Edit::Restart, set: |s, v| { s.server.reserve_names = on_off(v)?; Ok(()) }, get: |s| on_off_word(s.server.reserve_names) },
     Key { name: "Records", may_be_empty: false, edit: Edit::Restart, set: |s, v| { s.server.records = on_off(v)?; Ok(()) }, get: |s| on_off_word(s.server.records) },
     Key { name: "RecordsDir", may_be_empty: true, edit: Edit::ReadOnly, set: |s, v| { s.server.records_dir = path(s, v); Ok(()) }, get: |s| path_text(&s.server.records_dir) },
     Key { name: "RecordsTop", may_be_empty: false, edit: Edit::Live, set: |s, v| { s.server.records_top = whole(v, 1, TOP_MAX as u64)? as usize; Ok(()) }, get: |s| s.server.records_top.to_string() },
@@ -435,12 +437,15 @@ impl Settings {
         (k.set)(self, value).map_err(|e| format!("{}: {e}", k.name))
     }
 
-    /// What the keys are wrong about together, after the file and the flags: `Daily On` needs `DailyDir`,
+    /// What the keys are wrong about together, after the file and the flags: `Daily On` and `ReserveNames On` (#865) need `DailyDir`,
     /// `Records On` needs `RecordsDir` (#816), `Upload On` needs `UploadDir` (#835), and the bank holds at least a day's attempts.
     pub fn check(&self) -> Result<(), String> {
         let d = &self.server.daily;
         if d.on && d.dir.is_none() {
             return Err("Daily On needs DailyDir: the folder where the weekly challenge keeps its players and weeks".into());
+        }
+        if self.server.reserve_names && d.dir.is_none() {
+            return Err("ReserveNames On needs DailyDir: the folder where the server keeps the players' keys and names".into());
         }
         if d.feed.is_some() && !d.on {
             return Err("FeedFile needs Daily On: the feed tells what happens in the weekly challenge".into());
@@ -509,7 +514,7 @@ pub struct KeyInfo {
 fn choices(name: &str) -> &'static [&'static str] {
     match name {
         "LogLevel" => &["quiet", "normal", "verbose"],
-        "LogFiles" | "Record" | "Telemetry" | "Daily" | "DailyBlind" | "Records" | "Upload" => &["On", "Off"],
+        "LogFiles" | "Record" | "Telemetry" | "Daily" | "DailyBlind" | "ReserveNames" | "Records" | "Upload" => &["On", "Off"],
         _ => &[],
     }
 }
@@ -752,7 +757,7 @@ mod tests {
     #[test]
     fn every_key_is_known_and_the_names_are_unique() {
         let names = key_names();
-        assert_eq!(names.len(), 50);
+        assert_eq!(names.len(), 51);
         for n in &names {
             assert!(Settings::knows(n), "{n}");
             assert_eq!(names.iter().filter(|m| canon(m) == canon(n)).count(), 1, "{n} twice");
@@ -827,6 +832,9 @@ mod tests {
         assert_eq!(s.check(), Ok(()));
         assert!(parse("Daily on").check().unwrap_err().starts_with("Daily On needs DailyDir"));
         assert_eq!(parse("Daily on\nDailyDir d").check(), Ok(()));
+        assert!(parse("ReserveNames on").check().unwrap_err().starts_with("ReserveNames On needs DailyDir"));
+        assert_eq!(parse("ReserveNames on\nDailyDir d").check(), Ok(()));
+        assert!(parse("ReserveNames on\nDailyDir d").server.reserve_names && !parse("").server.reserve_names);
         assert!(parse("DailyAttempts 40").check().unwrap_err().starts_with("DailyBank 30 is less than DailyAttempts 40"));
         assert_eq!(parse("DailyAttempts 40\nDailyBank 40").check(), Ok(()));
         // a relative folder is meant from the file's, like RecordDir; empty is none
@@ -889,7 +897,7 @@ mod tests {
     fn the_web_page_knows_every_key() {
         let info = key_info();
         let count = |e| info.iter().filter(|k| k.edit == e).count();
-        assert_eq!((count(Edit::Live), count(Edit::Restart), count(Edit::ReadOnly)), (18, 16, 16));
+        assert_eq!((count(Edit::Live), count(Edit::Restart), count(Edit::ReadOnly)), (18, 17, 16));
         for k in &info {
             assert!(!k.group.is_empty() && !k.help.is_empty(), "{} has no group or help", k.name);
             for c in k.choices {
@@ -911,6 +919,7 @@ mod tests {
         assert!(of("WebToken").help.starts_with("The admin token"), "{}", of("WebToken").help);
         assert!(of("LogLevel").help.contains("\nnormal: also who connects"), "{}", of("LogLevel").help);
         // the web interface's own keys, the files and folders and where it listens are never changed from the page
+        assert_eq!(of("ReserveNames").group, "Player names");
         for n in ["Records", "RecordsDir", "RecordsTop"] {
             assert_eq!(of(n).group, "Records", "{n}");
         }

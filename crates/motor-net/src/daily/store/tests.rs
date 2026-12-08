@@ -61,6 +61,31 @@ fn the_first_key_holds_a_name() {
     assert_eq!(p.claim(h(5), "żANETA", d, 10), Err(Reason::NameTaken));
 }
 
+/// #865: what `ReserveNames` adds: space runs fold, `Player` is everybody's, only typable names, and a visit renews.
+#[test]
+fn reserving_folds_spaces_frees_player_and_renews_at_each_visit() {
+    let mut p = Players::default();
+    let d = day("2026-11-16");
+    p.claim(h(1), "Ann  Lee", d, 10).unwrap();
+    assert_eq!(p.claim(h(2), "ann lee", d, 10), Err(Reason::NameTaken), "two spaces are one");
+    assert!(!reservable("Player") && !reservable(" pLAYER ") && reservable("Player 2") && reservable("Ann"));
+    assert!(typable("Sin-2 [SWE]") && !typable("Żaneta") && !typable("A\u{200b}nn"));
+    // a visit after the claim day makes the claim count from that day; the same day again changes nothing
+    let mut reg = Register::new([1; 16], p);
+    let later = Day(d.0 + LAPSE_DAYS - 1);
+    assert_eq!(reg.reserve(h(1), "Ann Lee", later, 0), Ok(true));
+    assert_eq!(reg.players.get(&h(1)).unwrap().claim, Some(later));
+    assert_eq!(reg.reserve(h(1), "Ann Lee", later, 0), Ok(false));
+    // so it still holds where the first claim would have lapsed, and lapses LAPSE_DAYS after the visit
+    assert_eq!(reg.players.holder("Ann Lee", Day(d.0 + LAPSE_DAYS + 5)).map(|p| p.hash), Some(h(1)));
+    assert!(reg.players.holder("Ann Lee", Day(later.0 + LAPSE_DAYS + 1)).is_none());
+    // a key's first visit claims; another key's is refused; the file says it
+    assert_eq!(reg.reserve(h(3), "Bob", later, 0), Ok(true));
+    assert_eq!(reg.reserve(h(4), "BOB", later, 0), Err(Reason::NameTaken));
+    let w = reg.write();
+    assert_eq!((w.file.as_str(), Players::parse(&w.text).unwrap()), (PLAYERS_FILE, reg.players.clone()));
+}
+
 #[test]
 fn a_new_name_moves_the_claim() {
     let mut p = Players::default();
@@ -219,12 +244,13 @@ fn reference_files_round_trip_and_are_strict() {
     assert!(!r.official(&other, 3, 7) && r.official(&other, 3, 1));
     assert!(!r.official(&Fingerprint { tune: 1, ..fp }, 3, 7));
     // #838: how many of the pinned files a game lacks or has different (a file never pinned is not counted)
-    assert_eq!((r.differing(&fp), r.differing(&other), Reference::default().differing(&other)), ((0, 0), (0, 1), (0, 0)));
+    assert_eq!((r.differing(&fp), r.differing(&other)), ((0, 0), (0, 1)));
     other.tracks[2] = 9;
     assert_eq!(r.differing(&other), (1, 1));
     other.cars[6] = 0;
     assert_eq!(r.differing(&other), (1, 1), "a pinned car the game lacks differs");
-    assert!(Reference::default().official(&Fingerprint { tune: DEFAULT_TUNE, ..Fingerprint::default() }, 1, 1), "nothing pinned: the tuning decides");
+    assert!(!Reference::default().official(&fp, 3, 7), "nothing pinned: only the allowed installs' files");
+    assert_eq!(Reference::default().differing(&fp), (1, 1), "nothing pinned: the files no allowed install has (absent ones are no difference)");
     for (bad, why) in [
         ("Track 9 00000001", "line 1: \"9\""),
         ("Car 0 00000001", "line 1: \"0\""),
@@ -331,4 +357,101 @@ fn open_reads_the_tapes_back_and_skips_a_broken_one() {
     write_tape(&d.0, &gone).unwrap();
     write_tape(&d.0, &gone).unwrap();
     assert_eq!(open(&d.0).unwrap().tapes.len(), 2);
+}
+
+/// #864: the allowed installs' files are official with or without a pin, a pin adds its own, and a pin taken from a
+/// patch 3.0 game holds the 1998 hashes (one per slot, as the server's fingerprints).
+#[test]
+fn allowed_installs_are_official_and_pins_are_canonical() {
+    let k = crate::known::Known::get();
+    let (t1, c6) = (k.tracks[0].clone(), k.cars[5].clone());
+    assert!(t1.len() >= 2 && c6.len() >= 2, "1998 and 3.0 differ in track 1 and car 6");
+    let patched = k.install(DEFAULT_TUNE, usize::MAX);
+    let none = Reference::default();
+    assert!(none.official(&patched, 1, 6) && none.differing(&patched) == (0, 0));
+    assert!(!none.official(&Fingerprint { tune: 1, ..patched }, 1, 6), "the tuning still decides");
+    let mut odd = patched;
+    odd.cars[5] = 0x1234_5678;
+    assert!(!none.official(&odd, 1, 6) && none.official(&odd, 1, 5) && none.differing(&odd) == (0, 1));
+    // a pin of the odd car: official too, and the allowed one stays so
+    let pin = Reference::of(&odd, "Ann", 0);
+    assert!(pin.official(&odd, 1, 6) && pin.official(&patched, 1, 6));
+    assert!(!pin.official(&Fingerprint { cars: [0x0bad_0bad; 14], ..patched }, 1, 6));
+    // a pin file written from a 3.0 game before #864 reads as the canonical hashes
+    let old = format!("Pinned 2026-11-20T00:00:00Z Ann\nTrack 1 {:08x}\nCar 6 {:08x}\n", t1[1], c6[1]);
+    let r = Reference::parse(&old).unwrap();
+    assert_eq!((r.tracks[0], r.cars[5]), (t1[0], c6[0]));
+    assert_eq!(crate::known::canonical(&patched).tracks[0], t1[0]);
+}
+
+/// #865 phase 2: `aliases.txt` reads back what it wrote, resolves an alias to its first hash and a revoked key to none,
+/// and a second loss chains to the same first hash; a broken file is refused with its line.
+#[test]
+fn aliases_resolve_revoke_and_chain() {
+    let mut a = Aliases::default();
+    assert_eq!(a.resolve(h(1)), Some(h(1)));
+    // Ann (1) lost her key; key 2 stands for her
+    a.redirect(h(2), h(1));
+    assert_eq!((a.resolve(h(2)), a.resolve(h(1))), (Some(h(1)), None));
+    // and lost key 2 as well: key 3 stands for her, key 2 is revoked, still one hop to 1
+    a.redirect(h(3), h(1));
+    assert_eq!((a.resolve(h(3)), a.resolve(h(2)), a.resolve(h(1)), a.resolve(h(9))), (Some(h(1)), None, None, Some(h(9))));
+    assert!(a.knows(&h(1)) && a.knows(&h(2)) && a.knows(&h(3)) && !a.knows(&h(9)) && a.is_alias(&h(3)) && !a.is_alias(&h(1)));
+    let w = a.write();
+    assert_eq!((w.file.as_str(), Aliases::parse(&w.text).unwrap()), (ALIASES_FILE, a.clone()));
+    assert_eq!(w.text.lines().filter(|l| !l.starts_with('#')).count(), 4, "{}", w.text);
+    let (x, y, z) = (h(1).to_string(), h(2).to_string(), h(3).to_string());
+    for (bad, why) in [
+        (format!("Alias {x}"), "line 1: not Alias"),
+        (format!("Alias {x} {x}"), "stands for itself"),
+        (format!("Alias {y} {x}\nalias {y} {z}"), "line 2: "),
+        (format!("Revoked {x}\nRevoked {x}"), "revoked twice"),
+        (format!("Alias {z} {y}\nAlias {y} {x}"), "line 1: "),
+        (format!("Moved {x}"), "unknown key"),
+        ("Revoked 12".to_owned(), "not a key hash"),
+    ] {
+        let e = Aliases::parse(&bad).unwrap_err();
+        assert!(e.contains(why), "{bad}: {e}");
+    }
+    assert_eq!(parse_code(" 3f9a-c21b "), Some("3F9A-C21B".into()));
+    assert_eq!(parse_code("3F9AC21B"), Some("3F9A-C21B".into()));
+    assert!(parse_code("3F9A-C21").is_none() && parse_code("3F9A-C21G").is_none());
+    assert_eq!(code_of(&KeyHash([0xab; HASH_BYTES])), "ABAB-ABAB");
+}
+
+/// #865 phase 2: `name move` with a refusal's code and with a takeover's; what it refuses.
+#[test]
+fn a_name_moves_to_the_code_of_a_refused_or_a_new_key() {
+    let d = day("2026-12-08");
+    let mut reg = Register::new([1; 16], Players::default());
+    reg.reserve(h(1), "Ann", d, 0).unwrap();
+    reg.reserve(h(5), "Eve", d, 0).unwrap();
+    assert_eq!(reg.reserve(h(2), "ann", d, 0), Err(Reason::NameTaken));
+    let code = reg.refused("ann", h(2), d.start_ms());
+    assert_eq!(code, code_of(&h(2)));
+    // Eve, who has a name of her own, is refused Ann's too
+    let eve = reg.refused("Ann", h(5), d.start_ms());
+    assert!(reg.move_name("Ann", &eve, d).unwrap_err().contains("holds the name \"Eve\""));
+    assert!(reg.move_name("Ann", "0000-0000", d).unwrap_err().contains("no code 0000-0000"));
+    assert!(reg.move_name("Bob", &code, d).unwrap_err().contains("no code"), "the code is for Ann");
+    let m = reg.move_name("ANN", &code.to_lowercase(), d).unwrap();
+    assert_eq!((m.old, m.new), (h(1), h(2)));
+    assert_eq!((reg.resolve(h(2)), reg.resolve(h(1))), (Some(h(1)), None));
+    assert!(reg.codes().all(|c| c.hash != h(2)), "a code is used once");
+    assert!(reg.move_name("Ann", &code, d).is_err());
+    // a claim lapses; another key takes the name over and its code is logged; the move gives it Ann's history
+    let later = Day(d.0 + LAPSE_DAYS + 1);
+    assert_eq!(reg.reserve(h(7), "Ann", later, 0), Ok(true));
+    let log = reg.take_log();
+    assert!(log.len() == 1 && log[0].contains(&format!("code {}", code_of(&h(7)))), "{log:?}");
+    let c = reg.codes().find(|c| c.hash == h(7)).unwrap().clone();
+    assert_eq!(c.kind, CodeKind::TookOver { from: h(1) });
+    let m = reg.move_name("Ann", &c.code(), later).unwrap();
+    assert_eq!((m.old, m.new), (h(1), h(7)));
+    assert_eq!((reg.resolve(h(7)), reg.resolve(h(2))), (Some(h(1)), None), "the second key is revoked too");
+    assert_eq!(reg.players.holder("Ann", later).map(|p| p.hash), Some(h(1)));
+    assert_eq!(reg.players.get(&h(7)).unwrap().claim, None);
+    // a key that is in aliases.txt is not moved again
+    let again = reg.refused("Eve", h(2), later.start_ms());
+    assert!(reg.move_name("Eve", &again, later).unwrap_err().contains("already"));
 }

@@ -43,7 +43,7 @@ use motor_net::server::{spawn, Admin, LogLine, ServerHandle};
 use motor_net::web::{SettingsFile, WebConfig};
 
 const USAGE: &str = "usage: motorhead-server [--config FILE] [--port N] [--bind IP] [--name TEXT] [--motd TEXT] [--max-sessions N]\n                        [--max-clients N] [--max-per-address N] [--ban-file FILE] [--log-level quiet|normal|verbose]\n                        [--log-stats S] [--log-files on|off] [--log-dir DIR] [--log-keep DAYS] [--seat-timeout S] [--rejoin-timeout S] [--ready-delay S] [--load-timeout S] [--start-lead S] [--finish-timeout S]\n                        [--min-lap S] [--web-port N] [--web-bind IP] [--web-token TEXT] [--web-users FILE] [--web-proxy IP] [--web-hosts NAMES]\n                        [--record on|off] [--record-max-mb N] [--record-dir DIR] [--record-keep N] [--tape-rate KB]\n                        [--daily on|off] [--daily-dir DIR] [--daily-tracks N,..] [--daily-cars N,..] [--daily-rain PCT] [--daily-attempts N] [--daily-bank N]\n                        [--daily-blind on|off] [--daily-tape-mb N] [--daily-max N] [--daily-grace MIN]\n                        [--records on|off] [--records-dir DIR] [--records-top N] [--verbose] [--version]";
-const COMMANDS: &str = "commands: status | kick ID | close ID | ban IP | unban IP | say TEXT | motd [TEXT] | daily [strike NAME | replay NAME | reroll | pin ID | unpin | release NAME] | records strike NAME | quit   (ids as status shows them)";
+const COMMANDS: &str = "commands: status | kick ID | close ID | ban IP | unban IP | say TEXT | motd [TEXT] | daily [strike NAME | replay NAME | reroll | pin ID | unpin | release NAME] | name codes | name move NAME CODE | name release NAME | records strike NAME | quit   (ids as status shows them)";
 
 /// A mistake in what the program was told: said, with the usage, and no start (exit 2).
 fn fail(text: &str) -> ! {
@@ -227,11 +227,14 @@ fn main() {
     if let Some(dir) = &races {
         archive::probe(dir).unwrap_or_else(|e| die(1, &format!("cannot write the race archive: {e}")));
     }
-    // the weekly challenge (#578): its folder is read now, and a file in it that cannot be understood stops the start
-    let weekly = settings.server.daily.dir.clone().filter(|_| settings.server.daily.on);
-    if let Some(dir) = &weekly {
-        settings.server.daily_files = daily::store::open(dir).unwrap_or_else(|e| die(1, &format!("cannot use the weekly challenge's folder: {e}")));
+    // the weekly challenge (#578) and the reserved names (#865): their folder is read now, and a file in it that cannot be
+    // understood stops the start
+    let (on, reserve) = (settings.server.daily.on, settings.server.reserve_names);
+    if let Some(dir) = settings.server.daily.dir.clone().filter(|_| on || reserve) {
+        settings.server.daily_files = daily::store::open(&dir).unwrap_or_else(|e| die(1, &format!("cannot use the weekly challenge's folder: {e}")));
     }
+    let weekly = settings.server.daily.dir.clone().filter(|_| on);
+    let reserved = settings.server.daily.dir.clone().filter(|_| reserve).map(|dir| (dir, settings.server.daily_files.players.len()));
     // the feed (#784): its folder and file are made now, and the keys of its end read so a restart tells nothing twice
     if let Some(path) = settings.server.daily.feed.clone().filter(|_| settings.server.daily.on) {
         settings.server.daily_files.feed_seen = daily::feed::open(&path).unwrap_or_else(|e| die(1, &format!("cannot use the feed file {}: {e}", path.display())));
@@ -293,6 +296,9 @@ fn main() {
     if let Some((dir, players, last)) = weekly {
         let last = last.map_or_else(|| "no week rolled yet".to_owned(), |(w, t, c)| format!("last rolled {w}: track {t}, car {c}"));
         say!("weekly challenge on: {} ({players} player{}, {last})", dir.display(), if players == 1 { "" } else { "s" });
+    }
+    if let Some((dir, players)) = reserved {
+        say!("names reserved: {} ({players} player{})", dir.join(daily::store::PLAYERS_FILE).display(), if players == 1 { "" } else { "s" });
     }
     if let Some((dir, bad)) = records {
         let skipped = if bad == 0 { String::new() } else { format!(" ({bad} line{} that could not be read skipped)", if bad == 1 { "" } else { "s" }) };

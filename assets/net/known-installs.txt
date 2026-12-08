@@ -1,0 +1,35 @@
+# Allowed installs (#864): per track and car slot, the fingerprint hashes (motor_sim::fingerprint) of the installs
+# whose times count as official and that play strict sessions together. Generated, do not edit by hand:
+#   cargo run --release -p motor-sim --example fingerprints -- LABEL=DIR ... > assets/net/known-installs.txt
+# Track N HASH LABEL..., Car N HASH LABEL... (8 hex digits); the first hash of a slot is its canonical one.
+Track 1 02494b40 1998
+Track 1 4a799eb4 3.0
+Track 2 88787598 1998
+Track 2 7bbcd9a3 3.0
+Track 3 0bc16f26 1998
+Track 3 2133bf8b 3.0
+Track 4 cc139cf2 1998
+Track 4 f933d51f 3.0
+Track 5 36980569 1998
+Track 5 070d3c38 3.0
+Track 6 6075bca8 1998
+Track 6 495528f4 3.0
+Track 7 df11955f 1998
+Track 7 130dac68 3.0
+Track 8 a0607e95 1998
+Track 8 85ca263f 3.0
+Car 1 5e3f1b6e 1998 3.0
+Car 2 7b318cb1 1998 3.0
+Car 3 b12a3fc8 1998 3.0
+Car 4 07985803 1998 3.0
+Car 5 9d2bc2a5 1998 3.0
+Car 6 aed6350f 1998
+Car 6 7988e19a 3.0
+Car 7 7e12ecdc 1998 3.0
+Car 8 0b8e8cf9 1998 3.0
+Car 9 4cf8f5a5 1998 3.0
+Car 10 fb5244c1 1998 3.0
+Car 11 22f87b18 1998 3.0
+Car 12 14ec69fa 1998 3.0
+Car 13 df63a0b2 1998 3.0
+Car 14 63167647 1998 3.0

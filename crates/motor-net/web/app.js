@@ -161,7 +161,7 @@ function renderPin(d) {
   const box = $("daily-pin");
   if (asking(box)) return;
   const when = d.pinned ? new Date(d.pinned.at_ms).toLocaleDateString() : "";
-  const line = el("span", d.pinned ? "" : "warn", d.pinned ? "Official files pinned from " + d.pinned.name + "'s game on " + when : "No files pinned: no time is official yet");
+  const line = el("span", "", d.pinned ? "Official files: the allowed installs' and those pinned from " + d.pinned.name + "'s game on " + when : "Official files: the allowed installs' (1998, patch 3.0); nothing pinned");
   box.replaceChildren(line);
   if (d.pinned && may("admin") && last && last.status) {
     box.append(" ", confirmButton("Unpin", "Unpin? Times stop being official", () => send("daily unpin")));
@@ -267,13 +267,12 @@ function confirmButton(label, ask, run) {
 // would be gone before the second click.
 const asking = (box) => !!box.querySelector(".confirm");
 
-// #838: the Files column: this game's track and car files against the weekly challenge's pin.
+// #838: the Files column: this game's track and car files against the allowed installs (#864) and the weekly challenge's pin.
 function filesCell(f) {
   const c = td("");
   if (f === null || f === undefined) c.append(el("span", "dim", "-"));
   else if (f === "none") c.append(el("span", "chip warn", "no files"));
-  else if (f === "unpinned") c.append(el("span", "dim", "nothing pinned"));
-  else if (f === "same") c.append(el("span", "chip racing", "same as pin"));
+  else if (f === "same") c.append(el("span", "chip racing", "allowed"));
   else {
     const n = (k, w) => (f[k] ? f[k] + " " + w + (f[k] === 1 ? "" : "s") : "");
     c.append(el("span", "chip warn", "differs: " + [n("tracks", "track"), n("cars", "car")].filter(Boolean).join(", ")));

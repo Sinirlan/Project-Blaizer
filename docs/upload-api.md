@@ -8,8 +8,8 @@ itself does no HTTPS and holds no key. Setup: [the hosting guide](server.md), "U
 ## What counts as a race
 
 - **Official races only,** with official rows only: the same rule as the records. A row is official when the player's
-  track and car files match the files pinned with `daily pin ID` and the tuning is the default. Without a pin nothing is
-  written, and the server's start log says so.
+  track and car files are an unmodified 1998 or patch 3.0 install's (#864) or match the files pinned with `daily pin ID`,
+  and the tuning is the default.
 - **Room races** (`"mode":"race"`): one document when the race ends. A player who did not finish (still driving, or
   left) has `status` `dnf` and `raceTimeMs` 0.
 - **Only players whose game said who they are:** a row appears only if the game sent its profile (team, gearbox, controller,

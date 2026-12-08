@@ -6110,6 +6110,7 @@ impl Game {
                     log::warn!(target: "net", "connection over: {why:?}");
                     // the version requester names the server's, and the client is dropped before it is drawn
                     self.multi.server_version = n.player.client().server_version().map(str::to_owned);
+                    self.multi.refusal_code = n.player.client().refusal_code().map(str::to_owned);
                     lost = Some(Lost::Gone(why));
                 }
                 // the server gave up on this game at the loading barrier: the flags' player has no room to go back to

@@ -1608,7 +1608,6 @@ fn files_json(f: PlayerFiles) -> String {
     match f {
         PlayerFiles::Unknown => "null".to_owned(),
         PlayerFiles::NoReport => r#""none""#.to_owned(),
-        PlayerFiles::NotPinned => r#""unpinned""#.to_owned(),
         PlayerFiles::Same => r#""same""#.to_owned(),
         PlayerFiles::Differs { tracks, cars } => format!(r#"{{"tracks":{tracks},"cars":{cars}}}"#),
     }

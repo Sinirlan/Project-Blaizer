@@ -93,33 +93,58 @@ fn first(c: &motor_data::cfg::Config, k: &str) -> Option<String> {
     c.get(k).and_then(|e| e.values.first().cloned())
 }
 
-/// The hash of track `n`; 0 when `Game/TrackN.trk` is not in the install.
-pub fn track_hash(root: &Path, n: u32) -> u32 {
-    let name = format!("Game/Track{n}.trk");
-    let Ok(cfg) = fs::config(root, &name) else { return 0 };
+/// One input of a track or car hash, in hashing order (`inputs`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Input {
+    /// a file, as the install names it (mixed with its name; a missing file is a value of its own)
+    File(String),
+    /// the config has no `key` naming a file (`CollisionName`, ...)
+    NoKey(&'static str),
+}
+
+/// What the hash of a track or car (`Kind`) reads; `None` when its config is not in the install. The snapshot tool
+/// (`examples/fingerprints.rs`) uses it to say which file two installs differ in.
+pub fn inputs(root: &Path, kind: Kind, n: u32) -> Option<Vec<Input>> {
+    let (name, keys): (String, &[&'static str]) = match kind {
+        Kind::Track => (format!("Game/Track{n}.trk"), &["CollisionName", "MaterialsName", "SplineName"]),
+        Kind::Car => (format!("Game/car{n:02}.car"), &["CollisionName"]),
+    };
+    let cfg = fs::config(root, &name).ok()?;
+    let mut out = vec![Input::File(name)];
+    out.extend(keys.iter().map(|&k| first(&cfg, k).map_or(Input::NoKey(k), Input::File)));
+    if kind == Kind::Track {
+        out.push(Input::File("Data/Material.mat".into()));
+    }
+    Some(out)
+}
+
+/// A track or a car.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Track,
+    Car,
+}
+
+fn hash_of(root: &Path, kind: Kind, n: u32) -> u32 {
+    let Some(inputs) = inputs(root, kind, n) else { return 0 };
     let mut h = Fnv::default();
-    mix(&mut h, root, &name);
-    for key in ["CollisionName", "MaterialsName", "SplineName"] {
-        match first(&cfg, key) {
-            Some(f) => mix(&mut h, root, &f),
-            None => h.update(&[2]),
+    for i in &inputs {
+        match i {
+            Input::File(f) => mix(&mut h, root, f),
+            Input::NoKey(_) => h.update(&[2]),
         }
     }
-    mix(&mut h, root, "Data/Material.mat");
     fold(h)
+}
+
+/// The hash of track `n`; 0 when `Game/TrackN.trk` is not in the install.
+pub fn track_hash(root: &Path, n: u32) -> u32 {
+    hash_of(root, Kind::Track, n)
 }
 
 /// The hash of car `n`; 0 when `Game/carNN.car` is not in the install.
 pub fn car_hash(root: &Path, n: u32) -> u32 {
-    let name = format!("Game/car{n:02}.car");
-    let Ok(cfg) = fs::config(root, &name) else { return 0 };
-    let mut h = Fnv::default();
-    mix(&mut h, root, &name);
-    match first(&cfg, "CollisionName") {
-        Some(f) => mix(&mut h, root, &f),
-        None => h.update(&[2]),
-    }
-    fold(h)
+    hash_of(root, Kind::Car, n)
 }
 
 /// Everything: reads the track and car files, so run it on a thread.

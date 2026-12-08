@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 use crate::bans;
 use crate::daily::calendar::Day;
 use crate::daily::standings::See;
-use crate::daily::store::{Job as DailyJob, KeyHash, Loaded as DailyFiles};
+use crate::daily::store::{self as daily_store, Job as DailyJob, KeyHash, Loaded as DailyFiles, Register, Write as DailyWrite};
 use crate::records::{self, Board, Job as RecordJob, Record, Src};
 use crate::upload::{self, Job as UploadJob};
 use crate::daily::{room, Daily, DailyCfg, WeeklyUpload};
@@ -93,6 +93,9 @@ pub struct ServerConfig {
     /// (`RecordsDir`), starting from what `records::open` read there at the program's start (like `bans`)
     pub records: bool,
     pub records_dir: Option<PathBuf>,
+    /// #865: a name belongs to the first player key that uses it, in every room (`ReserveNames`); the keys and claims
+    /// are kept in `daily.dir` (`DailyDir`), opened into `daily_files` like the weekly challenge's
+    pub reserve_names: bool,
     pub records_board: Board,
     /// the places a table of `/api/records` gives (`RecordsTop`)
     pub records_top: usize,
@@ -104,7 +107,7 @@ pub struct ServerConfig {
 
 impl Default for ServerConfig {
     fn default() -> ServerConfig {
-        ServerConfig { name: "Motorhead server".into(), version: motor_version::DISPLAY.into(), max_sessions: 32, max_clients: 128, timing: Timing::default(), relay_hz: 60, timeout_ms: TIMEOUT_MS, away_ms: 3000, seat_ms: SEAT_MS, rejoin_ms: REJOIN_MS, limits: Limits::default(), motd: String::new(), bans: Vec::new(), ban_file: None, seed: None, record: RecordCfg::default(), tape_rate: 256 * 1024, record_dir: None, record_keep: 20, daily: DailyCfg::default(), daily_files: DailyFiles::default(), stats_ms: STATS_MS, telemetry: true, records: false, records_dir: None, records_board: Board::default(), records_top: records::TOP_DEFAULT, upload: false, upload_dir: None }
+        ServerConfig { name: "Motorhead server".into(), version: motor_version::DISPLAY.into(), max_sessions: 32, max_clients: 128, timing: Timing::default(), relay_hz: 60, timeout_ms: TIMEOUT_MS, away_ms: 3000, seat_ms: SEAT_MS, rejoin_ms: REJOIN_MS, limits: Limits::default(), motd: String::new(), bans: Vec::new(), ban_file: None, seed: None, record: RecordCfg::default(), tape_rate: 256 * 1024, record_dir: None, record_keep: 20, daily: DailyCfg::default(), daily_files: DailyFiles::default(), stats_ms: STATS_MS, telemetry: true, records: false, records_dir: None, reserve_names: false, records_board: Board::default(), records_top: records::TOP_DEFAULT, upload: false, upload_dir: None }
     }
 }
 
@@ -266,8 +269,12 @@ pub enum Admin {
     DailyPin(PlayerId),
     /// #838: no files are pinned any more (`daily unpin`)
     DailyUnpin,
-    /// the name is free again (`daily release NAME`): for a player who lost the key file
+    /// the name is free again (`name release NAME`, also `daily release NAME`)
     DailyRelease(String),
+    /// #865: the codes of the keys refused a name or that took over a lapsed one (`name codes`)
+    NameCodes,
+    /// #865: the name goes to the key of the code, with its history; the old key is revoked (`name move NAME CODE`)
+    NameMove(String, String),
     /// #634: the web page's Server Settings, the keys a running server takes at once; not a typed command
     Configure(Box<LiveConfig>),
     /// #816: every record of the player holding this name is gone (`records strike NAME`)
@@ -275,7 +282,7 @@ pub enum Admin {
 }
 
 /// The operator's commands as they are typed, for `Admin::parse`.
-pub const ADMIN_COMMANDS: &str = "kick ID | close ID | ban IP | unban IP | say TEXT | motd [TEXT] | daily [strike NAME | replay NAME | reroll | pin ID | unpin | release NAME] | records strike NAME";
+pub const ADMIN_COMMANDS: &str = "kick ID | close ID | ban IP | unban IP | say TEXT | motd [TEXT] | daily [strike NAME | replay NAME | reroll | pin ID | unpin | release NAME] | name codes | name move NAME CODE | name release NAME | records strike NAME";
 
 impl Admin {
     /// One command line as the console and the web interface (#414) take it: `kick ID`, `close ID`, `ban IP`,
@@ -303,6 +310,23 @@ impl Admin {
                     "unpin" if arg.trim().is_empty() => Ok(Admin::DailyUnpin),
                     "release" => name().map(Admin::DailyRelease).ok_or_else(|| "daily release needs a player name".into()),
                     _ => Err("daily takes nothing, strike NAME, replay NAME, reroll, pin ID, unpin or release NAME".into()),
+                }
+            }
+            "name" => {
+                let (sub, arg) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+                match sub {
+                    "codes" if arg.trim().is_empty() => Ok(Admin::NameCodes),
+                    "release" => Some(clean(arg, NAME_CHARS)).filter(|n| !n.is_empty()).map(Admin::DailyRelease).ok_or_else(|| "name release needs a player name".into()),
+                    "move" => {
+                        let (name, code) = arg.trim().rsplit_once(char::is_whitespace).ok_or("name move needs a player name and a code")?;
+                        let name = clean(name, NAME_CHARS);
+                        let code = daily_store::parse_code(code).ok_or_else(|| format!("\"{}\" is not a code (8 hex digits, as 3F9A-C21B)", clean(code, NAME_CHARS)))?;
+                        if name.is_empty() {
+                            return Err("name move needs a player name and a code".into());
+                        }
+                        Ok(Admin::NameMove(name, code))
+                    }
+                    _ => Err("name takes codes, move NAME CODE or release NAME".into()),
                 }
             }
             "records" => match rest.split_once(char::is_whitespace) {
@@ -419,11 +443,11 @@ pub struct PlayerInfo {
     pub away: bool,
     pub connected_ms: u64,
     pub resends: u64,
-    /// #838: this game's track and car files against the weekly challenge's pin
+    /// #838: this game's track and car files against the allowed installs and the weekly challenge's pin
     pub files: PlayerFiles,
 }
 
-/// #838: what a player's game has of the pinned files, for the web page's Files column and its Pin button.
+/// #838: what a player's game has of the allowed (#864) or pinned files, for the web page's Files column and its Pin button.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PlayerFiles {
     /// the server has no weekly challenge, or the seat is held and the game is away: nothing to say
@@ -431,11 +455,9 @@ pub enum PlayerFiles {
     Unknown,
     /// the game reported no files (an old game): it cannot be pinned
     NoReport,
-    /// files are reported and nothing is pinned yet
-    NotPinned,
-    /// every pinned file is the same here
+    /// every file is an allowed install's or the pinned one
     Same,
-    /// this many pinned tracks and cars are different or missing here
+    /// this many tracks and cars are neither an allowed install's nor pinned (under a pin: different or missing)
     Differs { tracks: u8, cars: u8 },
 }
 
@@ -582,6 +604,16 @@ impl fmt::Display for Snapshot {
         writeln!(f, "  in {} datagrams / {} KB, out {} / {} KB, {} bad, {} resends", c.datagrams_in, c.bytes_in / 1024, c.datagrams_out, c.bytes_out / 1024, c.bad_datagrams, c.resends)?;
         writeln!(f, "  now in {:.1} KB/s, out {:.1} KB/s; {} over a rate limit, {} closed for it, {} re-binds, {} rejoins, {} status queries", f64::from(self.rate_in) / 1024.0, f64::from(self.rate_out) / 1024.0, c.limited, c.flooders, c.rebinds, c.rejoins, c.queries)?;
         write!(f, "  {} connects, {} refused, {} timeouts, {} races started, {} finished, {} states relayed", c.connects, c.refused, c.timeouts, c.races_started, c.races_finished, c.states_relayed)
+    }
+}
+
+/// #865: a time span for the operator, `45 s`, `12 min`, `3 h`, `2 d`.
+fn ago(ms: u64) -> String {
+    match ms / 1000 {
+        s if s < 60 => format!("{s} s"),
+        s if s < 3600 => format!("{} min", s / 60),
+        s if s < 86_400 => format!("{} h", s / 3600),
+        s => format!("{} d", s / 86_400),
     }
 }
 
@@ -776,6 +808,10 @@ pub struct Server {
     tokens: u64,
     /// the weekly challenge (#578), when the server has one (`Daily On`)
     daily: Option<Daily>,
+    /// #865: the keys and name claims with `ReserveNames On` and `Daily Off` (the weekly holds them while it is on),
+    /// and `players.txt` when it changed, until `drain_daily`
+    names: Option<Register>,
+    names_writes: Vec<DailyWrite>,
     /// UTC, ms since 1970, as `set_unix_ms` last said (0 = not yet): the weekly challenge's clock
     unix_ms: u64,
     /// #816: the best official times, shared with the web interface (`Records On`), and the file's changes until
@@ -799,14 +835,13 @@ impl Server {
         // a held player may report a finish that much later
         cfg.timing.late_ms = cfg.timing.late_ms.max(cfg.seat_ms + LATE_SLACK_MS);
         let banned = std::mem::take(&mut cfg.bans).into_iter().map(addr_key).collect();
+        let names = (cfg.reserve_names && !cfg.daily.on).then(|| Register::take(&mut cfg.daily_files));
         let mut daily = cfg.daily.on.then(|| Daily::new(cfg.daily.clone(), std::mem::take(&mut cfg.daily_files), cfg.timing));
         if let Some(d) = daily.as_mut() {
             d.set_telemetry(cfg.telemetry);
         }
         let records = cfg.records.then(|| Arc::new(RwLock::new(std::mem::take(&mut cfg.records_board))));
-        // #816: a time is official only against a pinned reference, which only the weekly challenge has
-        let unpinned = records.is_some() && !daily.as_ref().is_some_and(|d| d.reference().pinned.is_some());
-        let mut server = Server {
+        Server {
             link,
             cfg,
             cookies: Cookies::default(),
@@ -833,6 +868,8 @@ impl Server {
             parked: HashMap::new(),
             tokens: 0,
             daily,
+            names,
+            names_writes: Vec::new(),
             unix_ms: 0,
             card_at_ms: 0,
             tables_due: false,
@@ -841,14 +878,16 @@ impl Server {
             records,
             record_jobs: Vec::new(),
             upload_jobs: Vec::new(),
-        };
-        if unpinned {
-            server.warn(0, "records: no pinned reference (Daily On and `daily pin ID`), so no time is official and none is kept".into());
         }
-        if server.cfg.upload && !server.daily.as_ref().is_some_and(|d| d.reference().pinned.is_some()) {
-            server.warn(0, "upload: no pinned reference (Daily On and `daily pin ID`), so no race is official and none is written".into());
+    }
+
+    /// #816, #864: a time with `fp` on `track` and `car` is official: the default tuning and an allowed install's files, or
+    /// the weekly challenge's pinned ones (`Reference::official`; without Daily nothing can be pinned).
+    fn official(&self, fp: &Fingerprint, track: u8, car: u8) -> bool {
+        match self.daily.as_ref() {
+            Some(d) => d.official(fp, track, car),
+            None => crate::daily::store::Reference::default().official(fp, track, car),
         }
-        server
     }
 
     /// A server on a UDP socket at `addr`.
@@ -914,11 +953,13 @@ impl Server {
     }
 
     /// The weekly challenge's files that changed since the last call (#578), for its folder (`DailyCfg::dir`): text files
-    /// and best-lap tapes. The caller writes them (`daily::store::Job::run`), away from the relay.
+    /// and best-lap tapes; #865: `players.txt` of `ReserveNames` with the weekly off. The caller writes them (`daily::store::Job::run`), away from the relay.
     pub fn drain_daily(&mut self) -> Vec<DailyJob> {
-        let Some(d) = self.daily.as_mut() else { return Vec::new() };
-        let mut jobs: Vec<DailyJob> = d.drain_writes().into_iter().map(DailyJob::File).collect();
-        jobs.extend(d.drain_tapes().into_iter().map(DailyJob::Tape));
+        let mut jobs: Vec<DailyJob> = self.names_writes.drain(..).map(DailyJob::File).collect();
+        if let Some(d) = self.daily.as_mut() {
+            jobs.extend(d.drain_writes().into_iter().map(DailyJob::File));
+            jobs.extend(d.drain_tapes().into_iter().map(DailyJob::Tape));
+        }
         jobs
     }
 
@@ -945,17 +986,13 @@ impl Server {
         self.say_all(now_ms, false, "server closed".into());
     }
 
-    /// #838: `fp` against the weekly challenge's pin.
+    /// #838: `fp` against the allowed installs (#864) and the weekly challenge's pin.
     fn files_of(&self, fp: &Fingerprint) -> PlayerFiles {
         let Some(d) = self.daily.as_ref() else { return PlayerFiles::Unknown };
         if !fp.reported() {
             return PlayerFiles::NoReport;
         }
-        let r = d.reference();
-        if r.pinned.is_none() {
-            return PlayerFiles::NotPinned;
-        }
-        match r.differing(fp) {
+        match d.reference().differing(fp) {
             (0, 0) => PlayerFiles::Same,
             (tracks, cars) => PlayerFiles::Differs { tracks: tracks as u8, cars: cars as u8 },
         }
@@ -1069,6 +1106,8 @@ impl Server {
         let viewer = matches!(cmd, Admin::Kick(_) | Admin::CloseSession(_) | Admin::Daily | Admin::DailyStrike(_) | Admin::DailyReplay(_) | Admin::DailyReroll | Admin::DailyPin(_) | Admin::DailyUnpin | Admin::DailyRelease(_) | Admin::RecordsStrike(_));
         let done = match cmd {
             Admin::Daily | Admin::DailyStrike(_) | Admin::DailyReplay(_) | Admin::DailyReroll | Admin::DailyPin(_) | Admin::DailyUnpin | Admin::DailyRelease(_) => self.admin_daily(now_ms, cmd)?,
+            Admin::NameCodes => self.name_codes()?,
+            Admin::NameMove(name, code) => self.name_move(now_ms, &name, &code)?,
             Admin::RecordsStrike(name) => {
                 let board = self.records.clone().ok_or("the records are off (Records)")?;
                 let gone = board.write().unwrap_or_else(|e| e.into_inner()).strike(&name);
@@ -1160,6 +1199,54 @@ impl Server {
         Ok(done)
     }
 
+    /// #865: `name codes`: the codes kept, newest first, with how long ago and why; no addresses (#567).
+    fn name_codes(&self) -> Result<String, String> {
+        let r = self.register().ok_or("this server keeps no player names (ReserveNames Off, Daily Off)")?;
+        let lines: Vec<String> = r
+            .codes()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .map(|c| {
+                let why = match c.kind {
+                    daily_store::CodeKind::Refused => "refused",
+                    daily_store::CodeKind::TookOver { .. } => "took over a lapsed claim",
+                };
+                format!("\n  {}  {}  {why}, {} ago", c.name, c.code(), ago(self.unix_ms.saturating_sub(c.at_ms)))
+            })
+            .collect();
+        if lines.is_empty() {
+            return Ok("no codes: no player key was refused a name since the server started".into());
+        }
+        Ok(format!("name codes, newest first (`name move NAME CODE`):{}", lines.concat()))
+    }
+
+    /// #865: `name move NAME CODE` (`Register::move_name`): the files are written, and the connections of both keys end,
+    /// so the old key is out at once and the new one comes back as the name's player.
+    fn name_move(&mut self, now_ms: u64, name: &str, code: &str) -> Result<String, String> {
+        let today = Day::from_unix_ms(self.unix_ms);
+        let moved = match self.daily.as_mut() {
+            Some(d) => {
+                let m = d.register_mut().move_name(name, code, today)?;
+                d.save_register();
+                m
+            }
+            None => {
+                let r = self.names.as_mut().ok_or("this server keeps no player names (ReserveNames Off, Daily Off)")?;
+                let m = r.move_name(name, code, today)?;
+                let (p, a) = (r.write(), r.write_aliases());
+                self.queue_names(p);
+                self.queue_names(a);
+                m
+            }
+        };
+        let gone: Vec<SocketAddr> = self.conns.iter().filter(|(_, c)| c.key.is_some_and(|k| k == moved.old || k == moved.new)).map(|(a, _)| *a).collect();
+        for addr in gone {
+            self.drop_conn(now_ms, addr, Reason::Kicked, true);
+        }
+        Ok(moved.line)
+    }
+
     /// #578: the weekly challenge's commands.
     fn admin_daily(&mut self, now_ms: u64, cmd: Admin) -> Result<String, String> {
         let unix = self.unix_ms;
@@ -1168,6 +1255,17 @@ impl Server {
             Admin::DailyPin(id) => Some(self.by_player.get(id).and_then(|a| self.conns.get(a)).map(|c| (c.fp, c.name.clone())).ok_or(format!("no player {id}"))?),
             _ => None,
         };
+        // #865: names are kept with the weekly off too (`ReserveNames On`)
+        if let (Admin::DailyRelease(name), None, Some(r)) = (&cmd, &self.daily, self.names.as_mut()) {
+            if !r.players.release(name, Day::from_unix_ms(unix)) {
+                return Err(format!("nobody holds the name \"{name}\""));
+            }
+            let w = r.write();
+            self.queue_names(w);
+            return Ok(format!("the name \"{name}\" is free"));
+        }
+        // with ReserveNames the name is free in every room, not only in the weekly one
+        let scope = if self.cfg.reserve_names { "" } else { " in the weekly challenge" };
         let d = self.daily.as_mut().ok_or("this server has no weekly challenge (Daily Off)")?;
         let done = match cmd {
             Admin::Daily => return Ok(d.status(unix)),
@@ -1188,19 +1286,19 @@ impl Server {
                 if !d.pin(&fp, &name, unix) {
                     return Err(format!("{name} ({id})'s game reported no files to pin"));
                 }
-                format!("the weekly challenge's track and car files are pinned from {name}'s game ({id}): other files make a time unofficial")
+                format!("the weekly challenge's track and car files are pinned from {name}'s game ({id}): files other than these and the allowed installs' make a time unofficial")
             }
             Admin::DailyUnpin => {
                 if !d.unpin() {
                     return Err("no files are pinned".into());
                 }
-                "the pinned track and car files are gone: no time is official until `daily pin ID` pins again".to_owned()
+                "the pinned track and car files are gone: only the allowed installs' files are official".to_owned()
             }
             Admin::DailyRelease(name) => {
                 if !d.release(&name, unix) {
-                    return Err(format!("nobody holds the name \"{name}\" in the weekly challenge"));
+                    return Err(format!("nobody holds the name \"{name}\"{scope}"));
                 }
-                format!("the name \"{name}\" is free in the weekly challenge")
+                format!("the name \"{name}\" is free{scope}")
             }
             _ => return Err("not a weekly challenge command".into()),
         };
@@ -1438,11 +1536,29 @@ impl Server {
         if name.is_empty() {
             return self.refuse_conn(now_ms, from, Reason::BadName);
         }
+        // #578: who the player is, from its key (the server keeps only the hash): while it has a weekly challenge or
+        // reserves names (#865)
+        let raw = self.register().and_then(|r| r.raw_hash(&key));
+        let hash = raw.and_then(|h| self.register().and_then(|r| r.resolve(h)));
+        let reserved = self.reserve_name(&name, hash);
+        self.register_log(now_ms);
+        if let Err(why) = reserved {
+            // #865 phase 2: a key refused a name gets a code to give the admin, who can move the name to it (`name move`)
+            let unix = self.unix_ms;
+            let code = match (why, hash, self.register_mut()) {
+                (Reason::NameTaken, Some(_), Some(r)) => raw.map(|raw| r.refused(&name, raw, unix)),
+                _ => None,
+            };
+            let what = if why == Reason::NameTaken { "belongs to another player key" } else { "has characters the game cannot type" };
+            let code_note = code.as_deref().map(|c| format!(" (code {c})")).unwrap_or_default();
+            self.say(now_ms, false, format!("{from} refused: the name {name} {what}{code_note}"));
+            self.counters.refused += 1;
+            return self.end_conn(now_ms, from, why, Some(code.unwrap_or_default()));
+        }
         let id = self.new_player_id();
-        // #578: who the player is in the weekly challenge, from its key (the server keeps only the hash)
-        let hash = self.daily.as_ref().and_then(|d| d.hash_key(&key));
         let Some(c) = self.conns.get_mut(&from) else { return };
-        (c.player, c.name, c.colour, c.fp, c.horn, c.key) = (Some(id), name.clone(), colour, fp, horn_name(&horn), hash);
+        // #864: the allowed installs' hashes as one per slot, for every comparison from here on (sessions, strict rooms, the pin)
+        (c.player, c.name, c.colour, c.fp, c.horn, c.key) = (Some(id), name.clone(), colour, crate::known::canonical(&fp), horn_name(&horn), hash);
         self.by_player.insert(id, from);
         self.counters.connects += 1;
         self.say(now_ms, false, format!("{name} ({id}) connected from {from}"));
@@ -1454,6 +1570,64 @@ impl Server {
                 d.seen(&hash, self.unix_ms);
             }
         }
+    }
+
+    /// #865: the keys and name claims, the weekly challenge's or `ReserveNames`'s; `None` with neither.
+    fn register(&self) -> Option<&Register> {
+        self.daily.as_ref().map(Daily::register).or(self.names.as_ref())
+    }
+
+    /// #865: the register to change; `None` with neither the weekly challenge nor `ReserveNames`.
+    fn register_mut(&mut self) -> Option<&mut Register> {
+        match self.daily.as_mut() {
+            Some(d) => Some(d.register_mut()),
+            None => self.names.as_mut(),
+        }
+    }
+
+    /// #865: a file of the register (`ReserveNames` with the weekly off) to write at the next `drain_daily`.
+    fn queue_names(&mut self, w: DailyWrite) {
+        self.names_writes.retain(|q| q.file != w.file);
+        self.names_writes.push(w);
+    }
+
+    /// #865: the register's log lines (a takeover's code), for the operator only.
+    fn register_log(&mut self, now_ms: u64) {
+        for line in self.register_mut().map(Register::take_log).unwrap_or_default() {
+            self.say(now_ms, false, line);
+        }
+    }
+
+    /// #865: with `ReserveNames On`, may a player with key `hash` connect as `name` (already `clean`)? A name the game
+    /// cannot type is `BadName`; `Player` is everybody's; a name another key holds, or any held name without a key, is
+    /// `NameTaken`; else the key claims it (or moves its claim to it) from today.
+    fn reserve_name(&mut self, name: &str, hash: Option<KeyHash>) -> Result<(), Reason> {
+        if !self.cfg.reserve_names {
+            return Ok(());
+        }
+        if !daily_store::typable(name) {
+            return Err(Reason::BadName);
+        }
+        if !daily_store::reservable(name) {
+            return Ok(());
+        }
+        let (unix, today) = (self.unix_ms, Day::from_unix_ms(self.unix_ms));
+        let Some(hash) = hash else {
+            return match self.register().and_then(|r| r.players.holder(name, today)) {
+                Some(_) => Err(Reason::NameTaken),
+                None => Ok(()),
+            };
+        };
+        if let Some(d) = self.daily.as_mut() {
+            return d.reserve(hash, name, unix);
+        }
+        if let Some(r) = self.names.as_mut() {
+            if r.reserve(hash, name, today, 0)? {
+                let w = r.write();
+                self.queue_names(w);
+            }
+        }
+        Ok(())
     }
 
     /// #578: the weekly card of the player at `addr`, kept as the one it was sent last; `None` without a key or before
@@ -1483,6 +1657,7 @@ impl Server {
             (Some(d), _) if d.week().is_none() => Err(Reason::DailyOff),
             (Some(d), Some(m)) => d.join(m, unix),
         };
+        self.register_log(now_ms);
         if let Err(why) = done {
             self.say_all(now_ms, true, format!("{name} ({player}) was not let into the weekly room: {why}"));
             out.push((player, ServerMsg::Refuse(why)));
@@ -1887,7 +2062,7 @@ impl Server {
         let mut rows = Vec::new();
         for r in results {
             for f in r.finishers {
-                if !self.daily.as_ref().is_some_and(|d| d.reference().pinned.is_some() && d.official(&f.fp, r.track, f.car)) {
+                if !self.official(&f.fp, r.track, f.car) {
                     continue;
                 }
                 let key = self.by_player.get(&f.player).and_then(|a| self.conns.get(a)).and_then(|c| c.key);
@@ -1907,13 +2082,13 @@ impl Server {
     }
 
     /// #835: the races' official rows become report files (`upload::Job`), queued for the writer. Official as for the
-    /// records (`take_records`): the game passes the pinned reference. A race with no such row is not reported.
+    /// records (`take_records`): default tuning and allowed or pinned files. A race with no such row is not reported.
     fn take_reports(&mut self, reports: Vec<RaceReport>, now_ms: u64) {
         if reports.is_empty() || !self.cfg.upload || self.cfg.upload_dir.is_none() {
             return;
         }
         for r in reports {
-            let official = |f: &Fingerprint, car: u8| self.daily.as_ref().is_some_and(|d| d.reference().pinned.is_some() && d.official(f, r.track, car));
+            let official = |f: &Fingerprint, car: u8| self.official(f, r.track, car);
             let mut rows = Vec::new();
             for (i, row) in r.rows.iter().enumerate().filter(|(_, row)| official(&row.fp, row.car)) {
                 // #835 phase 2: what the game said about its player. A bot or a test client said nothing, and the site takes
@@ -2133,11 +2308,16 @@ impl Server {
 
     /// Forget a connection; `bye` tells the other side why.
     fn drop_conn(&mut self, now_ms: u64, addr: SocketAddr, why: Reason, bye: bool) {
+        self.end_conn(now_ms, addr, why, bye.then(String::new));
+    }
+
+    /// `drop_conn` with the goodbye's note (`None` = no goodbye): a game with another version is told ours whatever
+    /// the note; #865: a refused name, the code for the admin.
+    fn end_conn(&mut self, now_ms: u64, addr: SocketAddr, why: Reason, bye: Option<String>) {
         let Some(c) = self.conns.remove(&addr) else { return };
         self.counters.resends += c.ep.stats.resends;
-        if bye {
-            // a game with another version is told ours
-            let note = if why == Reason::Version { self.cfg.version.as_str() } else { "" };
+        if let Some(note) = bye {
+            let note = if why == Reason::Version { self.cfg.version.as_str() } else { note.as_str() };
             let d = transport::bye(c.ep.salt, c.ep.cookie, why as u8, note);
             for _ in 0..BYE_REPEAT {
                 self.raw(now_ms, addr, &d);
@@ -2521,7 +2701,7 @@ pub fn spawn(bind: SocketAddr, cfg: ServerConfig, mut log: impl FnMut(&LogLine) 
         Some(dir) => Some(archive_writer(dir, server.cfg.record_keep, start)?),
         None => None,
     };
-    let daily = match server.cfg.daily.dir.clone().filter(|_| server.cfg.daily.on) {
+    let daily = match server.cfg.daily.dir.clone().filter(|_| server.cfg.daily.on || server.cfg.reserve_names) {
         Some(dir) => Some(daily_writer(dir, start)?),
         None => None,
     };
@@ -2911,7 +3091,7 @@ mod tests {
     }
 
     /// #816: a race's official finishers become records (the pinned files and the default tuning); a game with
-    /// another car file does not, and without a pin nothing is kept. `records strike` takes a player out again.
+    /// another car file does not, and without a pin files no allowed install has (#864) are not kept. `records strike` takes a player out again.
     #[test]
     fn official_finishers_become_records() {
         use crate::daily::calendar::Day;
@@ -2922,8 +3102,6 @@ mod tests {
             let daily = DailyCfg { on: true, ..DailyCfg::default() };
             let cfg = ServerConfig { version: "test".into(), seed: Some(3), timing: Timing { min_lap_ms: 0, ..Timing::default() }, daily, records: true, ..Default::default() };
             let mut server = Server::new(Box::new(net.link(MemNet::addr(0))), cfg);
-            let unpinned = server.drain_log().iter().any(|l| l.warn && l.text.starts_with("records: no pinned reference"));
-            assert!(unpinned, "the start says why nothing is kept yet");
             if pin {
                 assert!(server.daily.as_mut().unwrap().pin(&fp(5), "Ref", 0));
             }
@@ -2950,7 +3128,7 @@ mod tests {
             (server, jobs)
         };
         let (_, jobs) = race(false);
-        assert!(jobs.is_empty(), "nothing is official without a pin");
+        assert!(jobs.is_empty(), "without a pin, files no allowed install has are not official");
         let (mut server, jobs) = race(true);
         let [RecordJob::Append(rows)] = &jobs[..] else { panic!("{jobs:?}") };
         let got: Vec<_> = rows.iter().map(|r| (r.name.as_str(), r.who.as_str(), r.track, r.car, r.laps, r.src, r.wet)).collect();
@@ -2979,8 +3157,6 @@ mod tests {
             let daily = DailyCfg { on: true, ..DailyCfg::default() };
             let cfg = ServerConfig { name: "Test srv".into(), version: "test".into(), seed: Some(3), timing: Timing { min_lap_ms: 0, ..Timing::default() }, daily, upload, upload_dir: Some(PathBuf::from("outbox")), ..Default::default() };
             let mut server = Server::new(Box::new(net.link(MemNet::addr(0))), cfg);
-            let warned = server.drain_log().iter().any(|l| l.warn && l.text.starts_with("upload: no pinned reference"));
-            assert_eq!(warned, upload, "the start says why nothing is written yet");
             if pin {
                 assert!(server.daily.as_mut().unwrap().pin(&fp(5), "Ref", 0));
             }
@@ -3006,7 +3182,7 @@ mod tests {
             let jobs = server.drain_uploads();
             (server, jobs)
         };
-        assert!(race(false, true, false).1.is_empty(), "nothing is official without a pin");
+        assert!(race(false, true, false).1.is_empty(), "without a pin, files no allowed install has are not official");
         assert!(race(true, false, false).1.is_empty(), "Upload Off writes nothing");
         // a game that sent no profile (a bot) is not reported: the site takes no "unknown" gearbox or controller
         let [UploadJob(bare)] = &race(true, true, true).1[..] else { panic!() };

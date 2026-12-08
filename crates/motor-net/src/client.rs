@@ -156,7 +156,7 @@ pub struct Client {
     probe_at_ms: u64,
     rebind_at_ms: u64,
     offers: Vec<Offer>,
-    /// what the server's goodbye said besides the reason: its version, when ours was refused
+    /// what the server's goodbye said besides the reason: its version, when ours was refused; #865: a refused name's code
     note: String,
     /// the server records races (`Welcome`)
     records: bool,
@@ -213,6 +213,12 @@ impl Client {
     /// The server's game version, if it refused ours (`Reason::Version`).
     pub fn server_version(&self) -> Option<&str> {
         (self.closed == Some(Reason::Version) && !self.note.is_empty()).then_some(self.note.as_str())
+    }
+
+    /// #865: the code a server that reserves names gave with a `NameTaken` refusal at connect (`3F9A-C21B`): what the
+    /// player gives the server's admin to get a name back after losing `player.key`.
+    pub fn refusal_code(&self) -> Option<&str> {
+        (self.closed == Some(Reason::NameTaken) && !self.note.is_empty()).then_some(self.note.as_str())
     }
 
     /// A cookie of this connection: the one in use, or one offered in a Rebind.

@@ -88,6 +88,8 @@ pub(crate) fn need(cmd: &Admin) -> Role {
         // #816: like a weekly strike
         Admin::RecordsStrike(_) => Role::Moderator,
         Admin::SetMotd(_) | Admin::DailyReroll | Admin::DailyPin(_) | Admin::DailyUnpin | Admin::DailyRelease(_) => Role::Admin,
+        // #865: the codes and moving a name to another key
+        Admin::NameCodes | Admin::NameMove(..) => Role::Admin,
         // #634: never parsed from a request; `/api/settings` lets the owner token alone send it
         Admin::Configure(_) => Role::Admin,
     }
@@ -135,6 +137,9 @@ const HELP: &[(&str, &str, Role)] = &[
     ("daily pin ID", "daily pin 1", Role::Admin),
     ("daily unpin", "daily unpin", Role::Admin),
     ("daily release NAME", "daily release Ann", Role::Admin),
+    ("name codes", "name codes", Role::Admin),
+    ("name move NAME CODE", "name move Ann 3F9A-C21B", Role::Admin),
+    ("name release NAME", "name release Ann", Role::Admin),
 ];
 
 /// The answer to `help`: the commands this caller may send.
@@ -167,7 +172,9 @@ pub(crate) fn describe(cmd: &Admin) -> String {
         Admin::DailyReroll => "daily reroll".to_owned(),
         Admin::DailyPin(id) => format!("daily pin {id}"),
         Admin::DailyUnpin => "daily unpin".to_owned(),
-        Admin::DailyRelease(name) => format!("daily release {name}"),
+        Admin::DailyRelease(name) => format!("name release {name}"),
+        Admin::NameCodes => "name codes".to_owned(),
+        Admin::NameMove(name, code) => format!("name move {name} {code}"),
         Admin::Configure(_) => "settings".to_owned(),
         Admin::RecordsStrike(name) => format!("records strike {name}"),
     }
@@ -600,7 +607,7 @@ mod tests {
         // #578: the weekly challenge's; a name is cleaned of control characters and cut to a player name's length
         assert_eq!(describe(&Admin::parse("daily").unwrap()), "daily");
         assert_eq!(describe(&Admin::parse("daily strike  Ann\u{7}Lee").unwrap()), "daily strike AnnLee");
-        assert_eq!(describe(&Admin::parse("daily release Zbigniew Wodecki III").unwrap()), "daily release Zbigniew Wodeck");
+        assert_eq!(describe(&Admin::parse("daily release Zbigniew Wodecki III").unwrap()), "name release Zbigniew Wodeck");
         assert_eq!(describe(&Admin::parse("daily pin 12").unwrap()), "daily pin 12");
         assert_eq!(describe(&Admin::parse("daily reroll").unwrap()), "daily reroll");
         assert_eq!((describe(&Admin::parse("daily unpin").unwrap()), need(&Admin::DailyUnpin)), ("daily unpin".to_owned(), Role::Admin));

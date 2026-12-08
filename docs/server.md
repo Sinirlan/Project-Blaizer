@@ -239,24 +239,49 @@ and sends each run a LEADER and a MY BEST ghost car from them.
 | `DailyBank` | 30 | The most attempts a player can have saved up (1 to 350, at least `DailyAttempts`). |
 | `DailyBlind` | On | In the week's last 24 hours a new top-10 time shows only as a place until the week closes. |
 | `DailyTapeMb` | 64 | Disk the best-lap ghosts may take, in MB (1 to 4096); a lap takes about 100 KB. Over it, older weeks' records go first, then this week's slowest laps; this week's top 3 always stay. |
-| `DailyDir` | none | The weekly challenge's folder, resolved like `BanFile`: its `salt` (keep it: the players are known by it), `players.txt` (with each player's attempt bank), `weeks/` (one file per week: the roll and every day's results), `reputation.txt`, `reference.txt` (after `daily pin`) and `tapes/` (one best lap per player and week; a finished week keeps its top 3 as a record). Made at the start if it is not there; a file in it the server cannot read stops the start, except a tape, which is left out and named in the log. A tape is a race recording: copy it into the game's `Demos` folder to watch it in the Ghost list. |
+| `DailyDir` | none | The weekly challenge's folder, resolved like `BanFile`: its `salt` (keep it: the players are known by it), `players.txt` (with each player's attempt bank), `weeks/` (one file per week: the roll and every day's results), `reputation.txt`, `reference.txt` (after `daily pin`), `aliases.txt` (after `name move`, #865) and `tapes/` (one best lap per player and week; a finished week keeps its top 3 as a record). Made at the start if it is not there; a file in it the server cannot read stops the start, except a tape, which is left out and named in the log. A tape is a race recording: copy it into the game's `Demos` folder to watch it in the Ghost list. |
 | `DailyMax` | 32 | Players in the weekly room at most (1 to 1024). |
 | `DailyGrace` | 30 | Minutes a run that started before midnight (or Monday 00:00) still counts for the old day (or week) (0 to 240). |
 | `FeedFile` | none | A feed of what happens in the weekly challenge, for a Discord poster (`motorhead-discord`, #784): a new week, a lap that takes a place in the top 10 or improves the leader's time, blind Sunday, the week's final top 10 with tier promotions, a season's podium. One JSON line each is appended to this file, resolved like `BanFile`; its folder is made at the start, and a file the server cannot append to stops the start. Needs `Daily On`. Names only, never keys or addresses, and nothing blind Sunday hides. The server remembers the last 500 events of the file, so a restart tells nothing twice. Empty = no feed. Setting up the poster: "Discord feed" below. |
-| `Records` | Off | Keep the official race times and weekly laps for a leaderboard (`RecordsDir/records.txt`). A time is official only with the weekly challenge's pinned files (`Daily On` and `daily pin ID`) and the default tuning; without a pin nothing is kept, and the start log says so. The players' names are kept and published on the web interface (`/api/records`, [records-api.md](records-api.md)), never their addresses or keys. |
+| `ReserveNames` | Off | #865: a name belongs to the first player key (the game's `player.key`) that uses it on this server, in every room: another key, or a game without a key, that comes with it is refused at connect ("name taken"). Names compare without case and with runs of spaces as one. The default name `Player` stays free for everybody and is never claimed. A name with other characters than the game's name field takes (printable ASCII and space) is refused. A claim lapses 90 days after the player's last visit (or last weekly lap); `name release NAME` frees it at once, `name move NAME CODE` gives it to a player's new key (see "Giving a name back"). Keeps the keys' hashes and the claims in `DailyDir` (`salt`, `players.txt`, the weekly challenge's own files), so it needs `DailyDir`, with `Daily` On or Off. With it, records are kept by key even with `Daily Off` (times from before the switch stay under the name, as separate rows). Changed at the next start. |
+| `Records` | Off | Keep the official race times and weekly laps for a leaderboard (`RecordsDir/records.txt`). A time is official with the default tuning and an allowed install's track and car files (the 1998 release or patch 3.0, #864) or the weekly challenge's pinned ones (`Daily On` and `daily pin ID`); no pin is needed for the allowed installs. The players' names are kept and published on the web interface (`/api/records`, [records-api.md](records-api.md)), never their addresses or keys. |
 | `RecordsDir` | none | The records' folder, resolved like `BanFile` (under the shipped systemd service give a folder in its state folder, `/var/lib/motorhead-server/records`: the settings file's folder is read-only there). Needed while `Records` is On. Made at the start if it is not there. `records.txt` is one line per official finisher or weekly lap, appended as they come; a line the server cannot read is skipped and counted in the start log. |
 | `RecordsTop` | 10 | The places each table of `/api/records` gives, the fastest first (1 to 100). |
-| `Upload` | Off | Write each official race, and each official weekly-challenge lap, as a report file (one JSON document with the recording, #835; a weekly lap is a one-lap report with its ghost tape) into `UploadDir`, for the uploader to send to the leaderboard site (`motorhead-upload` sends them on, see "Upload to motorhead.cc"). Official as for `Records`: needs `Daily On` and `daily pin ID`; without a pin nothing is written, and the start log says so. While it is On every race is recorded (as with `/record`, capped by `RecordMaxMb`), but only a race the owner named with `/record` goes to the race archive and to the players. A room takes the setting when it is made. |
+| `Upload` | Off | Write each official race, and each official weekly-challenge lap, as a report file (one JSON document with the recording, #835; a weekly lap is a one-lap report with its ghost tape) into `UploadDir`, for the uploader to send to the leaderboard site (`motorhead-upload` sends them on, see "Upload to motorhead.cc"). Official as for `Records`: the default tuning and an allowed install's or the pinned files. While it is On every race is recorded (as with `/record`, capped by `RecordMaxMb`), but only a race the owner named with `/record` goes to the race archive and to the players. A room takes the setting when it is made. |
 | `UploadDir` | none | The report files' folder, resolved like `BanFile` (under the shipped systemd service give a folder in its state folder). Needed while `Upload` is On; made at the start. One `<race id>.json` per official race, written as `<race id>.tmp` and renamed, so a reader never sees half a file. Each document holds the schema 1.0 fields (race id, start time, track, laps, conditions, results, the recording in base64) without the site's API key. A race's recording is about 0.5 MB a minute before the base64's third. |
 
 The game makes a small `player.key` file beside its settings.cfg at its first start: the player's identity on servers
-with the weekly challenge (the server keeps only a hash of it). Losing it means starting again under a new identity.
+with the weekly challenge or `ReserveNames On` (the server keeps only a hash of it). Losing it means starting again under a new
+identity; a player who plays on a second PC copies the file there.
+
+**What the key does not stop** (#865): the game sends the key itself, unencrypted, and the same key to every server. Someone who reads
+the player's traffic, or the operator of any server the player visits, can copy it and be that player elsewhere. Names are claimed
+per server, and look-alike letters (`l` and `I`, `0` and `O`) count as different. Anybody can make new keys and take names nobody
+uses yet. Signing instead of sending the key is #866.
 
 **A player who lost the key file** (new PC, deleted file) starts again as a new player: no reputation, a fresh first day of attempts, and
-the weekly room says the name is taken (`NameTaken`) as long as the old key holds it. Run `daily release NAME` (console or the web
-page's Console; admin role) to free the name, and the player can use it with the new key. The old reputation does not move to the
-new key; an unused claim also lapses by itself after 90 days without a weekly lap. Back up `DailyDir` with its `salt`: the server
+the weekly room (or, with `ReserveNames On`, the server at connect) says the name is taken (`NameTaken`) as long as the old key holds it.
+An unused claim lapses by itself after 90 days without a weekly lap (with `ReserveNames On`: without a visit). Back up `DailyDir` with its `salt`: the server
 knows players only by a hash made with it, so a lost `salt` makes every player a stranger.
+
+**Giving a name back** (#865, `ReserveNames On`). The server cannot give the old key back, but it can move the name, with
+the weekly standing and attempts, reputation, ghosts and leaderboard times, to the player's new key:
+
+1. The player connects with the new key and the old name. The NAME TAKEN screen shows a code (`YOUR CODE · 3F9A-C21B`);
+   the player sends it to you.
+2. Check who is asking by your own means (the code is not a secret: it only says which key was refused). Moving a name to
+   the wrong person gives them the real player's history.
+3. `name codes` lists the codes the server got since its start (the newest 32): name, code, how long ago, and why.
+4. `name move NAME CODE`. The new key is that player from now on; the old key, and any earlier key moved to it, no
+   longer counts on this server (it is refused with NAME TAKEN). Both keys' connections end. It is kept in
+   `DailyDir/aliases.txt`; nothing else is rewritten.
+
+Each server is a separate move: the player asks every server's admin. A name that lapsed (90 days unused) and that another key
+took is logged with that key's code (`names: NAME was free ...`); if it was the same player, `name move NAME CODE` merges the old history
+into the new key (what the new key did between the takeover and the move is left behind). A move is refused for a code the
+server does not know, for a key that holds a name of its own, and for a key that has been moved already. `name release NAME`
+(also `daily release NAME`) just frees a name, without its history; on a server with the weekly challenge but without
+`ReserveNames`, that is the only way (there are no codes).
 
 `--verbose` is `--log-level verbose`; `--version` and `--help` do what they say.
 
@@ -278,9 +303,12 @@ Where you can type to the program (a window, `tmux`), these commands work. What 
 | `daily strike NAME` | The player's times of this week no longer count (the attempts stay used), and nobody chases that lap as a ghost any more. A day that is already over gives its points again without them. |
 | `daily replay NAME` | The player's best lap of this week, the one its ghost drives: its time and file. With `RecordDir` it also goes into the race archive, where the web page lists it for download. |
 | `daily reroll` | Another track and car for this week, with a new weather draw for the new track. Only before anybody has used an attempt this week. |
-| `daily pin ID` | The track and car files of this connected player's game become the reference: from the next run on, a time set with other files is unofficial. |
-| `daily unpin` | Takes the pin away (the web page's **Unpin** button, #838): no time is official until the next `daily pin ID`. |
-| `daily release NAME` | Frees a name in the weekly challenge, for a player who lost the `player.key` file. |
+| `daily pin ID` | The track and car files of this connected player's game become the reference: from the next run on, a time set with them is official too, besides the allowed installs' (1998, patch 3.0; #864); other files make it unofficial. |
+| `daily unpin` | Takes the pin away (the web page's **Unpin** button, #838): only the allowed installs' files are official then. |
+| `daily release NAME` | Frees a name in the weekly challenge (with `ReserveNames On`: on the whole server, also with `Daily Off`). Same as `name release NAME`. |
+| `name codes` | The codes of player keys refused a name at connect, or that took over a lapsed name, newest first (#865; kept in memory, the last 32). No addresses. Admin role. |
+| `name move NAME CODE` | Moves the name, with its weekly standing, reputation, ghosts and times, to the key of the code; the old key no longer counts on this server (see "Giving a name back"). Admin role. |
+| `name release NAME` | Frees a name (as `daily release NAME`), without moving its history. Admin role. |
 | `records strike NAME` | Every record of the player now called NAME (any case) is gone, from the leaderboard and from `records.txt` (`Records On`; moderator role). |
 | `quit` | Stops the server after telling the players. |
 
@@ -344,7 +372,7 @@ Who may see and do more than the public status signs in, with an account (name a
 | `/` | everybody | The status page (see below). |
 | `/api/status` | everybody | The rooms, who is in them (name, car, ping, ready, lap, finish), the players connected, the traffic per second and the message of the day. With the weekly challenge, `daily`: the week, track, car, `weather` (`dry`, `light` or `heavy`), attempts a day, the time left, the room, the runs on the track and the top 10 of the week and of today (a time blind Sunday hides is `null`). No addresses and no log. |
 | `/api/admin` (GET) | signed in | Shaped by the role: the status, every connection (name, ping, room, idle time) and the counters; a moderator, an admin and the owner token also get each connection's address, the bans and the last 200 lines of the log (at the `LogLevel`). All get `me`: the name, the role and whether the password must be changed. |
-| `/api/admin` (POST) | moderator, admin, token | One console command in the body: `kick ID`, `close ID`, `ban IP`, `unban IP`, `say TEXT`, `daily`, `daily strike NAME`, `daily replay NAME`, `records strike NAME` (moderator and up), `motd TEXT`, `daily reroll`, `daily pin ID`, `daily release NAME` (admin and up). Also the console's `status` and `help` (moderator and up; `status` shows addresses); `quit` is the program's own console only. The answer is `{"ok", "text"}`. |
+| `/api/admin` (POST) | moderator, admin, token | One console command in the body: `kick ID`, `close ID`, `ban IP`, `unban IP`, `say TEXT`, `daily`, `daily strike NAME`, `daily replay NAME`, `records strike NAME` (moderator and up), `motd TEXT`, `daily reroll`, `daily pin ID`, `daily release NAME`, `name codes`, `name move NAME CODE`, `name release NAME` (admin and up). Also the console's `status` and `help` (moderator and up; `status` shows addresses); `quit` is the program's own console only. The answer is `{"ok", "text"}`. |
 | `/api/login`, `/api/logout` (POST) | accounts | Sign in with a name and a password for a sign-in key; sign out ends it. |
 | `/api/password` (POST) | an account | Change your own password. |
 | `/api/users` (GET, POST) | admin, token | The accounts; add one, change its role, give it a new start password, remove it. |
@@ -374,15 +402,15 @@ who is signed in and as what, **Password** (change your own) and **Sign out**. W
 - **Viewer:** every connection (name, ping, room, idle and connected time, resends, no address) and the counters.
 - **Moderator:** also each connection's address with **Kick** / **Ban**, **Close** on each room, the bans with **Unban**,
   **Ban IP**, **Say** and the **Console**: the log with a command line under it (below). The Connections table also gets a
-  **Files** column (#838): each game's track and car files against the weekly challenge's pin (same as the pin / differs /
-  no files / nothing pinned).
+  **Files** column (#838): each game's track and car files against the allowed installs and the weekly challenge's pin
+  (allowed / differs / no files).
 - **Admin:** also **Set MOTD**, the **Accounts** card (below), and the weekly challenge's pin (#838): **Pin files** on each
   Connections row whose game is not the pin already, and **Unpin** on the Weekly challenge card
   ([how to pin](records-api.md#pinning-the-reference-files-daily-pin-id)).
 - **Owner token:** everything; with accounts also admin accounts in the **Accounts** card, and **Server Settings**.
 
 **Console** (moderator and up, #817). The log card has a command line: any command of [the console](#the-console) except
-`quit` works there, with the role the account has (`daily pin`, `daily unpin`, `daily release`, `daily reroll`, `records strike`, ... as well as
+`quit` works there, with the role the account has (`daily pin`, `daily unpin`, `daily release`, `daily reroll`, `name move`, `records strike`, ... as well as
 `status` and `help`). The answer shows under the line, in a transcript of this tab's last commands; **Up** / **Down** recall
 earlier ones and **Esc** clears the line. The transcript and the recalled commands go when you sign out (the transcript holds
 addresses), the recalled commands also when the tab closes. A viewer sees the log without the line. A command is logged and
@@ -723,9 +751,9 @@ outbox and go when it is back.
    state folder: `UploadDir /var/lib/motorhead-server/outbox`), `Daily On` and `DailyDir`. Every room race is then
    recorded (as with `/record`, capped by `RecordMaxMb`), but only a race the owner named with `/record` goes to the
    race archive and the players; the recording of the others is only in the report.
-3. **Pin the reference files once.** A race is official only if the players' track and car files are the reference: join
-   the server with the game files to trust and run `daily pin ID` on the console (as for `Records`). Without a pin no
-   race is official and nothing is written; the start log says `upload: no pinned reference`.
+3. **No pin needed for unmodified games.** A race is official when the players' track and car files are an allowed
+   install's (1998 or patch 3.0, #864) and the tuning is the default. For other data, join the server with the game
+   files to trust and run `daily pin ID` on the console (as for `Records`).
 4. **The uploader** is built from the source like the poster (see "Discord feed", step 4): `cargo build --release -p
    motor-upload` gives `target/release/motorhead-upload` (cross-build with `-p motor-upload` as there).
 5. **Its settings:** copy `docs/server/motorhead-upload.cfg`, put the site's address after `UploadUrl` and the key after
@@ -756,8 +784,8 @@ Flags: `--config FILE`, `--once` (send what is waiting, then end; it gives up on
 - **A file is in `rejected/`:** the site refused that report; the log line has its message. Fix what it names and move the
   file back into the outbox to try again. A `413` means the site's request size limit is smaller than the report (a
   10-lap race with its recording is a few MB).
-- **The outbox stays empty after a race:** `Upload` is Off in the room (a room takes it when it is made), there is no
-  pinned reference, or the players' files are not the pinned ones (the server's log has an `upload:` line for each race).
+- **The outbox stays empty after a race:** `Upload` is Off in the room (a room takes it when it is made), or the players'
+  files are neither an allowed install's nor the pinned ones (the server's log has an `upload:` line for each race).
 - **"waiting for FOLDER":** the outbox does not exist yet; is `UploadDir` the same folder in both settings?
 - **The site is busy (429) or away (5xx, no network):** it waits as the site asks, or 1, 2, 4 ... up to 300 seconds.
 

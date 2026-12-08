@@ -2,9 +2,8 @@
 //! in `RecordsDir/records.txt` for the web interface's `/api/records` (`web.rs`; the contract is
 //! `docs/records-api.md`, motorhead.cc's Highscores page reads it).
 //!
-//! - **What counts:** a finisher whose game passes the weekly challenge's pinned reference
-//!   (`daily::store::Reference::official`: the pinned track and car files and the default tuning). Without a pinned
-//!   reference (no `daily pin` yet, or `Daily off`) nothing is official and nothing is kept.
+//! - **What counts:** a finisher whose game has the default tuning and, per track and car, an allowed install's files
+//!   (`known`, #864) or the weekly challenge's pinned ones (`daily::store::Reference::official`, `Server::official`).
 //! - **Who:** the player's hashed key when it has one (`k:` + hex, the weekly challenge's hash), else its name in lower
 //!   case (`n:` + name). The newest name of a player is the one shown; the hash is never published.
 //! - **The file** is append-only, one `Record` a line (`render` / `parse`), read whole at the start (`open`; a line

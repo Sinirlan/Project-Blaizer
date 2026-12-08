@@ -225,6 +225,8 @@ pub(crate) struct MultiUi {
     pub room: RoomUi,
     /// the version a server named when it refused ours (`net_poll`, before the connection is dropped)
     pub server_version: Option<String>,
+    /// #865: the code a server that reserves names gave with NAME TAKEN (`net_poll`), for the player to give its admin
+    pub refusal_code: Option<String>,
     /// CLASSIC (#7 phase 8): the server a list is asked from, instead of `NetServer` ("this PC" or an address-book
     /// entry); None on the Remaster page
     pub browse_to: Option<String>,
@@ -519,6 +521,12 @@ impl Game {
             Reason::DataDiffers => ErrView::new(ic::ALERT, "GAME DATA DIFFERS", "This session only takes games with the same track and car files and the same physics tuning as its owner's. Yours differ.").note("RESET YOUR TUNE.CFG, OR REINSTALL THE GAME FILES"),
             Reason::CarMissing => ErrView::new(ic::CAR, "CAR MISSING", "A player of the session picked a car your install does not have (the cars 11 to 14 come with patch 3.0). Everybody needs every car that is picked.").note("THE OWNER CAN SEE WHICH CAR IN THE ROOM"),
             Reason::CarNotAllowed => ErrView::new(ic::CAR, "CAR NOT ALLOWED", "The owner of the session keeps the Dominator, Python Menace, Venom and SuperBee out of it.").note("PICK ONE OF THE OTHER CARS"),
+            // #865: a server with ReserveNames refuses a name another player key holds at connect
+            // phase 2: with the server's code, a player who lost player.key can have the admin move the name to the new key
+            Reason::NameTaken if connecting => match m.refusal_code.as_deref() {
+                Some(code) => ErrView::new(ic::USER_X, "NAME TAKEN", format!("Another player already has the name {} on this server. Change your name on the Personal page. Lost your player.key? Give the server admin the code below to get the name back.", self.settings.player_name.to_uppercase())).note(format!("YOUR CODE · {code}")),
+                None => ErrView::new(ic::USER_X, "NAME TAKEN", format!("Another player already has the name {} on this server. Change your name on the Personal page, or ask the server admin to hand the old name back.", self.settings.player_name.to_uppercase())).note("THIS SERVER KEEPS EACH NAME FOR ITS PLAYER"),
+            },
             // #578: the weekly challenge's refusals (the mockup's wording)
             Reason::NameTaken => ErrView::new(ic::USER_X, "NAME TAKEN", format!("Another player already has the name {} in the weekly challenge. Change your name on the Personal page, or ask the server admin to hand the old name back.", self.settings.player_name.to_uppercase())).note("THE WEEKLY CHALLENGE ONLY · NORMAL ROOMS STILL WORK"),
             Reason::NoAttempts => ErrView::new(ic::TIMER, "NO ATTEMPTS LEFT", "You have used every attempt for today. You get new ones at 00:00 UTC; unused ones are banked up to 30."),
@@ -1203,6 +1211,11 @@ impl Game {
             "protocol" => Some(refusal(self, Reason::Proto, false)),
             "full" => Some(refusal(self, Reason::SessionFull, false)),
             "server-full" => Some(refusal(self, Reason::ServerFull, false)),
+            "name-taken" => Some(refusal(self, Reason::NameTaken, true)),
+            "name-taken-code" => {
+                self.multi.refusal_code = Some("3F9A-C21B".into());
+                Some(refusal(self, Reason::NameTaken, true))
+            }
             "lost" => Some(refusal(self, Reason::Timeout, false)),
             _ => None,
         };
@@ -1217,7 +1230,7 @@ impl Game {
         }
         let m = &mut self.multi;
         match state {
-            "internet" | "version" | "protocol" | "full" | "server-full" | "lost" | "differs" | "car-missing" => {}
+            "internet" | "version" | "protocol" | "full" | "server-full" | "name-taken" | "name-taken-code" | "lost" | "differs" | "car-missing" => {}
             "list" => {
                 m.list_focus = true;
                 m.list = 0;

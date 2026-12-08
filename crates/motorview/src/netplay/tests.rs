@@ -366,8 +366,8 @@ fn a_weekly_run_drives_the_leaders_lap_as_a_ghost() {
     let mut server = Server::new(Box::new(net.link(MemNet::addr(0))), cfg);
     let utc = motor_net::daily::calendar::Day::parse("2026-11-18").unwrap().start_ms() + 10 * 3_600_000;
     let plan = NetPlan { server: MemNet::addr(0), create: false, session: String::new(), password: String::new(), track: 1, laps: 1, min_players: 2, car: 1, weather: WeatherPick::Dry, link: LinkOptions::default(), manual: false, rejoin: None, seat_file: None, daily: true };
-    // the default tuning: official laps
-    let fp = Fingerprint { tune: DEFAULT_TUNE, ..Fingerprint::default() };
+    // the default tuning and the 1998 install's files (#864): official laps
+    let fp = motor_net::known::Known::get().install(DEFAULT_TUNE, 0);
     let player = |n: u16| {
         let link: Box<dyn Link> = Box::new(net.link(MemNet::addr(n)));
         let id = Identity { version: "test".into(), key: [n as u8; KEY_BYTES], fp, ..Identity::new(&format!("P{n}"), [1, 2, 3]) };

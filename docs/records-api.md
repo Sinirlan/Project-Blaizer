@@ -18,8 +18,8 @@ WebPort 16080
 
 - The server must be able to write both folders. Under the shipped systemd service give full paths in its state
   folder (`RecordsDir /var/lib/motorhead-server/records`, `DailyDir /var/lib/motorhead-server/weekly`).
-- **Nothing counts without a pin.** After the first start the reference files have to be pinned once: see
-  [Pinning the reference files](#pinning-the-reference-files-daily-pin-id).
+- **Official from the start** (#864): a time with an unmodified 1998 or patch 3.0 install counts without any setup.
+  A pin is only needed for other data: see [Pinning the reference files](#pinning-the-reference-files-daily-pin-id).
 - `RecordsTop` is the number of places a table gives (1 to 100, default 10). It can be changed while the server runs.
 - The server speaks plain HTTP. For a site elsewhere, put it behind a reverse proxy with HTTPS, and if the proxy
   passes the site's name on (Caddy does), add that name to `WebHosts`: any other name gets `421`. See "The web
@@ -29,15 +29,17 @@ The examples below use `https://status.example.org`.
 
 ## Pinning the reference files (`daily pin ID`)
 
-The server has no game data, so it cannot tell by itself which track and car files are the right ones. You show it
-once, by pointing at a player whose game you trust: `daily pin ID` remembers that game's files as the **reference**.
-From then on a time is **official** only if
+The server has no game data, but it knows the file hashes of the **allowed installs** (#864): the 1998 release and
+patch 3.0 (`assets/net/known-installs.txt`, built into the program). The two differ only in text, looks and sounds, so
+both drive alike. A time is **official** if
 
-- the driver's files of that track and that car are the same as the reference, **and**
+- the driver's files of that track and that car are an allowed install's, or the pinned ones (below), **and**
 - the driver's physics tuning is the default one.
 
-Until the first pin the server keeps **no records at all**, and its start log says
-`records: no pinned reference ...`.
+So without a pin, an unmodified 1998 or patch 3.0 game sets official times. A **pin** is only for other data (for
+example another patch level whose files are not in the table yet): `daily pin ID` remembers the files of a player's
+game you trust as the **reference**, and from then on its files count too. Mixed (tracks of one version,
+`Data/Material.mat` of another) or edited files count only when pinned.
 
 ### Who does what
 
@@ -63,12 +65,12 @@ Until the first pin the server keeps **no records at all**, and its start log sa
 The server needs `Daily On` and `DailyDir`.
 
 **On the web page** (no console, #838). Sign in as the owner token or an admin. The **Connections** table has a **Files**
-column for every connected game: `no files` (the game sent no file hashes, so it cannot be pinned), `nothing pinned`
-(files reported, no pin yet), `same as pin`, or `differs: 3 tracks, 1 car` (how many pinned files that game lacks or has
-different). Press **Pin files** on the row of the driver you trust and press it again when it asks (**Pin NAME's files?**; it
+column for every connected game: `no files` (the game sent no file hashes, so it cannot be pinned), `allowed` (every
+file is an allowed install's or the pinned one), or `differs: 3 tracks, 1 car` (how many tracks and cars are neither;
+under a pin, a pinned car the game lacks counts too). Press **Pin files** on the row of the driver you trust and press it again when it asks (**Pin NAME's files?**; it
 asks **Replace the pin?** when there is one already). The **Weekly challenge** card then says `Official files pinned from
-NAME's game on DATE`, and its **Unpin** button (it asks once more) takes the pin away: no time is official until the next
-pin. The same two commands work in the page's **Console** card: `daily pin ID`, `daily unpin`.
+NAME's game on DATE`, and its **Unpin** button (it asks once more) takes the pin away: only the allowed installs' files
+are official then. The same two commands work in the page's **Console** card: `daily pin ID`, `daily unpin`.
 
 The **ID** the console and the API take is the number the server gave the driver's current connection; it is a new one
 each time they connect, so look it up now.
@@ -99,12 +101,12 @@ get in place of `$TOKEN`.
 
 ### Check that it worked
 
-- The pin answers `the weekly challenge's track and car files are pinned from NAME's game (3): other files make a
-  time unofficial`.
+- The pin answers `the weekly challenge's track and car files are pinned from NAME's game (3): files other than these
+  and the allowed installs' make a time unofficial`.
 - `daily` now ends with `files pinned from NAME's game on DATE` (before: `no files pinned`), and every connected game
-  with the same files shows `same as pin` in the Files column.
+  with the same files shows `allowed` in the Files column.
 - `DailyDir/reference.txt` exists. The driver may now disconnect.
-- Finish a race or a weekly lap with an unmodified game: a line appears in `RecordsDir/records.txt`.
+- Finish a race or a weekly lap with the pinned game: a line appears in `RecordsDir/records.txt`.
 
 | Answer | What to do |
 |---|---|
@@ -116,15 +118,14 @@ get in place of `$TOKEN`.
 
 ### What the pin changes
 
-- **It is done once.** The reference is kept in `DailyDir/reference.txt` across restarts. Keep `Daily On`: without it
-  nothing is official.
+- **It is done once.** The reference is kept in `DailyDir/reference.txt` across restarts. It needs `Daily On`; with
+  `Daily Off` only the allowed installs' files are official.
 - **It also rules the weekly challenge:** times set with other files are shown there as unofficial.
-- **Nothing is judged again.** A race that ended before the first pin is never added, and records already kept stay
+- **Nothing is judged again.** A race with other files that ended before their pin is never added, and records already kept stay
   after a later pin (`records strike NAME` removes a player's). A room race is judged when it ends; a weekly run
   already on the track keeps the verdict it got when it started.
-- **Pin again** when the reference should change, for example after adding the patch 3.0 cars to the reference
-  install. The new pin replaces the old one as a whole. Players whose files differ from it stop getting official
-  times.
+- **Pin again** when the reference should change. The new pin replaces the old one as a whole. Players whose files
+  differ from it and are no allowed install's stop getting official times.
 - The check trusts what each game reports about itself. It catches mods and honest differences, not a modified game
   that lies.
 

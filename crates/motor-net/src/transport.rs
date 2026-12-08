@@ -9,7 +9,7 @@
 //! | 1 Challenge | salt, cookie u64 | the cookie is a keyed hash of the address, the salt and the time (`Cookies`) |
 //! | 2 Reject | reason u8 | wrong protocol number, server full |
 //! | 3 Data | salt, cookie, ack u16, items | both ways once connected |
-//! | 4 Bye | salt, cookie, reason u8, a note of at most `NOTE_CHARS` | sent `BYE_REPEAT` times; the note is the server's version on a version refusal |
+//! | 4 Bye | salt, cookie, reason u8, a note of at most `NOTE_CHARS` | sent `BYE_REPEAT` times; the note is the server's version on a version refusal, a key's code on a `NameTaken` at connect (#865) |
 //! | 5 Rebind | salt, the connection's cookie, a new cookie | game -> server: the connection goes on from this address |
 //! | 0 Query | a Connect with proto `QUERY_PROTO` (0), the salt is a nonce, zero padding to `QUERY_BYTES` | game -> server: how are you, without joining (#621) |
 //! | 6 Info | nonce, proto u8, version hash u32, name, sessions u16, players u16, weekly bool | the answer to a Query, never longer than it |

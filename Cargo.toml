@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/motor-data", "crates/motorview", "crates/motor-sim", "crates/motor-audio", "crates/motor-tune", "crates/motorinstall", "crates/motor-version", "crates/motor-net", "crates/motor-log", "crates/motor-discord", "crates/motor-https", "crates/motor-upload"]
 
 [workspace.package]
-version = "0.9.5"
+version = "0.9.6"
 edition = "2021"
 license = "AGPL-3.0-or-later"
 

@@ -43,7 +43,7 @@ use ghost::{LapTape, Tapes};
 use reputation::{Rep, Reputation, Season, Tier, REPUTATION_FILE};
 use room::{Changes, Event, Member, Plan, Room, RunEnd, RunPhase, RunReport, Spot, MAX_RUN_ATTEMPTS};
 use standings::{Kind, Row, See, Standing, Table};
-use store::{KeyHash, KeyHasher, Loaded, Players, Reference, TapeWrite, WeekRoll, Write, PLAYERS_FILE, WEEKS_KEPT};
+use store::{KeyHash, Loaded, Players, Register, Reference, TapeWrite, WeekRoll, Write, WEEKS_KEPT};
 
 use crate::proto::{ClientMsg, DailyCard, DailySpot, Fingerprint, GhostKind, GhostRow, Phase, PlayerId, PlayerKey, Profile, Reason, RosterRow, SeatRow, ServerMsg, SessionEntry, TablePage, TableRow, DAILY_ID, DAILY_NAME};
 use crate::session::{Out, Timing};
@@ -180,9 +180,9 @@ pub struct Replay {
 /// The server's weekly challenge: its players, the weeks it rolled, their results and the room.
 pub struct Daily {
     cfg: DailyCfg,
-    hasher: KeyHasher,
     seed: u64,
-    players: Players,
+    /// the keys and name claims (#865: the server's, while the weekly is on)
+    reg: Register,
     /// the newest `WEEKS_KEPT` rolls, oldest first
     weeks: Vec<WeekRoll>,
     /// their results
@@ -240,12 +240,13 @@ impl Daily {
     /// sessions' (`ServerConfig::timing`): load and lap timeouts, the countdown, the lap time checks.
     pub fn new(cfg: DailyCfg, mut loaded: Loaded, timing: Timing) -> Daily {
         let seed = loaded.seed();
+        let reg = Register::take(&mut loaded);
         let books = loaded.books.into_iter().map(|b| (b.week, b)).collect();
         let room = Room::new(timing, cfg.max);
         let tapes = Tapes::new(cfg.tape_bytes, loaded.tapes);
         let feed = Feed::new(cfg.feed.is_some(), std::mem::take(&mut loaded.feed_seen));
         let log = loaded.skipped.iter().map(|f| format!("weekly: {f} in DailyDir is not a lap tape: left out")).collect();
-        Daily { cfg, hasher: KeyHasher::new(loaded.salt), seed, players: loaded.players, weeks: loaded.weeks, books, rep: loaded.reputation, reference: loaded.reference, tapes, room, run_over: Vec::new(), log, writes: Vec::new(), laps: Vec::new(), pending_uploads: Vec::new(), uploads: Vec::new(), feed, blind_sent: None }
+        Daily { cfg, seed, reg, weeks: loaded.weeks, books, rep: loaded.reputation, reference: loaded.reference, tapes, room, run_over: Vec::new(), log, writes: Vec::new(), laps: Vec::new(), pending_uploads: Vec::new(), uploads: Vec::new(), feed, blind_sent: None }
     }
 
     /// Runs that start from now on are watched by the telemetry, or not (#715, `Telemetry`).
@@ -263,7 +264,24 @@ impl Daily {
     }
 
     pub fn players(&self) -> &Players {
-        &self.players
+        &self.reg.players
+    }
+
+    /// The keys and name claims (#865).
+    pub fn register(&self) -> &Register {
+        &self.reg
+    }
+
+    /// The keys and name claims to change (#865 `name move`); `save_register` writes them.
+    pub fn register_mut(&mut self) -> &mut Register {
+        &mut self.reg
+    }
+
+    /// `players.txt` and `aliases.txt` as the register has them now.
+    pub fn save_register(&mut self) {
+        self.save_players();
+        let w = self.reg.write_aliases();
+        self.queue(w);
     }
 
     pub fn room(&self) -> &Room {
@@ -297,17 +315,17 @@ impl Daily {
 
     /// The hash the server knows player key `key` by; `None` for no key.
     pub fn hash_key(&self, key: &PlayerKey) -> Option<KeyHash> {
-        self.hasher.hash(key)
+        self.reg.hash_key(key)
     }
 
-    /// A lap on `track` with `car` is official with the default physics tuning and the pinned files
+    /// A lap on `track` with `car` is official with the default physics tuning and an allowed install's or the pinned files
     /// (`Reference::official`).
     pub fn official(&self, fp: &Fingerprint, track: u8, car: u8) -> bool {
         self.reference.official(fp, track, car)
     }
 
     /// Pin the track and car files of `fp`, the game of the trusted player `name` (the admin's `daily pin`): from the
-    /// next run on, a time needs them to be official. `false` (nothing pinned) for a game that reported no files.
+    /// next run on, a time with them is official too, besides the allowed installs' (#864). `false` (nothing pinned) for a game that reported no files.
     pub fn pin(&mut self, fp: &Fingerprint, name: &str, unix_ms: u64) -> bool {
         if !fp.reported() {
             return false;
@@ -315,12 +333,12 @@ impl Daily {
         self.reference = Reference::of(fp, name, unix_ms);
         let w = self.reference.write();
         self.queue(w);
-        self.log.push(format!("weekly: the track and car files of {name}'s game are pinned; other files make a time unofficial"));
+        self.log.push(format!("weekly: the track and car files of {name}'s game are pinned; other files than these and the allowed installs' make a time unofficial"));
         true
     }
 
-    /// #838: the admin's `daily unpin`: no files are pinned any more, so no time is official until the next `daily pin`. `false`
-    /// when nothing was pinned.
+    /// #838: the admin's `daily unpin`: no files are pinned any more, so only the allowed installs' files are official (#864).
+    /// `false` when nothing was pinned.
     pub fn unpin(&mut self) -> bool {
         if self.reference.pinned.is_none() {
             return false;
@@ -328,7 +346,7 @@ impl Daily {
         self.reference = Reference::default();
         let w = self.reference.write();
         self.queue(w);
-        self.log.push("weekly: the pinned track and car files are gone; no time is official until the next pin".into());
+        self.log.push("weekly: the pinned track and car files are gone; only the allowed installs' files are official".into());
         true
     }
 
@@ -338,7 +356,7 @@ impl Daily {
     pub fn strike(&mut self, name: &str, unix_ms: u64) -> Result<String, String> {
         let today = Day::from_unix_ms(unix_ms);
         let week = Week::of(today);
-        let p = self.players.holder(name, today).ok_or_else(|| format!("nobody holds the name \"{name}\" in the weekly challenge"))?;
+        let p = self.reg.players.holder(name, today).ok_or_else(|| format!("nobody holds the name \"{name}\" in the weekly challenge"))?;
         let (hash, name) = (p.hash, p.name.clone());
         let Some(before) = self.books.get(&week).cloned() else { return Err(format!("{name} has no time this week")) };
         let days = self.book_mut(week).strike(&hash);
@@ -412,7 +430,7 @@ impl Daily {
             self.room.queue().len(),
             top(book.map(standings::week).unwrap_or_default()),
             top(book.map(|b| standings::day(b, today)).unwrap_or_default()),
-            self.players.len(),
+            self.reg.players.len(),
             self.tapes.len(),
             self.tapes.bytes() as f64 / f64::from(1 << 20),
             self.tapes.cap() >> 20,
@@ -423,7 +441,7 @@ impl Daily {
     pub fn replay(&self, name: &str, unix_ms: u64) -> Result<Replay, String> {
         let today = Day::from_unix_ms(unix_ms);
         let week = Week::of(today);
-        let p = self.players.holder(name, today).ok_or_else(|| format!("nobody holds the name \"{name}\" in the weekly challenge"))?;
+        let p = self.reg.players.holder(name, today).ok_or_else(|| format!("nobody holds the name \"{name}\" in the weekly challenge"))?;
         let lap = self.tapes.tape(week, &p.hash).ok_or_else(|| format!("{} has no lap of {week} kept", p.name))?;
         let line = format!("{}'s lap of {week}: {} ({}), {} states, kept in DailyDir as {}", p.name, room::clock_text(lap.ms), if lap.official { "official" } else { "unofficial" }, lap.states.len(), LapTape::file(week, &p.hash));
         Ok(Replay { line, archive_name: format!("{week}-{}", p.name), ms: lap.ms, tape: lap.encode().into() })
@@ -615,7 +633,7 @@ impl Daily {
     }
 
     fn name(&self, hash: &KeyHash) -> String {
-        self.players.get(hash).map_or_else(|| "?".into(), |p| p.name.clone())
+        self.reg.players.get(hash).map_or_else(|| "?".into(), |p| p.name.clone())
     }
 
     /// The top 3 of `rows` for the log: `1. Ann 1:18.000, 2. ...`.
@@ -731,7 +749,7 @@ impl Daily {
             _ => None,
         };
         let cap = self.cap(roll.attempts);
-        let available = self.players.get(hash).map_or(roll.attempts.min(cap), |p| p.bank_on(today, roll.attempts, cap));
+        let available = self.reg.players.get(hash).map_or(roll.attempts.min(cap), |p| p.bank_on(today, roll.attempts, cap));
         let rep = self.rep.get(hash);
         Some(Summary {
             week,
@@ -758,7 +776,7 @@ impl Daily {
     /// visit's rank change counts from here. Only for a known player of a rolled week.
     pub fn seen(&mut self, hash: &KeyHash, unix_ms: u64) {
         let week = Week::of_unix_ms(unix_ms);
-        if self.players.get(hash).is_none() || !self.weeks.iter().any(|w| w.week == week) {
+        if self.reg.players.get(hash).is_none() || !self.weeks.iter().any(|w| w.week == week) {
             return;
         }
         let rank = self.books.get(&week).and_then(|b| standings::week(b).iter().position(|s| s.hash == *hash)).map(|i| i as u32 + 1);
@@ -769,7 +787,15 @@ impl Daily {
 
     /// Player `hash` comes to the weekly room as `name` at `unix_ms` (`Players::claim`).
     pub fn claim(&mut self, hash: KeyHash, name: &str, unix_ms: u64) -> Result<(), Reason> {
-        if self.players.claim(hash, name, Day::from_unix_ms(unix_ms), self.cfg.attempts)? {
+        if self.reg.claim(hash, name, Day::from_unix_ms(unix_ms), self.cfg.attempts)? {
+            self.save_players();
+        }
+        Ok(())
+    }
+
+    /// #865: player `hash` connects as `name` at `unix_ms` to a server with `ReserveNames On` (`Register::reserve`).
+    pub fn reserve(&mut self, hash: KeyHash, name: &str, unix_ms: u64) -> Result<(), Reason> {
+        if self.reg.reserve(hash, name, Day::from_unix_ms(unix_ms), self.cfg.attempts)? {
             self.save_players();
         }
         Ok(())
@@ -777,7 +803,7 @@ impl Daily {
 
     /// Free `name` (an admin's `daily release`). Whether somebody held it.
     pub fn release(&mut self, name: &str, unix_ms: u64) -> bool {
-        let done = self.players.release(name, Day::from_unix_ms(unix_ms));
+        let done = self.reg.players.release(name, Day::from_unix_ms(unix_ms));
         if done {
             self.save_players();
         }
@@ -851,10 +877,10 @@ impl Daily {
             return Err(Reason::NotNow);
         }
         let today = Day::from_unix_ms(unix_ms);
-        if self.players.refill(hash, today, roll.attempts, self.cap(roll.attempts)) {
+        if self.reg.players.refill(hash, today, roll.attempts, self.cap(roll.attempts)) {
             self.save_players();
         }
-        let attempts = self.players.get(hash).map_or(0, |p| p.bank);
+        let attempts = self.reg.players.get(hash).map_or(0, |p| p.bank);
         if attempts == 0 {
             return Err(Reason::NoAttempts);
         }
@@ -886,7 +912,7 @@ impl Daily {
         for e in self.room.drain_events() {
             match e {
                 Event::AttemptStarted { hash, week, day, per_day } => {
-                    if self.players.spend(&hash, day, per_day, self.cap(per_day)) {
+                    if self.reg.players.spend(&hash, day, per_day, self.cap(per_day)) {
                         self.save_players();
                     }
                     self.book_mut(week).spend(day, hash);
@@ -923,7 +949,7 @@ impl Daily {
                     }
                     // #816: an official lap is a record, whether or not it is the player's best of the week
                     let roll = self.weeks.iter().find(|w| w.week == week).map(|w| (w.track, w.car, w.weather));
-                    if let (None, true, Some((track, car, weather))) = (attempt.void, official && self.reference.pinned.is_some(), roll) {
+                    if let (None, true, Some((track, car, weather))) = (attempt.void, official, roll) {
                         let lap = WeeklyLap { hash, name: self.name(&hash), track, car, wet: weather != Weather::Dry, ms: attempt.ms, at_ms: unix_ms / 1000 * 1000 };
                         // #835: and a race report, once its tape is final (`LapTaped`, or the run's end)
                         let (colour, profile) = self.room.member(player).map_or(([0; 3], None), |m| (m.colour, m.profile.clone()));
@@ -931,7 +957,7 @@ impl Daily {
                         self.laps.push(lap);
                     }
                     // any lap keeps the name's claim alive
-                    if self.players.note_lap(&hash, day) {
+                    if self.reg.players.note_lap(&hash, day) {
                         self.save_players();
                     }
                 }
@@ -1015,8 +1041,8 @@ impl Daily {
     }
 
     fn save_players(&mut self) {
-        let text = self.players.render();
-        self.queue(Write { file: PLAYERS_FILE.into(), text });
+        let w = self.reg.write();
+        self.queue(w);
     }
 
     fn queue(&mut self, w: Write) {
@@ -1052,7 +1078,7 @@ impl Daily {
 
 impl std::fmt::Debug for Daily {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Daily").field("weeks", &self.weeks).field("players", &self.players.len()).field("members", &self.room.members().len()).finish()
+        f.debug_struct("Daily").field("weeks", &self.weeks).field("players", &self.reg.players.len()).field("members", &self.room.members().len()).finish()
     }
 }
 

@@ -2312,7 +2312,7 @@ dependencies = [
 
 [[package]]
 name = "motor-audio"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "cpal",
  "log",
@@ -2322,14 +2322,14 @@ dependencies = [
 
 [[package]]
 name = "motor-data"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "png 0.17.16",
 ]
 
 [[package]]
 name = "motor-discord"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "ab_glyph",
  "motor-https",
@@ -2342,14 +2342,14 @@ dependencies = [
 
 [[package]]
 name = "motor-https"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "ureq",
 ]
 
 [[package]]
 name = "motor-log"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "log",
  "sysinfo",
@@ -2357,7 +2357,7 @@ dependencies = [
 
 [[package]]
 name = "motor-net"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "argon2",
  "flate2",
@@ -2367,7 +2367,7 @@ dependencies = [
 
 [[package]]
 name = "motor-sim"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "glam",
  "log",
@@ -2378,14 +2378,14 @@ dependencies = [
 
 [[package]]
 name = "motor-tune"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "linkme",
 ]
 
 [[package]]
 name = "motor-upload"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "motor-https",
  "motor-version",
@@ -2395,11 +2395,11 @@ dependencies = [
 
 [[package]]
 name = "motor-version"
-version = "0.9.5"
+version = "0.9.6"
 
 [[package]]
 name = "motorinstall"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "eframe",
  "flacenc",
@@ -2413,7 +2413,7 @@ dependencies = [
 
 [[package]]
 name = "motorview"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "arboard",
  "bytemuck",

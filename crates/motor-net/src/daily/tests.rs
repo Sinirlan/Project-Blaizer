@@ -1,6 +1,7 @@
 use super::*;
 use crate::proto::DEFAULT_TUNE;
 use calendar::DAY_MS;
+use store::PLAYERS_FILE;
 
 const T: Timing = Timing { ready_delay_ms: 5000, load_timeout_ms: 60_000, start_lead_ms: 13_000, finish_timeout_ms: 60_000, race_timeout_ms: 1_800_000, min_lap_ms: 5000, late_ms: 35_000 };
 
@@ -95,8 +96,9 @@ fn h(n: u16) -> KeyHash {
     KeyHash([n as u8; 16])
 }
 
+/// A game with the 1998 install's files (#864: official without a pin) and tuning `tune`.
 fn tuned(tune: u32) -> Fingerprint {
-    Fingerprint { tune, ..Fingerprint::default() }
+    crate::known::Known::get().install(tune, 0)
 }
 
 impl World {

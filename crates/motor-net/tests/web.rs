@@ -1405,7 +1405,7 @@ fn the_owner_changes_the_settings_file_and_the_running_server() {
     assert!(a.body.contains(r#"{"name":"WebToken","group":"The web interface","#) && a.body.contains(r#""value":"set","edit":"read-only""#), "{}", a.body);
     assert!(a.body.contains(r#""name":"MaxSessions","#) && a.body.contains(r#""value":"9","edit":"live","choices":[],"flag":true}"#), "{}", a.body);
     assert!(a.body.contains(r#""choices":["quiet","normal","verbose"]"#) && a.body.contains(r#""exists":true"#), "{}", a.body);
-    assert_eq!(a.body.matches(r#"{"name":"#).count(), 50, "{}", a.body);
+    assert_eq!(a.body.matches(r#"{"name":"#).count(), 51, "{}", a.body);
     // mistakes: a read-only key, a bad value, an unknown key; the file stays as it was
     for (body, key) in [("WebPort 1", "WebPort"), ("SeatTimeout 3\nName Fine", "SeatTimeout"), ("Nope 1", ""), ("Name a\nname b", "Name")] {
         let a = call(s.web, "10.6.0.3", "POST", "/api/settings", Some(&owner), body);

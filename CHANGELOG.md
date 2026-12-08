@@ -4,6 +4,16 @@ What changed in each release, newest first. Game data is never part of a release
 
 ## Unreleased
 
+## v0.9.6 - 2026-12-08
+
+#### This is small update addressing Multiplayer only.
+
+### Multiplayer
+
+- Players on the 1998 data and on the patch 3.0 data now race together as equals: both get official times (leaderboard, weekly challenge), show as "same files" on the server and can join each other's strict sessions. A server gives official times as soon as it starts; `daily pin` is now only needed for custom data, and an earlier pin keeps working.
+- Reserved names (server setting `ReserveNames On`, off by default): your name is yours on that server, and anyone else using it is refused with a NAME TAKEN screen. The default name `Player` stays free. If you lose your `player.key` (new PC, reinstall), the NAME TAKEN screen shows a short code: give it to the server admin, who moves your name, weekly standing, ghosts and times to your new key. A name nobody has used for 90 days becomes free again.
+- On servers without reserved names, the weekly NAME TAKEN screen no longer says "weekly challenge only".
+
 ## v0.9.5 - 2026-12-07
 
 ### Gameplay
